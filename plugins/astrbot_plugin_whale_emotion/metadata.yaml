@@ -1,0 +1,13 @@
+name: astrbot_plugin_whale_emotion
+author: local
+version: "0.1.0"
+desc: |
+  鲸鲸情绪插件（Phase 1）。
+  移植旧家底噪情绪状态机：31 条档案、惰性衰减、0.35 切换门槛、
+  同源冷却、每日变化上限。每轮注入当前情绪。
+display_name: 鲸鲸情绪
+short_desc: 31 条情绪档案 + 底噪状态机
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

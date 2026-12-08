@@ -1,0 +1,13 @@
+name: astrbot_plugin_whale_memory
+author: local
+version: "0.1.0"
+desc: |
+  鲸鲸记忆插件（Phase 1 最小版）。
+  按当前说话人的微信 uid 匹配旧家人物卡，把性格、偏好、最近事件注入 system。
+  数据来自 migrate-memory.py 从旧家复制。
+display_name: 鲸鲸记忆
+short_desc: 记得主人是谁、聊过什么
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

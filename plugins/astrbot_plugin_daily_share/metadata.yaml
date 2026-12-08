@@ -1,0 +1,12 @@
+name: astrbot_plugin_daily_share
+author: local
+version: "0.1.0"
+desc: |
+  主动分享（daily-share 简化版）：把刷到的视频投递给 relay 的 care 通道，
+  由她在合适的时候主动分享给主人。和主动搭话共用每日名额。
+display_name: 主动分享
+short_desc: 把刷到的东西攒起来，找机会分享
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

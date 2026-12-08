@@ -1,0 +1,13 @@
+name: astrbot_plugin_capability
+author: local
+version: "0.1.0"
+desc: |
+  能力中间层（capability-broker 重写）：能力目录 + 适配器 + 确认闸。
+  只读能力自动执行；写操作先记待确认，主人回「确认」才执行。
+  去掉了旧家的工单系统。
+display_name: 能力中间层
+short_desc: 会什么、不会什么，写操作先确认
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

@@ -1,0 +1,10 @@
+name: astrbot_plugin_fish_tone
+author: local
+version: "0.1.0"
+desc: 人味：句尾语气词、犹豫、少结构腔、聊天不是报告。
+display_name: 说话松弛
+short_desc: 别像报告，像在聊天
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

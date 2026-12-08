@@ -1,0 +1,12 @@
+name: astrbot_plugin_cli_anything
+author: local
+version: "0.1.0"
+desc: |
+  浏览器工具（cli-anything 简化版）：把旧家 browser-cli.js 注册成模型可调用工具，
+  open / snapshot / eval，只对主人开放。
+display_name: 浏览器工具
+short_desc: 让模型自己开网页、读页面
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

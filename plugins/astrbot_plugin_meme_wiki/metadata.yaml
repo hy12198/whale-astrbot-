@@ -1,0 +1,10 @@
+name: astrbot_plugin_meme_wiki
+author: local
+version: "0.1.0"
+desc: 梗百科：6792 条网络梗词条，问「XX是什么梗」时自动查好并注入。
+display_name: 梗百科
+short_desc: 6792 条梗，随时查
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

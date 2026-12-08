@@ -1,0 +1,10 @@
+name: astrbot_plugin_fish_reflection
+author: local
+version: "0.1.0"
+desc: 鱼的反思（只读）：读 DSH 沉淀的原则/精神状态/健康慢均线，注入 system。
+display_name: 鱼的反思
+short_desc: 另一条线沉淀的原则
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

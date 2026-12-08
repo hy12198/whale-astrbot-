@@ -1,0 +1,12 @@
+name: astrbot_plugin_whale_state
+author: local
+version: "0.1.0"
+desc: |
+  鲸鲸状态（只读）：自我模型 / 最近想说的话 / 评论反馈 / 最近看的视频。
+  全部只读旧家状态文件，不做自省、不写回。
+display_name: 鲸鲸状态
+short_desc: 自我模型 + 最近动态
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

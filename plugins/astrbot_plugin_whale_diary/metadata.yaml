@@ -1,0 +1,13 @@
+name: astrbot_plugin_whale_diary
+author: local
+version: "0.1.0"
+desc: |
+  鲸鲸的日记与记忆：每轮对话按三维显著性打分（情感强度/自我相关/叙事连接），
+  /diary 生成第一人称叙事日记，/diary list 看记忆单元。
+  依据 docs/鲸鲸-日记与记忆机制设计.md。
+display_name: 鲸鲸日记
+short_desc: 按“对自我和情绪的意义”记，不按信息量
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

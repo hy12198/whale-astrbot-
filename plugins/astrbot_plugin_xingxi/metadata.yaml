@@ -1,0 +1,13 @@
+name: astrbot_plugin_xingxi
+author: local
+version: "0.1.0"
+desc: |
+  星汐长期档案插件（Phase 1）。
+  读 D:\DeepSeekHarness\memory 的 记忆卡 / 微信日记 / B站日报，
+  按 2-gram 检索后注入 system，预算 2500 字。只读，不写档案。
+display_name: 星汐档案
+short_desc: 长期记忆：记忆卡、日记、B站日报
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

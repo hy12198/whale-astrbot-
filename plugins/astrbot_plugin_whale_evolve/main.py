@@ -1,0 +1,453 @@
+"""鲸鲸人格演化（任务 3–8 的雏形）。
+
+任务 3 一致性检验：/evolve conflicts —— 对自我模型和最近对话查矛盾
+任务 4 长期叙事：/evolve weekly / monthly —— 周记、月记
+任务 5 选择与代价：/evolve choice <A> | <B> —— 记录一次取舍
+任务 6 错误与遗憾：/evolve mistake <文本> —— 标记错误，周回顾
+任务 7 外部世界反馈：/evolve external —— 查她发过的评论有没有回音
+任务 8 独特性度量：/evolve blindtest —— 生成盲测样本
+
+全部是雏形：数据先落盘，生成先接 LLM，真实执行后续补。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+
+from astrbot.api import logger, star
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.provider import ProviderRequest
+
+DATA = Path(__file__).parent / "data"
+CONFLICTS = DATA / "conflicts.json"
+MISTAKES = DATA / "mistakes.json"
+CHOICES = DATA / "choices.json"
+WEEKLY = DATA / "weekly"
+MONTHLY = DATA / "monthly"
+BLIND = DATA / "blindtest"
+
+SELF_FILE = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_self\data\persona-self\self.json"
+)
+DIARY_DB = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_diary\data\memory.db"
+)
+OLD_COMMENTS = Path(r"D:\whale-girl\data\plugins\comment-feedback.data\state.json")
+
+
+def _read(path: Path, fallback):
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return fallback
+
+
+def _write(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+class Main(star.Star):
+    def __init__(self, context: star.Context) -> None:
+        self.context = context
+        for p in (DATA, WEEKLY, MONTHLY, BLIND):
+            p.mkdir(parents=True, exist_ok=True)
+        self._task = None
+        self._pending_choice: tuple[str, str] | None = None
+        logger.info("[whale-evolve] 人格演化插件已加载（任务 3–8 雏形）")
+
+    async def _llm(self, prompt: str) -> str:
+        try:
+            prov_id = await self.context.get_current_chat_provider_id("")
+            resp = await self.context.llm_generate(
+                chat_provider_id=prov_id, prompt=prompt
+            )
+            return (getattr(resp, "completion_text", "") or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[whale-evolve] LLM 失败: {exc}")
+            return ""
+
+    def _recent_lines(self, days: int = 7, limit: int = 30) -> str:
+        import sqlite3
+
+        cutoff = int((time.time() - days * 86400) * 1000)
+        try:
+            con = sqlite3.connect(DIARY_DB)
+            rows = con.execute(
+                "SELECT day, user_msg, reply FROM memory_units WHERE at>=? ORDER BY at DESC LIMIT ?",
+                (cutoff, limit),
+            ).fetchall()
+            con.close()
+            return "\n".join(
+                f"- {d} 主人：{u[:50]}｜你：{r[:60]}" for d, u, r in rows
+            )
+        except Exception:  # noqa: BLE001
+            return ""
+
+    # ---------- 任务 3：一致性检验 ----------
+    async def _conflicts(self) -> list[dict]:
+        self_data = _read(SELF_FILE, {}) or {}
+        changes = (self_data.get("changes") or [])[-10:]
+        recent = self._recent_lines(7, 20)
+        if not changes and not recent:
+            return []
+        prompt = (
+            "检查你最近有没有前后矛盾。看两组材料：\n"
+            f"你最近的自我改动：{json.dumps(changes, ensure_ascii=False)[:800]}\n"
+            f"你最近的对话：\n{recent}\n\n"
+            "找出最多 3 处矛盾（对同一件事看法相反、说自己变了但行为没变、日记和对话不一致）。\n"
+            "输出 JSON 数组：[{\"a\":\"...\",\"b\":\"...\",\"why\":\"...\"}]，没有就输出 []。"
+        )
+        raw = await self._llm(prompt)
+        if not raw:
+            return []
+        import re
+
+        m = re.search(r"\[.*\]", raw, re.S)
+        if not m:
+            return []
+        try:
+            items = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            return []
+        out = []
+        for it in items if isinstance(items, list) else []:
+            if isinstance(it, dict) and it.get("why"):
+                out.append(
+                    {"at": int(time.time() * 1000), **{k: str(v)[:120] for k, v in it.items()}}
+                )
+        if out:
+            data = _read(CONFLICTS, {"items": []})
+            data["items"] = (data.get("items") or [])[-20:] + out
+            _write(CONFLICTS, data)
+        return out
+
+    # ---------- 自动检测：取舍（任务 5 的自动化） ----------
+    @filter.on_llm_request()
+    async def note_choice_question(
+        self, event: AstrMessageEvent, req: ProviderRequest
+    ) -> None:
+        """从「A 还是 B？」的问句里记下候选，等回复时判断她选了哪边。"""
+        import re as _re
+
+        m = _re.search(r"(.{1,24})还是(.{1,24})[？?]", req.prompt or "")
+        if m:
+            self._pending_choice = (
+                m.group(1).strip().strip("，,。 "),
+                m.group(2).strip().strip("，,。 "),
+            )
+            logger.info(f"[whale-evolve] 捕捉取舍问句：{self._pending_choice}")
+        else:
+            self._pending_choice = None
+
+    @filter.on_decorating_result()
+    async def resolve_choice(self, event: AstrMessageEvent) -> None:
+        import re as _re
+
+        pending = getattr(self, "_pending_choice", None)
+        if not pending:
+            return
+        self._pending_choice = None
+        try:
+            result = event.get_result()
+            reply = (result.get_plain_text() if result else "") or ""
+        except Exception:  # noqa: BLE001
+            return
+        logger.info(f"[whale-evolve] 判断取舍：pending={pending} reply={reply[:40]!r}")
+        if not reply:
+            return
+        a, b = pending
+        # 关键词法不可靠（她常先回忆上次、再说这次的选择），直接让 LLM 判断
+        verdict = await self._llm(
+            f"问句：「{a} 还是 {b}？」\n"
+            f"她的回答：「{reply[:300]}」\n"
+            "她最后选了哪一边？只输出 A 或 B（A=第一项，B=第二项），不要解释。"
+        )
+        v = (verdict or "").strip().upper()
+        if v.startswith("A"):
+            chose, gave_up = a, b
+        elif v.startswith("B"):
+            chose, gave_up = b, a
+        else:
+            return
+        self._record_choice(chose, gave_up, chose, "自动识别（问句取舍）")
+        logger.info(f"[whale-evolve] 自动记取舍：选 {chose}，放弃 {gave_up}")
+
+    # ---------- 自动检测：错误信号（任务 6 的自动化） ----------
+    @filter.on_decorating_result()
+    async def detect_mistake(self, event: AstrMessageEvent) -> None:
+        try:
+            result = event.get_result()
+            reply = (result.get_plain_text() if result else "") or ""
+        except Exception:  # noqa: BLE001
+            return
+        marks = ("抱歉", "我错了", "理解反了", "说错了", "搞错了", "看错了", "是我记错", "我记岔")
+        if any(w in reply for w in marks):
+            data = _read(MISTAKES, {"items": []})
+            items = data.get("items") or []
+            # 同一句不重复记
+            snippet = reply[:60]
+            if not any(snippet in str(i.get("text") or "") for i in items[-5:]):
+                self._record_mistake(f"（自动）{snippet}")
+
+    # ---------- 矛盾解释：让她自己在对话里说（任务 3 的完善） ----------
+    @filter.on_llm_request()
+    async def inject_conflicts(
+        self, event: AstrMessageEvent, req: ProviderRequest
+    ) -> None:
+        data = _read(CONFLICTS, {"items": []})
+        items = data.get("items") or []
+        if not items:
+            return
+        last = items[-1]
+        line = f"【你最近有一次前后对不上】{last.get('a','')} 对 {last.get('b','')}：{last.get('why','')}"
+        line += "\n如果对方问起，你可以自己解释；不想解释也行。"
+        req.system_prompt += "\n\n" + line + "\n"
+
+    # ---------- 注入：周记 / 月记 ----------
+    @filter.on_llm_request()
+    async def inject_narrative(
+        self, event: AstrMessageEvent, req
+    ) -> None:
+        blocks: list[str] = []
+        weekly = sorted(WEEKLY.glob("*.json"), key=lambda p: p.name, reverse=True)[:1]
+        for p in weekly:
+            data = _read(p, {})
+            text = str(data.get("text") or "").strip()
+            if text:
+                blocks.append("【你的周记（最近一周）】\n" + text[:400])
+        monthly = sorted(MONTHLY.glob("*.json"), key=lambda p: p.name, reverse=True)[:1]
+        for p in monthly:
+            data = _read(p, {})
+            text = str(data.get("text") or "").strip()
+            if text:
+                blocks.append("【你的月记（这个月）】\n" + text[:400])
+        if blocks:
+            req.system_prompt += "\n\n" + "\n\n".join(blocks) + "\n"
+
+    # ---------- 任务 4：长期叙事 ----------
+    async def _weekly(self) -> str:
+        recent = self._recent_lines(7, 40)
+        if not recent:
+            return ""
+        prompt = (
+            "写这一周的周记。不是日记的拼接，是「这一周我变成了什么样」。\n"
+            "第一人称；有变化、有判断、有没想明白的；不总结、不升华；允许很短。\n"
+            f"这一周的事：\n{recent}\n\n直接写正文。"
+        )
+        text = await self._llm(prompt)
+        if text:
+            day = time.strftime("%Y-%m-%d")
+            _write(WEEKLY / f"{day}.json", {"day": day, "text": text})
+        return text
+
+    async def _monthly(self) -> str:
+        recent = self._recent_lines(30, 60)
+        if not recent:
+            return ""
+        prompt = (
+            "写这个月的月记。第一人称，讲「这个月我经历了什么、变成了谁」。\n"
+            "允许短、允许只写一件真正重要的事；不总结、不升华。\n"
+            f"这个月的事：\n{recent}\n\n直接写正文。"
+        )
+        text = await self._llm(prompt)
+        if text:
+            month = time.strftime("%Y-%m")
+            _write(MONTHLY / f"{month}.json", {"month": month, "text": text})
+        return text
+
+    # ---------- 任务 5：选择与代价 ----------
+    def _record_choice(self, a: str, b: str, chose: str, why: str) -> dict:
+        item = {
+            "at": int(time.time() * 1000),
+            "a": a[:60],
+            "b": b[:60],
+            "chose": chose,
+            "gaveUp": b if chose == a else a,
+            "why": why[:120],
+        }
+        data = _read(CHOICES, {"items": []})
+        data["items"] = (data.get("items") or [])[-30:] + [item]
+        _write(CHOICES, data)
+        return item
+
+    # ---------- 任务 6：错误与遗憾 ----------
+    def _record_mistake(self, text: str) -> dict:
+        item = {"at": int(time.time() * 1000), "text": text[:120], "reviewed": False}
+        data = _read(MISTAKES, {"items": []})
+        data["items"] = (data.get("items") or [])[-30:] + [item]
+        _write(MISTAKES, data)
+        return item
+
+    async def _review_mistakes(self) -> str:
+        data = _read(MISTAKES, {"items": []})
+        pending = [i for i in data.get("items") or [] if not i.get("reviewed")]
+        if not pending:
+            return ""
+        lines = "\n".join(f"- {i.get('text')}" for i in pending[-5:])
+        prompt = (
+            "回顾你最近搞砸的事。挑一件，写一句「如果重来我会……」。\n"
+            f"{lines}\n\n直接写一句，不要解释。"
+        )
+        text = await self._llm(prompt)
+        if text:
+            for i in pending[-5:]:
+                i["reviewed"] = True
+            _write(MISTAKES, data)
+        return text
+
+    # ---------- 任务 7：外部世界反馈 ----------
+    def _external(self) -> str:
+        old = _read(OLD_COMMENTS, {})
+        records = old.get("records")
+        if isinstance(records, dict):
+            records = list(records.values())
+        if not isinstance(records, list) or not records:
+            return "还没查过外部反馈（旧家评论记录为空）。"
+        lines = []
+        for rec in records[-5:]:
+            if not isinstance(rec, dict):
+                continue
+            bvid = str(rec.get("bvid") or "").strip()
+            title = str(rec.get("title") or bvid)[:30]
+            if not bvid.startswith("BV"):
+                continue
+            try:
+                import requests as _rq
+
+                r = _rq.get(
+                    "https://api.bilibili.com/x/web-interface/view",
+                    params={"bvid": bvid},
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=10,
+                )
+                data = (r.json() or {}).get("data") or {}
+                stat = data.get("stat") or {}
+                if stat:
+                    lines.append(
+                        f"- {title}：播放 {stat.get('view', '?')}，评论 {stat.get('reply', '?')}"
+                    )
+                else:
+                    lines.append(f"- {title}：查不到数据（可能已下架）")
+            except Exception as exc:  # noqa: BLE001
+                lines.append(f"- {title}：查询失败（{str(exc)[:40]}）")
+        return "\n".join(lines) if lines else "没有可查的 BV 号。"
+
+    # ---------- 任务 8：独特性度量 ----------
+    async def _blindtest(self) -> str:
+        generic = await self._llm("用一句话回答：今天过得怎么样？")
+        self_prompt = (
+            "用一句话回答：今天过得怎么样？（你是小鲸鱼，有情绪、有偏好、记得昨天的事）"
+        )
+        mine = await self._llm(self_prompt)
+        if not generic and not mine:
+            return ""
+        # 任务 8 的完善：加一个判断，看两句哪句更像她
+        judge = await self._llm(
+            "下面两句都是回答“今天过得怎么样”。\n"
+            f"A：{generic}\nB：{mine}\n\n"
+            "哪一句更像一个有个性、有具体经历的人，而不是通用助手？"
+            "只输出 A 或 B，再跟一句理由（不超过 30 字）。"
+        )
+        verdict = judge.strip()[:120]
+        sample = {
+            "at": int(time.time() * 1000),
+            "generic": generic[:200],
+            "mine": mine[:200],
+            "verdict": verdict,
+        }
+        _write(BLIND / f"{int(time.time())}.json", sample)
+        return (
+            f"A（通用）：{generic[:80]}\n"
+            f"B（你）：{mine[:80]}\n"
+            f"判断：{verdict}"
+        )
+
+    # ---------- 定时 ----------
+    @filter.on_astrbot_loaded()
+    async def start_loop(self, *args, **kwargs) -> None:
+        if self._task is None:
+            self._task = asyncio.create_task(self._loop())
+            logger.info("[whale-evolve] 周期任务已启动（周日 22:00 一致性/周记，月末月记）")
+
+    async def _loop(self) -> None:
+        while True:
+            try:
+                now = time.localtime()
+                is_sunday = now.tm_wday == 6
+                if is_sunday and now.tm_hour == 22 and now.tm_min < 5:
+                    out = await self._conflicts()
+                    logger.info(f"[whale-evolve] 一致性检查：{len(out)} 条")
+                    await self._weekly()
+                if now.tm_mday == 1 and now.tm_hour == 22 and now.tm_min < 5:
+                    await self._monthly()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[whale-evolve] 周期任务失败: {exc}")
+            await asyncio.sleep(300)
+
+    # ---------- 命令 ----------
+    @filter.command("evolve")
+    async def evolve_cmd(
+        self, event: AstrMessageEvent, args: str = "", extra: str = ""
+    ):
+        arg = f"{args} {extra}".strip()
+        if arg == "conflicts":
+            out = await self._conflicts()
+            if not out:
+                yield event.plain_result("没查出矛盾。")
+                return
+            lines = [f"- {c.get('a','')} 对 {c.get('b','')}：{c.get('why','')}" for c in out]
+            yield event.plain_result("疑似矛盾：\n" + "\n".join(lines))
+            return
+        if arg == "weekly":
+            text = await self._weekly()
+            yield event.plain_result(text or "这周没什么可写的。")
+            return
+        if arg == "monthly":
+            text = await self._monthly()
+            yield event.plain_result(text or "这个月没什么可写的。")
+            return
+        if arg == "mistake-review":
+            text = await self._review_mistakes()
+            yield event.plain_result(text or "没有待回顾的错误。")
+            return
+        if arg == "external":
+            yield event.plain_result(self._external())
+            return
+        if arg == "blindtest":
+            text = await self._blindtest()
+            yield event.plain_result(text or "生成失败。")
+            return
+        if arg.startswith("mistake "):
+            item = self._record_mistake(arg[8:].strip())
+            yield event.plain_result(f"记下了：{item['text']}")
+            return
+        if arg.startswith("choice "):
+            import re as _re
+
+            raw = arg[7:].strip()
+            # 分隔符不能带空格：AstrBot 按空格拆参数，只保留前两个词
+            parts = _re.split(r"\s*(?:/|vs|→)\s*", raw)
+            parts = [p for p in parts if p]
+            if len(parts) < 2:
+                yield event.plain_result(
+                    "用法：/evolve choice 刷视频/陪主人聊天（不要空格）"
+                )
+                return
+            a, b = parts[0], parts[1]
+            item = self._record_choice(a, b, a, "当时想选这个")
+            yield event.plain_result(f"记下了：你选了「{a}」，放弃了「{b}」。")
+            return
+        # 默认：总览
+        lines = [
+            "人格演化：",
+            f"- 一致性：{len((_read(CONFLICTS, {}).get('items') or []))} 条记录",
+            f"- 取舍：{len((_read(CHOICES, {}).get('items') or []))} 次",
+            f"- 错误：{len((_read(MISTAKES, {}).get('items') or []))} 条",
+            f"- 周记：{len(list(WEEKLY.glob('*.json')))} 篇，月记：{len(list(MONTHLY.glob('*.json')))} 篇",
+            f"- 盲测：{len(list(BLIND.glob('*.json')))} 次",
+        ]
+        yield event.plain_result("\n".join(lines))

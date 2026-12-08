@@ -1,0 +1,12 @@
+name: astrbot_plugin_bili_browse
+author: local
+version: "0.1.0"
+desc: |
+  鲸鲸自己刷 B 站（简化版）：打开首页、收视频、记下来，
+  聊天时自然带一句。复用旧家 browser-cli.js（Edge CDP）。
+display_name: 刷B站
+short_desc: 自己去刷首页，记下刷到什么
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

@@ -1,0 +1,441 @@
+"""鲸鲸转述服务（whale-relay）
+
+作用：让旧家微信桥接以为自己在跟旧家内核说话，实际把对话转给 AstrBot。
+
+   微信 ←→ 旧家桥接（wechat_db + UIA）
+                ↓ POST /webhook/wechat  (127.0.0.1:8787)
+           本服务（监听 8787，伪装旧家内核）
+                ↓ POST /api/v1/chat      (127.0.0.1:6185, OpenAPI Key)
+           AstrBot（人格/插件/记忆）
+                ↓ SSE 回复
+           本服务 → {action:'reply', reply, bubbles} → 桥接发送
+
+只实现桥接真正会调的那几个接口，其余一律返回安全默认值。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import requests
+
+ASTROBOT = "http://127.0.0.1:6185"
+KEY_FILE = r"D:\whale-astrbot\.api-key"
+LOG_FILE = r"D:\whale-astrbot\relay.log"
+PORT = 8787
+
+STICKER_DIR = Path(r"D:\whale-girl\data\stickers")
+STICKER_GENERATION = "relay-gen-001"
+STICKER_MARK = re.compile(r"\[\[sticker:\s*([^\]]+?)\s*\]\]")
+STICKER_STRIP = re.compile(r"\[\[sticker:[^\]]*\]\]")
+PENDING: dict[str, dict] = {}
+
+OLD_CFG = r"D:\whale-girl\config.json"
+MASTER_WXID = "wxid_c5jpthmgpy6222"
+MASTER_NAME = "02"
+CARE_STATE = {"lastTs": 0, "day": "", "count": 0}
+PENDING_SHARE: dict = {}
+
+
+def _care_cfg() -> dict:
+    try:
+        with open(OLD_CFG, encoding="utf-8-sig") as f:
+            cfg = json.load(f)
+        care = cfg.get("care") or {}
+        if not isinstance(care, dict):
+            care = {}
+        return care
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _parse_window(raw: str) -> tuple[int, int] | None:
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*[-~到]\s*(\d{1,2}):(\d{2})\s*$", str(raw or ""))
+    if not m:
+        return None
+    sh, sm, eh, em = (int(x) for x in m.groups())
+    return sh * 60 + sm, eh * 60 + em
+
+
+def _in_windows(minutes: int, windows: list[tuple[int, int]]) -> bool:
+    for start, end in windows:
+        if start <= end:
+            if start <= minutes <= end:
+                return True
+        else:  # 跨零点
+            if minutes >= start or minutes <= end:
+                return True
+    return False
+
+
+def _care_due(last_ms: int, sent_today: int) -> dict:
+    care = _care_cfg()
+    if not care.get("enabled", True):
+        return {"due": False, "reason": "disabled"}
+    windows = [
+        w
+        for w in (_parse_window(x) for x in (care.get("windows") or ["09:00-23:00"]))
+        if w
+    ] or [(9 * 60, 23 * 60)]
+    now = time.localtime()
+    minutes = now.tm_hour * 60 + now.tm_min
+    if not _in_windows(minutes, windows):
+        return {"due": False, "reason": "out_of_window"}
+    every = int(care.get("everyMinutes") or 45) * 60 * 1000
+    if last_ms and time.time() * 1000 - last_ms < every:
+        return {"due": False, "reason": "too_soon"}
+    max_per_day = int(care.get("maxPerDay") or 1)
+    if sent_today >= max_per_day:
+        return {"due": False, "reason": "daily_cap"}
+    if not care.get("onlyMaster", True):
+        return {"due": False, "reason": "no_target"}
+    return {
+        "due": True,
+        "reason": "ok",
+        "target": {
+            "wxid": MASTER_WXID,
+            "name": MASTER_NAME,
+            "kind": "private",
+        },
+    }
+
+with open(KEY_FILE, encoding="utf-8") as f:
+    API_KEY = f.read().strip()
+
+_lock = threading.Lock()
+
+
+def log(msg: str) -> None:
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    print(line, flush=True)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def ask_astrobot(text: str, username: str, session_id: str) -> str:
+    """调用 AstrBot OpenAPI，把 SSE 里的 plain 段拼成完整回复。
+
+    连接被重置（10054）时重试一次——AstrBot 偶发断连会让她完全没回，
+    重试比“不回”便宜得多。
+    """
+    last_exc = None
+    for attempt in range(2):
+        try:
+            return _ask_once(text, username, session_id)
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt == 0:
+                log(f"转述失败，重试一次：{str(exc)[:100]}")
+                time.sleep(1)
+    raise last_exc  # type: ignore[misc]
+
+
+def _ask_once(text: str, username: str, session_id: str) -> str:
+    body = {
+        "username": username,
+        "session_id": session_id,
+        "message": text,
+        "enable_streaming": True,
+    }
+    headers = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
+    started = time.time()
+    reply_parts: list[str] = []
+    with requests.post(
+        f"{ASTROBOT}/api/v1/chat",
+        headers=headers,
+        json=body,
+        stream=True,
+        timeout=(10, 180),
+    ) as resp:
+        if resp.status_code != 200:
+            raise RuntimeError(f"astrobot http {resp.status_code}: {resp.text[:200]}")
+        for raw in resp.iter_lines(decode_unicode=True):
+            if not raw:
+                continue
+            if not raw.startswith("data:"):
+                continue
+            payload = raw[5:].strip()
+            if not payload:
+                continue
+            try:
+                event = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            etype = event.get("type")
+            chain_type = event.get("chain_type")
+            # AstrBot 的 reasoning / tool 流也用 type=plain 发，只靠 chain_type 区分。
+            # 不过滤会把模型的思考过程直接发到微信里。
+            if etype == "plain" and chain_type not in (
+                "reasoning",
+                "tool_call",
+                "tool_call_result",
+            ):
+                data = event.get("data")
+                if isinstance(data, str):
+                    reply_parts.append(data)
+            elif etype == "error":
+                log(f"astrobot error event: {str(event)[:300]}")
+    log(f"转述完成 {len(''.join(reply_parts))} 字，耗时 {time.time() - started:.1f}s")
+    return "".join(reply_parts).strip()
+
+
+def plan_sticker(category: str, chat: str, chat_username: str) -> dict | None:
+    """按模型给的分类挑一张图，登记成待发任务（桥接会来 claim）。"""
+    category = (category or "").strip()
+    if not category:
+        return None
+    d = STICKER_DIR / category
+    if not d.is_dir():
+        log(f"表情包分类不存在：{category!r}")
+        return None
+    files = [
+        p
+        for p in d.iterdir()
+        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".gif", ".webp")
+    ]
+    if not files:
+        log(f"表情包分类没有图：{category!r}")
+        return None
+    path = str(random.choice(files))
+    job_id = str(uuid.uuid4())
+    PENDING[job_id] = {
+        "id": job_id,
+        "generation": STICKER_GENERATION,
+        "path": path,
+        "chat": chat,
+        "chatUsername": chat_username,
+        "status": "sending",
+    }
+    log(f"表情包排程：{category} → {Path(path).name}")
+    return {
+        "id": job_id,
+        "generation": STICKER_GENERATION,
+        "chatUsername": chat_username,
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "WhaleRelay/0.1"
+
+    # ---------- 基础工具 ----------
+    def _json(self, obj: dict, status: int = 200) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _body(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def log_message(self, fmt: str, *args) -> None:  # 静默默认访问日志
+        return
+
+    # ---------- 路由 ----------
+    def do_GET(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path
+        if path == "/healthz":
+            # 桥接的 wait_for_server 要求 service == "whale-girl"，这里必须保持一致
+            return self._json(
+                {"ok": True, "up": True, "service": "whale-girl", "pid": os.getpid()}
+            )
+        if path == "/api/reminders/due":
+            return self._json({"ok": True, "items": [], "nextDueAt": 0})
+        if path == "/api/care/due":
+            qs = parse_qs(urlparse(self.path).query)
+            try:
+                last_ms = int((qs.get("last") or ["0"])[0] or 0)
+            except ValueError:
+                last_ms = 0
+            try:
+                sent = int((qs.get("sentToday") or ["0"])[0] or 0)
+            except ValueError:
+                sent = 0
+            return self._json(_care_due(last_ms, sent))
+        if path == "/api/care":
+            chat = (parse_qs(urlparse(self.path).query).get("chat") or [""])[0]
+            # 有分享素材就优先用它，否则走普通搭话
+            share = PENDING_SHARE.get("videos") or []
+            if share:
+                titles = "；".join(str(v)[:36] for v in share[:4])
+                prompt = (
+                    "（这是你主动发起的对话，不是对方先说话。）你刚在 B 站刷到这些："
+                    f"{titles}。挑一个你最想说的，用一两句自然的话分享给主人，"
+                    "带一点你自己的判断或吐槽，别像报菜名，别解释你为什么发消息。"
+                )
+            else:
+                prompt = (
+                    "（这是你主动发起的对话，不是对方先说话。）你现在没什么特别的事，"
+                    "想找主人说句话。用一两句自然的话开头，别问「在吗」，别解释自己为什么发消息。"
+                )
+            try:
+                text = ask_astrobot(prompt, MASTER_WXID, f"care:{int(time.time())}")
+            except Exception as exc:  # noqa: BLE001
+                log(f"主动搭话生成失败: {exc}")
+                return self._json({"ok": False, "error": str(exc)[:200]})
+            text = STICKER_STRIP.sub("", text or "").strip()
+            if share:
+                PENDING_SHARE.pop("videos", None)
+                log(f"主动分享生成 {len(text)} 字（素材 {len(share)} 条）")
+            else:
+                log(f"主动搭话生成 {len(text)} 字")
+            return self._json({"ok": True, "text": text})
+        if path == "/api/stickers/gate":
+            qs = parse_qs(urlparse(self.path).query)
+            job_id = (qs.get("id") or [""])[0]
+            jobs = [j for j in PENDING.values() if j["status"] == "sending"]
+            if job_id:
+                jobs = [j for j in jobs if j["id"] == job_id]
+            return self._json(
+                {
+                    "ok": True,
+                    "enabled": True,
+                    "generation": STICKER_GENERATION,
+                    "jobs": jobs,
+                }
+            )
+        if path == "/api/stickers/pending":
+            return self._json({"ok": True, "items": []})
+        if path.startswith("/api/moments/"):
+            return self._json({"ok": False, "error": "moments_disabled"})
+        return self._json({"ok": True})
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path
+        if path == "/webhook/wechat":
+            return self.webhook_wechat()
+
+        # 桥接会用到的内核接口：全部给安全默认值
+        if path == "/api/bridge/heartbeat":
+            return self._json({"ok": True})
+        if path == "/api/wechat/send-permission":
+            return self._json({"ok": True, "allowed": True})
+        if path == "/api/wechat/contacts/sync":
+            return self._json({"ok": True, "saved": 0})
+        if path == "/api/share/pending":
+            body = self._body()
+            videos = body.get("videos") or []
+            if isinstance(videos, list) and videos:
+                PENDING_SHARE["videos"] = [str(v)[:80] for v in videos[:5]]
+                log(f"收到分享素材 {len(PENDING_SHARE['videos'])} 条")
+            return self._json({"ok": True})
+        if path == "/api/care/sent":
+            body = self._body()
+            now = time.time()
+            today = time.strftime("%Y-%m-%d")
+            if CARE_STATE.get("day") != today:
+                CARE_STATE["day"] = today
+                CARE_STATE["count"] = 0
+            CARE_STATE["lastTs"] = now
+            CARE_STATE["count"] += 1
+            log(f"主动搭话已发 → {body.get('name')}（今日第 {CARE_STATE['count']} 次）")
+            return self._json({"ok": True})
+        if path == "/api/reminders/ack":
+            return self._json({"ok": True})
+        if path == "/api/stickers/claim":
+            body = self._body()
+            job = PENDING.get(str(body.get("id") or ""))
+            if not job:
+                return self._json({"ok": False, "error": "job not found"}, 404)
+            log(f"表情包领取：{Path(job['path']).name}")
+            return self._json({"ok": True, "item": job})
+        if path == "/api/stickers/ack":
+            body = self._body()
+            job = PENDING.pop(str(body.get("id") or ""), None)
+            log(f"表情包结果：{body.get('status')} {body.get('error') or ''}")
+            return self._json({"ok": True})
+        if path == "/api/stickers/cancel":
+            return self._json({"ok": True})
+        if path == "/api/vision":
+            # 没有旧家视觉时返回空串，桥接会当作“没识别出来”，不会崩
+            return self._json({"ok": True, "text": ""})
+        if path.startswith("/api/moments/"):
+            return self._json({"ok": False, "error": "moments_disabled"})
+        return self._json({"ok": True})
+
+    def webhook_wechat(self) -> None:
+        body = self._body()
+        text = str(body.get("text") or "").strip()
+        chat_id = str(body.get("chat_id") or "").strip()
+        user_id = str(body.get("user_id") or "").strip()
+        chat_type = str(body.get("chat_type") or "private")
+        nickname = str(body.get("nickname") or "").strip()
+
+        if not text:
+            return self._json({"ok": True, "action": "ignore", "reason": "no_text"})
+
+        # 只做单聊：群聊不接（群里的陌生人边界、@ 唤醒、多人群发言都不在范围内）
+        if chat_type != "private":
+            log(f"忽略 [{chat_type}] 消息（只处理单聊）")
+            return self._json(
+                {"ok": True, "action": "ignore", "reason": "group_not_supported"}
+            )
+
+        log(f"收到 [{chat_type}] {nickname or user_id} → {text[:80]}")
+        username = user_id or "wechat_unknown"
+        session_id = f"wechat:{chat_type}:{chat_id or user_id}"
+
+        with _lock:  # 串行化，先保证正确性
+            try:
+                reply = ask_astrobot(text, username, session_id)
+            except Exception as exc:  # noqa: BLE001
+                log(f"转述失败: {exc}")
+                return self._json(
+                    {"ok": True, "action": "ignore", "reason": "relay_error", "error": str(exc)[:200]}
+                )
+
+        # 解析模型写的 [[sticker:分类]]，从正文里剥干净
+        match = STICKER_MARK.search(reply or "")
+        category = match.group(1).strip() if match else ""
+        reply = STICKER_STRIP.sub("", reply or "").strip()
+        sticker = plan_sticker(category, chat_id, user_id) if category else None
+
+        if not reply and not sticker:
+            return self._json({"ok": True, "action": "ignore", "reason": "empty_reply"})
+
+        payload = {
+            "ok": True,
+            "action": "reply",
+            "reply": reply or "……",
+            "bubbles": [reply] if reply else [],
+            "mention": "",
+            "reason": "relayed",
+        }
+        if sticker:
+            payload["sticker"] = sticker
+            if not reply:
+                payload["stickerOnly"] = True
+        return self._json(payload)
+
+
+def main() -> None:
+    log(f"whale-relay 启动，监听 127.0.0.1:{PORT} → {ASTROBOT}")
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    server.daemon_threads = True
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

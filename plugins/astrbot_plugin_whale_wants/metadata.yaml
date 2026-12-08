@@ -1,0 +1,13 @@
+name: astrbot_plugin_whale_wants
+author: local
+version: "0.1.0"
+desc: |
+  鲸鲸的心愿单（任务 2 自主生活）：她可以自己记“我想做……”，
+  每天 15:00 自己去做一件，结果写进日记。
+  命令：/wants（查看）、/wants add 我想看完那个视频
+display_name: 鲸鲸心愿单
+short_desc: 她自己想做的事
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

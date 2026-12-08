@@ -1,0 +1,58 @@
+# 第三方 / 运行时（不进仓库）
+AstrBot/
+python/
+venv/
+backup/
+
+# 密钥与凭证（绝不进仓库）
+.token
+.api-key
+*.key
+*.pem
+
+# 安装包 / 大文件
+dashboard.zip
+python-*.exe
+*.exe
+
+# 运行数据（不进仓库）
+data/*
+data/plugins/*/data/
+plugins/*/data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.tmp
+*.tmp-*
+*.corrupt-*
+
+# 调试 / 测试产物（不进仓库）
+probe.png
+verify-report.json
+_*.py
+test-*.py
+debug-*.py
+apply-*.py
+bind-*.py
+create-*.py
+query-*.py
+probe-*.py
+measure.py
+verify-*.py
+migrate-*.py
+clean-*.py
+*.txt
+provider-request-dump.json
+perf-*.md
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

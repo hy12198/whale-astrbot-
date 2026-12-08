@@ -1,0 +1,305 @@
+"""能力中间层（capability-broker 的 Python 重写，去掉工单系统）。
+
+保留：
+  - 能力目录（读旧家 registry.json，20 条，作为“我会什么”）
+  - 适配器（浏览器 / ffmpeg / 桌面 / 文件 / 记忆）
+  - 权限闸：只读自动执行，写操作先记待确认，主人说“确认”才执行
+
+去掉：
+  - capability-requests 工单系统（DSH 对话本身就是实施通道）
+
+执行器全部复用旧家资产（只读）：
+  node.exe browser-cli.js / runtime/ffmpeg / desktop-control/desktop.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import subprocess
+import time
+from pathlib import Path
+
+from astrbot.api import logger, star
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.provider import ProviderRequest
+
+OLD = Path(r"D:\whale-girl")
+NODE = OLD / "runtime" / "node.exe"
+BROWSER_CLI = OLD / "data" / "cli-anything" / "browser-cli.js"
+FFMPEG = OLD / "runtime" / "ffmpeg" / "bin" / "ffmpeg.exe"
+DESKTOP = OLD / "data" / "desktop-control" / "desktop.py"
+OLD_PYTHON = OLD / "runtime" / "python" / "python.exe"
+REGISTRY = OLD / "data" / "capabilities" / "registry.json"
+MEMORY_DIR = OLD / "data" / "memory" / "chats"
+
+MASTER_WXID = "wxid_c5jpthmgpy6222"
+DATA_DIR = Path(__file__).parent / "data"
+STATE_FILE = DATA_DIR / "state.json"
+MEDIA_ROOT = Path(r"D:\whale-astrbot\data\media")
+PENDING_TTL = 600  # 10 分钟
+
+# 只留无歧义的确认词；“好的/可以/ok”这类日常用语太容易误触发
+CONFIRM_WORDS = re.compile(r"^(确认|确定|执行|确认执行|干吧)$", re.I)
+
+
+def _is_master(event: AstrMessageEvent) -> bool:
+    try:
+        uid = str(event.get_sender_id() or "")
+    except Exception:  # noqa: BLE001
+        return False
+    return uid == MASTER_WXID
+
+
+def _run(cmd: list[str], timeout: int = 120) -> dict:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "timeout"}
+    text = (proc.stdout or "").strip()
+    if not text:
+        return {"ok": False, "error": "empty_output", "detail": (proc.stderr or "")[-300:]}
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return {"ok": True, "text": text[:1500]}
+
+
+def _brief(data: dict, limit: int = 1200) -> str:
+    if not data.get("ok"):
+        return f"失败：{data.get('error')} {str(data.get('detail') or '')[:200]}"
+    parts = []
+    for key in ("title", "url"):
+        if data.get(key):
+            parts.append(f"{key}：{data[key]}")
+    text = str(data.get("text") or "").strip()
+    if text:
+        parts.append(text[:limit])
+    return "\n".join(parts)[:limit] or "完成，但没有可读输出。"
+
+
+class Main(star.Star):
+    def __init__(self, context: star.Context) -> None:
+        self.context = context
+        self.pending: dict[str, dict] = {}
+        try:
+            self.registry = json.loads(REGISTRY.read_text(encoding="utf-8-sig"))
+            caps = self.registry.get("capabilities") or []
+        except Exception:  # noqa: BLE001
+            caps = []
+        self.caps = caps
+        logger.info(f"[capability] 能力目录 {len(caps)} 条，待确认动作={bool(self.pending)}")
+
+    # ---------------- 只读能力 ----------------
+
+    @filter.llm_tool(name="cap_web_read")
+    async def cap_web_read(self, event: AstrMessageEvent, url: str):
+        """读取一个网页的正文和可点击元素。需要看网页、查正文、点链接时用。
+
+        Args:
+            url(string): 完整网址
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        data = await asyncio.to_thread(_run, [str(NODE), str(BROWSER_CLI), "open", url])
+        return _brief(data)
+
+    @filter.llm_tool(name="cap_file_read")
+    async def cap_file_read(self, event: AstrMessageEvent, path: str):
+        """读取本地文本文件（只读，最多 4000 字）。
+
+        Args:
+            path(string): 文件绝对路径
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        # 只读白名单：限制在项目/档案目录内，防止被提示注入后读 .api-key 或系统文件
+        allowed_roots = (
+            Path(r"D:\whale-astrbot"),
+            Path(r"D:\whale-girl"),
+            Path(r"D:\DeepSeekHarness\memory"),
+        )
+        try:
+            target = Path(path).resolve()
+        except OSError:
+            return "路径不合法。"
+        if not any(
+            str(target).startswith(str(root.resolve()) + "\\") or str(target) == str(root.resolve())
+            for root in allowed_roots
+        ):
+            return "这个路径不在允许范围内（只读项目与档案目录）。"
+        try:
+            with target.open("r", encoding="utf-8-sig", errors="replace") as f:
+                text = f.read(8000)
+        except Exception as exc:  # noqa: BLE001
+            return f"读不了：{exc}"
+        return text[:4000]
+
+    @filter.llm_tool(name="cap_memory_search")
+    async def cap_memory_search(self, event: AstrMessageEvent, query: str):
+        """在自己的记忆里搜索关键词（人物卡 + 情节），找不到就说找不到。
+
+        Args:
+            query(string): 要搜的词
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        q = (query or "").strip()
+        if not q:
+            return "要搜什么？"
+        hits: list[str] = []
+        for path in MEMORY_DIR.rglob("*.json"):
+            try:
+                raw = path.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            if q not in raw:
+                continue
+            for line in raw.split(","):
+                if q in line and len(line) > 8:
+                    hits.append(line.strip()[:120])
+            if len(hits) >= 8:
+                break
+        return "\n".join(hits[:8]) if hits else "没搜到。"
+
+    # ---------------- 写操作（先确认） ----------------
+
+    def _queue_write(self, action: dict, summary: str, event: AstrMessageEvent) -> str:
+        """按会话隔离待确认动作——不能让 A 会话排队的动作被 B 会话确认。"""
+        sid = str(getattr(event, "unified_msg_origin", "") or "")
+        self.pending[sid] = {
+            "action": action,
+            "summary": summary,
+            "at": time.time(),
+        }
+        self._save_state()
+        return f"这个动作会改东西，我先不动手。要做的：{summary}。你回「确认」我就执行（10 分钟内有效）。"
+
+    def _save_state(self) -> None:
+        # 待确认动作是内存态（10 分钟 TTL），不落盘——
+        # 落盘但重启不读回只会留下误导性的死数据。
+        return
+
+    @filter.llm_tool(name="cap_media_process")
+    async def cap_media_process(
+        self,
+        event: AstrMessageEvent,
+        input_path: str,
+        output_path: str,
+        args: str = "-y",
+    ):
+        """用 ffmpeg 处理音视频/图片（写操作，会生成新文件，需要确认）。
+
+        Args:
+            input_path(string): 输入文件绝对路径
+            output_path(string): 输出文件绝对路径
+            args(string): ffmpeg 参数，默认 -y
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        # 输出必须落在媒体目录内，且不允许模型覆写任意系统文件
+        try:
+            out = Path(output_path).resolve()
+            MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
+            if not str(out).startswith(str(MEDIA_ROOT.resolve()) + "\\"):
+                return f"输出路径必须在 {MEDIA_ROOT} 下。"
+        except OSError:
+            return "输出路径不合法。"
+        # 过滤掉会改变输入/强制覆盖的参数（-i/-y/-f 由代码自己控制）
+        safe = [
+            a
+            for a in str(args or "").split()
+            if a not in ("-y", "-i", "-f") and not a.startswith("-i")
+        ]
+        return self._queue_write(
+            {
+                "kind": "media",
+                "cmd": [str(FFMPEG), *safe, "-i", input_path, output_path],
+            },
+            f"用 ffmpeg 把 {input_path} 处理成 {output_path}",
+            event,
+        )
+
+    @filter.llm_tool(name="cap_desktop")
+    async def cap_desktop(
+        self, event: AstrMessageEvent, action: str, text: str = ""
+    ):
+        """操作桌面（写操作，会动鼠标键盘，需要确认）。action 例：screenshot / click / type。
+
+        Args:
+            action(string): screenshot / click / type
+            text(string): type 时要输入的文字
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        return self._queue_write(
+            {"kind": "desktop", "action": action, "text": text},
+            f"在桌面上执行 {action} {text[:20]}",
+            event,
+        )
+
+    # ---------------- 确认闸 ----------------
+
+    @filter.on_llm_request()
+    async def confirm_gate(
+        self, event: AstrMessageEvent, req: ProviderRequest
+    ) -> None:
+        # 第一道：只认主人（否则任何陌生人回一句“确认”就能执行写操作）
+        if not _is_master(event):
+            return
+        text = (req.prompt or "").strip()
+        if not CONFIRM_WORDS.match(text):
+            return
+        sid = str(getattr(event, "unified_msg_origin", "") or "")
+        entry = self.pending.get(sid)
+        if not entry:
+            return
+        # 第二道：过期作废
+        if time.time() - float(entry.get("at") or 0) > PENDING_TTL:
+            self.pending.pop(sid, None)
+            self._save_state()
+            req.system_prompt += (
+                "\n\n【待确认动作已过期】超过 10 分钟，请重新发起。\n"
+            )
+            return
+        action = entry["action"]
+        summary = entry.get("summary") or ""
+        self.pending.pop(sid, None)
+        self._save_state()
+        ok, detail = await asyncio.to_thread(self._execute_pending, action)
+        req.system_prompt += (
+            f"\n\n【待确认动作已执行】{summary}。"
+            f"结果：{'成功' if ok else '失败'}。{detail[:300]}\n"
+        )
+
+    def _execute_pending(self, action: dict) -> tuple[bool, str]:
+        kind = action.get("kind")
+        try:
+            if kind == "media":
+                # ffmpeg 把日志写 stderr、stdout 为空，不能复用 _run 的 JSON 判定
+                proc = subprocess.run(
+                    action["cmd"], capture_output=True, timeout=300
+                )
+                detail = (proc.stderr or b"").decode("utf-8", "replace")[-300:]
+                return proc.returncode == 0, detail
+            if kind == "desktop":
+                cmd = [str(OLD_PYTHON), str(DESKTOP)]
+                if action.get("action") == "screenshot":
+                    cmd.append("screenshot")
+                elif action.get("action") == "type":
+                    cmd += ["type", str(action.get("text") or "")]
+                else:
+                    cmd.append(str(action.get("action")))
+                data = _run(cmd, 60)
+                return bool(data.get("ok")), str(data)[:300]
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)
+        return False, "未知动作"

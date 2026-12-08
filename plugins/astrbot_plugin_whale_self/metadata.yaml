@@ -1,0 +1,13 @@
+name: astrbot_plugin_whale_self
+author: local
+version: "0.1.0"
+desc: |
+  鲸鲸的自我模型：她能自己改偏好/观点/说话习惯，核心性格走渐变（±0.1、48 小时一次、0.1–1.0）。
+  自省每天 22:30，高情绪可加急；改完通知一句，/self rollback N 可回滚。
+  方案见 docs/鲸鲸-自我修改方案.md。
+display_name: 鲸鲸自我模型
+short_desc: 自己改自己，但有速度和红线
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

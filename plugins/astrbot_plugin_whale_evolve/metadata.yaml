@@ -1,0 +1,13 @@
+name: astrbot_plugin_whale_evolve
+author: local
+version: "0.1.0"
+desc: |
+  鲸鲸人格演化（任务 3–8 雏形）：一致性检验、周记/月记、取舍记录、
+  错误回顾、外部反馈、盲测样本。全部是雏形，数据先落盘。
+  命令：/evolve（总览）、/evolve conflicts|weekly|monthly|mistake-review|external|blindtest
+display_name: 人格演化
+short_desc: 一致性 / 周记 / 取舍 / 错误 / 盲测
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

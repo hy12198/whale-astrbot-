@@ -1,0 +1,12 @@
+name: z_astrbot_plugin_context_bus
+author: local
+version: "0.1.0"
+desc: |
+  信息总线：在 system_prompt 拼完之后去重、控预算。
+  靠 z_ 前缀最后加载，不要求其他插件改代码。
+display_name: 信息总线
+short_desc: 去重 + 预算 + 记录注入量
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

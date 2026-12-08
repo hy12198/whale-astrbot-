@@ -1,0 +1,128 @@
+"""鲸鲸记忆插件：按当前说话人注入人物卡。
+
+Phase 1 最小版：
+- 启动时加载 data/people/*.json（由 migrate-memory.py 从旧家复制）
+- on_llm_request 时按 sender uid 匹配，拼一段 ≤900 字的记忆注入 system
+- 只读，不写回（写回等星图阶段）
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from astrbot.api import logger, star
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.provider import ProviderRequest
+
+DATA_DIR = Path(__file__).parent / "data"
+MAX_CHARS = 900
+
+
+def _load_cards() -> dict[str, list[dict]]:
+    """uid -> 按 lastSeenAt 倒序的卡片列表。"""
+    cards: dict[str, list[dict]] = {}
+    people_dir = DATA_DIR / "people"
+    if not people_dir.exists():
+        return cards
+    for path in people_dir.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        uid = str(data.get("uid") or "")
+        if not uid:
+            continue
+        if not isinstance(data, dict):
+            continue
+        cards.setdefault(uid, []).append(data)
+    for items in cards.values():
+        items.sort(
+            key=lambda c: (
+                float(c.get("lastSeenAt"))
+                if isinstance(c.get("lastSeenAt"), (int, float))
+                else 0
+            ),
+            reverse=True,
+        )
+    return cards
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _build_memory(card: dict) -> str:
+    lines: list[str] = []
+    name = card.get("name") or card.get("nickname") or card.get("uid")
+    lines.append(f"【你记得的关于 {name} 的事】")
+
+    traits = [t for t in (card.get("traits") or []) if not t.get("deleted")]
+    traits.sort(key=lambda t: t.get("confidence") or 0, reverse=True)
+    if traits:
+        picked = [str(t.get("text") or "").strip() for t in traits[:6]]
+        picked = [p for p in picked if p]
+        if picked:
+            lines.append("性格与习惯：" + "；".join(picked))
+
+    prefs = [p for p in (card.get("preferences") or []) if not p.get("deleted") and not p.get("superseded")]
+    prefs.sort(key=lambda p: (p.get("mentions") or 0, p.get("lastMentionedAt") or 0), reverse=True)
+    if prefs:
+        picked = [str(p.get("text") or "").strip() for p in prefs[:8]]
+        picked = [p for p in picked if p]
+        if picked:
+            lines.append("偏好与事实：" + "；".join(picked))
+
+    events = [e for e in (card.get("events") or []) if not e.get("deleted")]
+    events.sort(key=lambda e: (e.get("date") or "", e.get("createdAt") or 0), reverse=True)
+    if events:
+        lines.append("最近发生：")
+        for e in events[:5]:
+            title = _clip(e.get("title") or "", 30)
+            summary = _clip(e.get("summary") or "", 70)
+            date = e.get("date") or ""
+            lines.append(f"- {date} {title}：{summary}")
+
+    threads = [t for t in (card.get("threads") or []) if not t.get("deleted") and t.get("status") != "closed"]
+    if threads:
+        picked = [_clip(t.get("text") or "", 60) for t in threads[:3]]
+        picked = [p for p in picked if p]
+        if picked:
+            lines.append("还挂着的线索：" + "；".join(picked))
+
+    text = "\n".join(lines)
+    if len(text) > MAX_CHARS:
+        text = text[: MAX_CHARS - 1] + "…"
+    return text
+
+
+class Main(star.Star):
+    def __init__(self, context: star.Context) -> None:
+        self.context = context
+        self.cards = _load_cards()
+        self._hit_log: dict[str, float] = {}
+        logger.info(f"[whale-memory] 加载 {sum(len(v) for v in self.cards.values())} 张人物卡，{len(self.cards)} 个 uid")
+
+    @filter.on_llm_request()
+    async def inject_memory(
+        self, event: AstrMessageEvent, req: ProviderRequest
+    ) -> None:
+        try:
+            uid = str(event.get_sender_id() or "")
+        except Exception:  # noqa: BLE001
+            uid = ""
+        if not uid:
+            return
+        cards = self.cards.get(uid)
+        if not cards:
+            return
+        # 同一 uid 多张卡时取最新的（旧家也有测试号，按 lastSeenAt 倒序）
+        block = _build_memory(cards[0])
+        req.system_prompt += f"\n\n<memory>\n{block}\n</memory>\n"
+
+        now = time.time()
+        if now - self._hit_log.get(uid, 0) > 60:
+            self._hit_log[uid] = now
+            logger.info(f"[whale-memory] 命中 {uid}，注入 {len(block)} 字")

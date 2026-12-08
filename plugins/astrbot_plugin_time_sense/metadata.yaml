@@ -1,0 +1,10 @@
+name: astrbot_plugin_time_sense
+author: local
+version: "0.1.0"
+desc: 时间锚点：给模型可推理的“现在”、今天/昨天/前天/明天/后天的绝对日期。
+display_name: 时间锚点
+short_desc: 日期换算，别把昨天说成今天
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

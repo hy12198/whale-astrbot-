@@ -1,0 +1,12 @@
+name: astrbot_plugin_sticker_hunter
+author: local
+version: "0.1.0"
+desc: |
+  表情包猎人（简化版）：Bing 图搜 → 下载 → 尺寸/格式校验 → 存进旧家图库。
+  用法：/hunt 分类名 [关键词]
+display_name: 表情包猎人
+short_desc: 自己去网上找表情包入库
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

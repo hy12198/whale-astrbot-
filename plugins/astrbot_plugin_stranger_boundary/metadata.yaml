@@ -1,0 +1,10 @@
+name: astrbot_plugin_stranger_boundary
+author: local
+version: "0.1.0"
+desc: 陌生人身份边界：只回答「主人是谁」这一层关系，不走模型自由发挥。
+display_name: 身份边界
+short_desc: 陌生人问主人身份时的固定回答
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"
