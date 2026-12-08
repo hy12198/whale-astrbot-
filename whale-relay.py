@@ -63,6 +63,9 @@ def _parse_window(raw: str) -> tuple[int, int] | None:
     if not m:
         return None
     sh, sm, eh, em = (int(x) for x in m.groups())
+    # 非法时间要拦住：25:00 这种会让窗口判断变成永远为真
+    if sh > 23 or eh > 23 or sm > 59 or em > 59:
+        return None
     return sh * 60 + sm, eh * 60 + em
 
 
