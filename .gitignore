@@ -3,6 +3,9 @@ AstrBot/
 python/
 venv/
 backup/
+runtime/
+memory/
+state/
 
 # 密钥与凭证（绝不进仓库）
 .token
