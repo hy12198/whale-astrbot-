@@ -114,7 +114,7 @@ class Main(star.Star):
 
     @filter.on_astrbot_loaded()
     async def start_daily(self, *args, **kwargs) -> None:
-        """每天 23:30 左右自动写一次日记（已经写过就跳过）。"""
+        """每天 21:15 左右自动写一次日记（已经写过就跳过）。"""
         import asyncio
 
         if self._task is None:
@@ -128,7 +128,7 @@ class Main(star.Star):
             try:
                 now = time.localtime()
                 today = time.strftime("%Y-%m-%d")
-                if now.tm_hour == 23 and 30 <= now.tm_min < 45:
+                if now.tm_hour == 21 and 15 <= now.tm_min < 30:
                     row = self.con.execute(
                         "SELECT 1 FROM diary_entries WHERE day=?", (today,)
                     ).fetchone()
@@ -324,3 +324,4 @@ class Main(star.Star):
             yield event.plain_result("今天没什么想说的，不写也行。")
             return
         yield event.plain_result(text)
+

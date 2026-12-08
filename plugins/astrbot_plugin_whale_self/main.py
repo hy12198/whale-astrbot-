@@ -6,7 +6,7 @@
 
 红线（不改）：名字、身份、主人关系、安全边界、customPrompt、系统规则。
 
-自省：每天 22:30，或情绪 intensity>=0.7 且距上次>=12h。
+自省：每天 22:00，或情绪 intensity>=0.7 且距上次>=12h。
 审核：改完通知一句，主人可 /self rollback N 回滚。
 """
 
@@ -37,7 +37,7 @@ EMOTION_STATE = Path(
 OLD_SELF = Path(r"D:\whale-girl\data\persona-self\self.json")
 
 REFLECT_HOUR = 22
-REFLECT_MIN = 30
+REFLECT_MIN = 0
 MIN_INTERVAL_HOURS = 48
 TRAIT_STEP = 0.10
 TRAIT_MIN = 0.10
@@ -228,7 +228,7 @@ class Main(star.Star):
     async def start_loop(self, *args, **kwargs) -> None:
         if self._task is None:
             self._task = asyncio.create_task(self._loop())
-            logger.info("[whale-self] 自省任务已启动（22:30 + 高情绪）")
+            logger.info("[whale-self] 自省任务已启动（22:00 + 高情绪）")
 
     async def _loop(self) -> None:
         while True:
@@ -451,3 +451,4 @@ class Main(star.Star):
         for it in items[:12]:
             lines.append(f"- [{it.get('key')}] {it.get('text')}")
         yield event.plain_result("\n".join(lines))
+

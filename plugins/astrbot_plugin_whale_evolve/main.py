@@ -371,18 +371,18 @@ class Main(star.Star):
     async def start_loop(self, *args, **kwargs) -> None:
         if self._task is None:
             self._task = asyncio.create_task(self._loop())
-            logger.info("[whale-evolve] 周期任务已启动（周日 22:00 一致性/周记，月末月记）")
+            logger.info("[whale-evolve] 周期任务已启动（周日 21:00 一致性/周记，月末月记）")
 
     async def _loop(self) -> None:
         while True:
             try:
                 now = time.localtime()
                 is_sunday = now.tm_wday == 6
-                if is_sunday and now.tm_hour == 22 and now.tm_min < 5:
+                if is_sunday and now.tm_hour == 21 and now.tm_min < 10:
                     out = await self._conflicts()
                     logger.info(f"[whale-evolve] 一致性检查：{len(out)} 条")
                     await self._weekly()
-                if now.tm_mday == 1 and now.tm_hour == 22 and now.tm_min < 5:
+                if now.tm_mday == 1 and now.tm_hour == 21 and 10 <= now.tm_min < 20:
                     await self._monthly()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[whale-evolve] 周期任务失败: {exc}")
@@ -451,3 +451,4 @@ class Main(star.Star):
             f"- 盲测：{len(list(BLIND.glob('*.json')))} 次",
         ]
         yield event.plain_result("\n".join(lines))
+

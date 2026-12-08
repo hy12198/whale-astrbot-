@@ -117,13 +117,13 @@ class Main(star.Star):
             try:
                 now = time.localtime()
                 # 每月 1 日 03:00：90 天前的日记进温层
-                if now.tm_mday == 1 and now.tm_hour == 3 and now.tm_min < 10:
+                if now.tm_mday == 1 and now.tm_hour == 21 and 30 <= now.tm_min < 40:
                     self._do_archive()
                 # 每月 1 日 04:00：2 年以上的归档压年度摘要
-                if now.tm_mday == 1 and now.tm_hour == 4 and now.tm_min < 10:
+                if now.tm_mday == 1 and now.tm_hour == 21 and 40 <= now.tm_min < 50:
                     await self._do_cold()
                 # 每年 1 月 1 日 05:00：记忆卡重写
-                if now.tm_mon == 1 and now.tm_mday == 1 and now.tm_hour == 5 and now.tm_min < 10:
+                if now.tm_mon == 1 and now.tm_mday == 1 and now.tm_hour == 21 and 50 <= now.tm_min < 60:
                     await self._rewrite_card()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[xingxi] 归档失败: {exc}")
@@ -243,7 +243,7 @@ class Main(star.Star):
 
             self._task = asyncio.create_task(self._consolidate_loop())
             asyncio.create_task(self._archive_loop())
-            logger.info("[xingxi] 记忆卡巩固任务已启动（周日 23:00），归档任务已启动（每月 1 日）")
+            logger.info("[xingxi] 记忆卡巩固任务已启动（周日 22:20），归档任务已启动（每月 1 日 21:30）")
 
     async def _consolidate_loop(self) -> None:
         import asyncio
@@ -251,7 +251,7 @@ class Main(star.Star):
         while True:
             try:
                 now = time.localtime()
-                if now.tm_wday == 6 and now.tm_hour == 23 and now.tm_min < 10:
+                if now.tm_wday == 6 and now.tm_hour == 22 and 20 <= now.tm_min < 30:
                     if not self._consolidated_this_week():
                         await self._consolidate()
             except Exception as exc:  # noqa: BLE001
@@ -464,3 +464,4 @@ class Main(star.Star):
         if now - self._last_hit > 60:
             self._last_hit = now
             logger.info(f"[xingxi] 注入 {len(block)} 字，query={query[:30]!r}")
+
