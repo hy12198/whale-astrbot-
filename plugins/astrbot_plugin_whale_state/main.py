@@ -18,7 +18,6 @@ from astrbot.api import star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 
-OLD = Path(r"D:\whale-girl\data")
 STATE = Path(r"D:\whale-astrbot\state")
 # 自我模型由 astrbot_plugin_whale_self 负责；这里只在旧档存在时兜底
 SELF_FILE = STATE / "self.json"

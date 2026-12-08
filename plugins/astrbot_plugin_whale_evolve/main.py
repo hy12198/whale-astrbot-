@@ -35,7 +35,7 @@ SELF_FILE = Path(
 DIARY_DB = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_diary\data\memory.db"
 )
-OLD_COMMENTS = Path(r"D:\whale-girl\data\plugins\comment-feedback.data\state.json")
+OLD_COMMENTS = Path(r"D:\whale-astrbot\state\comment-feedback.json")
 
 
 def _read(path: Path, fallback):

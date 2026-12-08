@@ -14,7 +14,7 @@ from astrbot.api import logger, star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 
-MEMES = Path(r"D:\whale-girl\data\meme-wiki\memes.json")
+MEMES = Path(r"D:\whale-astrbot\data\meme-wiki\memes.json")
 MAX_CHARS = 760
 
 MEME_INTENT = re.compile(
