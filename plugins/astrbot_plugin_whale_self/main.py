@@ -327,7 +327,10 @@ class Main(star.Star):
             return
         ok, note = self._apply_change(change)
         if ok:
-            self.self_data["lastReflectAt"] = int(time.time() * 1000)
+            # 只有定时/高情绪触发的自省才更新 lastReflectAt；
+            # 手动 /self reflect 不该占掉 48 小时窗口，否则定时自省会被跳过。
+            if reason != "手动触发":
+                self.self_data["lastReflectAt"] = int(time.time() * 1000)
             self.self_data.setdefault("changes", []).append(
                 {
                     "at": int(time.time() * 1000),
