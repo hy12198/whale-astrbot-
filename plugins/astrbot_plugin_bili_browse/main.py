@@ -20,8 +20,8 @@ from astrbot.api import logger, star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 
-NODE = r"D:\whale-girl\runtime\node.exe"
-BROWSER_CLI = r"D:\whale-girl\data\cli-anything\browser-cli.js"
+NODE = r"D:\whale-astrbot\runtime\node.exe"
+BROWSER_CLI = r"D:\whale-astrbot\runtime\cli-anything\browser-cli.js"
 HOME = "https://www.bilibili.com"
 MASTER_WXID = "wxid_c5jpthmgpy6222"
 

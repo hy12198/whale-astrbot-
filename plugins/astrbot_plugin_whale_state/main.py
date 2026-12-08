@@ -19,10 +19,12 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 
 OLD = Path(r"D:\whale-girl\data")
-SELF_FILE = OLD / "persona-self" / "self.json"
-DESIRE_FILE = OLD / "plugins" / "desire.data" / "state.json"
-COMMENT_FILE = OLD / "plugins" / "comment-feedback.data" / "state.json"
-BILI_FILE = OLD / "plugins" / "bili-duty-bridge.data" / "state.json"
+STATE = Path(r"D:\whale-astrbot\state")
+# 自我模型由 astrbot_plugin_whale_self 负责；这里只在旧档存在时兜底
+SELF_FILE = STATE / "self.json"
+DESIRE_FILE = STATE / "desire.json"
+COMMENT_FILE = STATE / "comment-feedback.json"
+BILI_FILE = STATE / "bili-duty.json"
 
 BUDGET = 600
 

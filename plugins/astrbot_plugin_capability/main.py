@@ -26,13 +26,16 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 
 OLD = Path(r"D:\whale-girl")
-NODE = OLD / "runtime" / "node.exe"
-BROWSER_CLI = OLD / "data" / "cli-anything" / "browser-cli.js"
+# 运行时从旧家复制到了新家（解耦）：node / browser-cli 不再依赖旧家目录
+RUNTIME = Path(r"D:\whale-astrbot\runtime")
+NODE = RUNTIME / "node.exe"
+BROWSER_CLI = RUNTIME / "cli-anything" / "browser-cli.js"
 FFMPEG = OLD / "runtime" / "ffmpeg" / "bin" / "ffmpeg.exe"
 DESKTOP = OLD / "data" / "desktop-control" / "desktop.py"
 OLD_PYTHON = OLD / "runtime" / "python" / "python.exe"
 REGISTRY = OLD / "data" / "capabilities" / "registry.json"
-MEMORY_DIR = OLD / "data" / "memory" / "chats"
+# 记忆数据已复制到新家（解耦）
+MEMORY_DIR = Path(r"D:\whale-astrbot\memory\chats")
 
 MASTER_WXID = "wxid_c5jpthmgpy6222"
 DATA_DIR = Path(__file__).parent / "data"
