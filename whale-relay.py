@@ -93,6 +93,12 @@ def _due_reminders() -> dict:
         for it in items:
             status = it.get("status") or "pending"
             at = int(it.get("at") or 0)
+            # sending 卡死回收：桥接拿走 3 分钟还没 ack，多半是发失败没回调
+            if status == "sending" and now - int(it.get("createdAt") or at) > 3 * 60 * 1000:
+                it["status"] = "failed"
+                it["error"] = "sending 超时未回执"
+                keep.append(it)
+                continue
             if status in ("pending", "retrying") and at <= now:
                 # 过点不补发：超过 5 分钟才放出来的，标 expired 不发
                 if now - at > 5 * 60 * 1000:

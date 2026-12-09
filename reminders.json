@@ -6,29 +6,20 @@
     "wxid": "wxid_c5jpthmgpy6222",
     "name": "02",
     "kind": "private",
-    "status": "sending",
-    "createdAt": 1796741544282
-  },
-  {
-    "id": "r_1796742374923",
-    "text": "收衣服",
-    "at": 1796743574923,
-    "wxid": "wxid_c5jpthmgpy6222",
-    "name": "02",
-    "kind": "private",
-    "status": "expired",
-    "createdAt": 1796742374923
+    "status": "failed",
+    "createdAt": 1796741544282,
+    "error": "sending 超时"
   },
   {
     "id": "r_1796787559801",
     "text": "验证提醒：这是鲸鲸真的在提醒你",
-    "at": 1796790388813,
+    "at": 1796790689684,
     "wxid": "wxid_c5jpthmgpy6222",
     "name": "02",
     "kind": "private",
     "status": "retrying",
     "createdAt": 1796787559801,
-    "ackedAt": 1796790088813,
+    "ackedAt": 1796790389684,
     "error": "微信发送失败"
   },
   {
