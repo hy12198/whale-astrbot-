@@ -40,6 +40,7 @@ MEMORY_DIR = Path(r"D:\whale-astrbot\memory\chats")
 MASTER_WXID = "wxid_c5jpthmgpy6222"
 DATA_DIR = Path(__file__).parent / "data"
 STATE_FILE = DATA_DIR / "state.json"
+REMINDERS_FILE = Path(r"D:\whale-astrbot\reminders.json")
 MEDIA_ROOT = Path(r"D:\whale-astrbot\data\media")
 PENDING_TTL = 600  # 10 分钟
 
@@ -250,6 +251,40 @@ class Main(star.Star):
         )
 
     # ---------------- 提醒 ----------------
+
+    @filter.on_llm_request()
+    async def inject_reminder_status(
+        self, event: AstrMessageEvent, req: ProviderRequest
+    ) -> None:
+        """提醒发失败时，下一轮对话里告诉她一声（别让主人以为提醒还在）。"""
+        try:
+            data = json.loads(REMINDERS_FILE.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(data, list):
+            return
+        failed = [
+            it
+            for it in data
+            if it.get("status") == "failed" and not it.get("notifiedFailed")
+        ]
+        if not failed:
+            return
+        lines = [f"- {it.get('text')}（{it.get('error') or '发送失败'}）" for it in failed[-3:]]
+        req.system_prompt += (
+            "\n\n【提醒发送失败】下面这些提醒没能发出去：\n"
+            + "\n".join(lines)
+            + "\n如果主人问起，就说清楚没发成；不用主动道歉，但别装作发过了。\n"
+        )
+        # 标记已告知，避免每轮都提
+        for it in failed:
+            it["notifiedFailed"] = True
+        try:
+            REMINDERS_FILE.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            pass
 
     @filter.llm_tool(name="cap_remind")
     async def cap_remind(
