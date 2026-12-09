@@ -60,5 +60,15 @@
     "createdAt": 1796806931659,
     "ackedAt": 1796806993356,
     "attempts": 1
+  },
+  {
+    "id": "r_1796809821813",
+    "text": "去下载本地 AI 模型，挑个没那么多限制的",
+    "at": 1796990481813,
+    "wxid": "wxid_c5jpthmgpy6222",
+    "name": "02",
+    "kind": "private",
+    "status": "pending",
+    "createdAt": 1796809821813
   }
 ]

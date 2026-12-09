@@ -25,6 +25,7 @@ DATA = Path(__file__).parent / "data"
 CONFLICTS = DATA / "conflicts.json"
 MISTAKES = DATA / "mistakes.json"
 CHOICES = DATA / "choices.json"
+CORRECTIONS = DATA / "corrections.json"
 WEEKLY = DATA / "weekly"
 MONTHLY = DATA / "monthly"
 BLIND = DATA / "blindtest"
@@ -282,6 +283,38 @@ class Main(star.Star):
         _write(MISTAKES, data)
         return item
 
+    def _add_correction(self, trigger: str, wrong: str, right: str) -> dict:
+        """把「下次遇到同类场景该怎么做」记下来，之后注入提醒她。"""
+        item = {
+            "at": int(time.time() * 1000),
+            "trigger": trigger[:60],
+            "wrong": wrong[:80],
+            "right": right[:120],
+            "hits": 0,
+        }
+        data = _read(CORRECTIONS, {"items": []})
+        data["items"] = (data.get("items") or [])[-20:] + [item]
+        _write(CORRECTIONS, data)
+        return item
+
+    def _corrections_for(self, text: str) -> list[dict]:
+        """找出跟当前这句话相关的改正记录（2-gram 命中 ≥2）。"""
+        import re as _re
+
+        clean = _re.sub(r"\s+", "", text or "")
+        if len(clean) < 2:
+            return []
+        grams = {clean[i : i + 2] for i in range(len(clean) - 1)}
+        out = []
+        for it in _read(CORRECTIONS, {"items": []}).get("items") or []:
+            trg = _re.sub(r"\s+", "", str(it.get("trigger") or ""))
+            if len(trg) < 2:
+                continue
+            tg = {trg[i : i + 2] for i in range(len(trg) - 1)}
+            if len(grams & tg) >= 2:
+                out.append(it)
+        return out
+
     async def _review_mistakes(self) -> str:
         data = _read(MISTAKES, {"items": []})
         pending = [i for i in data.get("items") or [] if not i.get("reviewed")]
@@ -290,14 +323,50 @@ class Main(star.Star):
         lines = "\n".join(f"- {i.get('text')}" for i in pending[-5:])
         prompt = (
             "回顾你最近搞砸的事。挑一件，写一句「如果重来我会……」。\n"
-            f"{lines}\n\n直接写一句，不要解释。"
+            f"{lines}\n\n"
+            "直接输出 JSON：\n"
+            '{"trigger":"什么场景下容易犯（10字内）","wrong":"当时怎么做的（20字内）",'
+            '"right":"下次该怎么做（30字内）","review":"如果重来我会……（一句话）"}'
         )
-        text = await self._llm(prompt)
+        raw = await self._llm(prompt)
+        if not raw:
+            return ""
+        import re as _re
+
+        m = _re.search(r"\{.*\}", raw, _re.S)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                self._add_correction(
+                    str(obj.get("trigger") or ""),
+                    str(obj.get("wrong") or ""),
+                    str(obj.get("right") or ""),
+                )
+                text = str(obj.get("review") or "").strip()
+            except json.JSONDecodeError:
+                text = raw.strip()
+        else:
+            text = raw.strip()
+        # 兼容纯文本输出
         if text:
             for i in pending[-5:]:
                 i["reviewed"] = True
             _write(MISTAKES, data)
         return text
+
+    @filter.on_llm_request()
+    async def inject_corrections(
+        self, event: AstrMessageEvent, req: ProviderRequest
+    ) -> None:
+        """同类场景出现时，提醒她上次的改正。"""
+        hits = self._corrections_for(req.prompt or "")
+        if not hits:
+            return
+        lines = [
+            f"- 遇到「{it.get('trigger')}」时，以前{it.get('wrong')}，现在要{it.get('right')}"
+            for it in hits[-3:]
+        ]
+        req.system_prompt += "\n\n【你以前搞砸过、这次记着改】\n" + "\n".join(lines) + "\n"
 
     # ---------- 任务 7：外部世界反馈 ----------
     def _external(self) -> str:
