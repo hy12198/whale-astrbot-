@@ -36,5 +36,29 @@
     "ackedAt": 1796792260090,
     "error": "微信发送失败（历史无限重试，已停止）",
     "notifiedFailed": true
+  },
+  {
+    "id": "r_1796806427255",
+    "text": "家里没水了，下楼买水去",
+    "at": 1796806980000,
+    "wxid": "wxid_c5jpthmgpy6222",
+    "name": "02",
+    "kind": "private",
+    "status": "done",
+    "createdAt": 1796806427255,
+    "ackedAt": 1796806982531,
+    "attempts": 1
+  },
+  {
+    "id": "r_1796806931659",
+    "text": "测试：草稿强行发验证",
+    "at": 1796806991659,
+    "wxid": "wxid_c5jpthmgpy6222",
+    "name": "02",
+    "kind": "private",
+    "status": "done",
+    "createdAt": 1796806931659,
+    "ackedAt": 1796806993356,
+    "attempts": 1
   }
 ]
