@@ -198,6 +198,20 @@ with open(KEY_FILE, encoding="utf-8") as f:
 
 _lock = threading.Lock()
 
+# 按会话加锁：同一会话串行（保证顺序），不同会话并行——
+# 全局锁会让一条 111 秒的回复把后面所有消息堵死。
+_session_locks: dict[str, threading.Lock] = {}
+_session_locks_guard = threading.Lock()
+
+
+def _session_lock(session_id: str) -> threading.Lock:
+    with _session_locks_guard:
+        lock = _session_locks.get(session_id)
+        if lock is None:
+            lock = threading.Lock()
+            _session_locks[session_id] = lock
+        return lock
+
 
 def log(msg: str) -> None:
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
@@ -505,7 +519,7 @@ class Handler(BaseHTTPRequestHandler):
         username = user_id or "wechat_unknown"
         session_id = f"wechat:{chat_type}:{chat_id or user_id}"
 
-        with _lock:  # 串行化，先保证正确性
+        with _session_lock(session_id):  # 只锁同一会话，不再全局串行
             try:
                 reply = ask_astrobot(text, username, session_id)
             except Exception as exc:  # noqa: BLE001

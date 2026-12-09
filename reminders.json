@@ -22,13 +22,25 @@
   {
     "id": "r_1796787559801",
     "text": "验证提醒：这是鲸鲸真的在提醒你",
-    "at": 1796788582440,
+    "at": 1796790388813,
     "wxid": "wxid_c5jpthmgpy6222",
     "name": "02",
     "kind": "private",
     "status": "retrying",
     "createdAt": 1796787559801,
-    "ackedAt": 1796788282440,
+    "ackedAt": 1796790088813,
+    "error": "微信发送失败"
+  },
+  {
+    "id": "r_1796789491454",
+    "text": "鲸鲸提醒你：喝水，别一直盯着屏幕",
+    "at": 1796790454264,
+    "wxid": "wxid_c5jpthmgpy6222",
+    "name": "02",
+    "kind": "private",
+    "status": "retrying",
+    "createdAt": 1796789491454,
+    "ackedAt": 1796790154264,
     "error": "微信发送失败"
   }
 ]

@@ -21,9 +21,9 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 
 ARCHIVE = Path(r"D:\DeepSeekHarness\memory")
-BUDGET = 2500
+BUDGET = 1600
 RECENT_DAYS = 2
-SEARCH_DAYS = 90
+SEARCH_DAYS = 60
 BILI_DAYS = 1
 DIARY_DAYS = 2
 
@@ -464,4 +464,5 @@ class Main(star.Star):
         if now - self._last_hit > 60:
             self._last_hit = now
             logger.info(f"[xingxi] 注入 {len(block)} 字，query={query[:30]!r}")
+
 
