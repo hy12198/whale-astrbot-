@@ -1,12 +1,16 @@
-"""桥接看门狗：桥接日志超过 N 分钟没动就自动重启它。
+"""全链路看门狗：桥接卡住自动重启；AstrBot / relay 挂了自动拉起。
 
-为什么需要：桥接今天卡了两次（日志停住 11 分钟，进程还活着但不处理消息），
-每次都要人肉重启。这个脚本每 2 分钟检查一次日志 mtime，超时就杀掉重启。
+检查顺序（每 2 分钟）：
+  1. 6185（AstrBot）没监听 → 拉起
+  2. 8787（relay）没监听   → 拉起
+  3. 桥接进程不在          → 拉起
+  4. 桥接日志 5 分钟没动   → 杀掉重启
 
-用法（由计划任务每 2 分钟跑一次，或常驻）：
-  D:\\whale-girl\\runtime\\python\\python.exe watchdog.py
+用法：
+  D:\\whale-astrbot\\venv\\Scripts\\python.exe D:\\whale-astrbot\\watchdog.py
 """
 
+import socket
 import subprocess
 import sys
 import time
@@ -15,7 +19,10 @@ from pathlib import Path
 LOG = Path(r"D:\whale-girl\data\wechat-bridge-4x.log")
 BRIDGE_PY = Path(r"D:\whale-girl\examples\wechatauto_bridge.py")
 BRIDGE_PYTHON = Path(r"D:\whale-girl\runtime\python\python.exe")
-STALL_SECONDS = 300  # 5 分钟没写日志就判定卡住
+VENV_PYTHON = Path(r"D:\whale-astrbot\venv\Scripts\python.exe")
+ASTRBOT_DIR = Path(r"D:\whale-astrbot\AstrBot")
+RELAY_DIR = Path(r"D:\whale-astrbot")
+STALL_SECONDS = 300  # 桥接 5 分钟没写日志就判定卡住
 CHECK_INTERVAL = 120
 
 
@@ -27,6 +34,12 @@ def log(msg: str) -> None:
             f.write(line + "\n")
     except OSError:
         pass
+
+
+def port_up(port: int) -> bool:
+    with socket.socket() as s:
+        s.settimeout(2)
+        return s.connect_ex(("127.0.0.1", port)) == 0
 
 
 def bridge_pids() -> list[int]:
@@ -59,10 +72,10 @@ def bridge_pids() -> list[int]:
     return pids
 
 
-def start_bridge() -> None:
+def spawn(exe: Path, args: list[str], cwd: Path) -> None:
     subprocess.Popen(
-        [str(BRIDGE_PYTHON), "-u", str(BRIDGE_PY)],
-        cwd=str(BRIDGE_PY.parent),
+        [str(exe), *args],
+        cwd=str(cwd),
         creationflags=subprocess.CREATE_NO_WINDOW
         if hasattr(subprocess, "CREATE_NO_WINDOW")
         else 0,
@@ -70,15 +83,30 @@ def start_bridge() -> None:
 
 
 def main() -> int:
+    # 1. AstrBot
+    if not port_up(6185):
+        log("AstrBot 6185 没监听，拉起")
+        spawn(VENV_PYTHON, ["main.py"], ASTRBOT_DIR)
+    else:
+        log("AstrBot 正常")
+
+    # 2. relay
+    if not port_up(8787):
+        log("relay 8787 没监听，拉起")
+        spawn(VENV_PYTHON, ["whale-relay.py"], RELAY_DIR)
+    else:
+        log("relay 正常")
+
+    # 3. 桥接进程 + 4. 日志卡死
     if not LOG.exists():
-        log("桥接日志不存在，跳过")
+        log("桥接日志不存在，跳过桥接检查")
         return 0
     age = time.time() - LOG.stat().st_mtime
     pids = bridge_pids()
 
     if not pids:
         log("桥接进程不在，拉起")
-        start_bridge()
+        spawn(BRIDGE_PYTHON, ["-u", str(BRIDGE_PY)], BRIDGE_PY.parent)
         return 0
 
     if age > STALL_SECONDS:
@@ -90,7 +118,7 @@ def main() -> int:
                 timeout=20,
             )
         time.sleep(3)
-        start_bridge()
+        spawn(BRIDGE_PYTHON, ["-u", str(BRIDGE_PY)], BRIDGE_PY.parent)
         log("桥接已重启")
     else:
         log(f"桥接正常（日志 {int(age)}s 前更新，pid={pids}）")
