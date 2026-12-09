@@ -45,6 +45,88 @@ MASTER_NAME = "02"
 CARE_STATE = {"lastTs": 0, "day": "", "count": 0}
 PENDING_SHARE: dict = {}
 
+# 提醒存储：桥接的 reminder_watch 会轮询 /api/reminders/due，到点发微信
+REMINDERS_FILE = Path(r"D:\whale-astrbot\reminders.json")
+_reminders_lock = threading.Lock()
+
+
+def _load_reminders() -> list[dict]:
+    try:
+        data = json.loads(REMINDERS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _save_reminders(items: list[dict]) -> None:
+    tmp = REMINDERS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(REMINDERS_FILE)
+
+
+def _add_reminder(text: str, at_ms: int) -> dict:
+    item = {
+        "id": f"r_{int(time.time() * 1000)}",
+        "text": str(text)[:200],
+        "at": int(at_ms),
+        "wxid": MASTER_WXID,
+        "name": MASTER_NAME,
+        "kind": "private",
+        "status": "pending",
+        "createdAt": int(time.time() * 1000),
+    }
+    with _reminders_lock:
+        items = _load_reminders()
+        items.append(item)
+        _save_reminders(items)
+    return item
+
+
+def _due_reminders() -> dict:
+    """返回到点的提醒 + 下一条的时间（桥接据此准点睡眠）。"""
+    now = int(time.time() * 1000)
+    with _reminders_lock:
+        items = _load_reminders()
+        due = []
+        next_at = 0
+        keep = []
+        for it in items:
+            status = it.get("status") or "pending"
+            at = int(it.get("at") or 0)
+            if status in ("pending", "retrying") and at <= now:
+                # 过点不补发：超过 5 分钟才放出来的，标 expired 不发
+                if now - at > 5 * 60 * 1000:
+                    it["status"] = "expired"
+                    keep.append(it)
+                    continue
+                it["status"] = "sending"
+                keep.append(it)
+                due.append(it)
+            elif status in ("pending", "retrying") and at > now:
+                keep.append(it)
+                next_at = at if not next_at else min(next_at, at)
+            else:
+                keep.append(it)
+        _save_reminders(keep)
+    return {"ok": True, "items": due, "nextDueAt": next_at}
+
+
+def _ack_reminder(rid: str, ok: bool, error: str = "") -> dict:
+    with _reminders_lock:
+        items = _load_reminders()
+        for it in items:
+            if it.get("id") == rid:
+                it["status"] = "done" if ok else "retrying"
+                it["ackedAt"] = int(time.time() * 1000)
+                if error:
+                    it["error"] = str(error)[:200]
+                # 失败的重试时间：5 分钟后
+                if not ok and it.get("at"):
+                    it["at"] = int(time.time() * 1000) + 5 * 60 * 1000
+                break
+        _save_reminders(items)
+    return {"ok": True}
+
 
 def _care_cfg() -> dict:
     try:
@@ -265,7 +347,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"ok": True, "up": True, "service": "whale-girl", "pid": os.getpid()}
             )
         if path == "/api/reminders/due":
-            return self._json({"ok": True, "items": [], "nextDueAt": 0})
+            return self._json(_due_reminders())
         if path == "/api/care/due":
             qs = parse_qs(urlparse(self.path).query)
             try:
@@ -356,7 +438,30 @@ class Handler(BaseHTTPRequestHandler):
             log(f"主动搭话已发 → {body.get('name')}（今日第 {CARE_STATE['count']} 次）")
             return self._json({"ok": True})
         if path == "/api/reminders/ack":
-            return self._json({"ok": True})
+            body = self._body()
+            return self._json(
+                _ack_reminder(
+                    str(body.get("id") or ""),
+                    bool(body.get("ok")),
+                    str(body.get("error") or ""),
+                )
+            )
+        if path == "/api/reminders":
+            body = self._body()
+            text = str(body.get("text") or "").strip()
+            if not text:
+                return self._json({"ok": False, "error": "text required"}, 400)
+            at_ms = int(body.get("at") or 0)
+            if not at_ms:
+                minutes = float(body.get("minutes") or 0)
+                if minutes <= 0:
+                    return self._json(
+                        {"ok": False, "error": "at or minutes required"}, 400
+                    )
+                at_ms = int(time.time() * 1000) + int(minutes * 60 * 1000)
+            item = _add_reminder(text, at_ms)
+            log(f"新提醒：{text[:40]}（{time.strftime('%H:%M', time.localtime(at_ms / 1000))}）")
+            return self._json({"ok": True, "item": item})
         if path == "/api/stickers/claim":
             body = self._body()
             job = PENDING.get(str(body.get("id") or ""))

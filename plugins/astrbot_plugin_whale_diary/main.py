@@ -129,12 +129,20 @@ class Main(star.Star):
                 now = time.localtime()
                 today = time.strftime("%Y-%m-%d")
                 if now.tm_hour == 21 and 15 <= now.tm_min < 30:
+                    # 当天最后一条记忆的时间：如果日记比它旧，说明晚上又聊过，要重写
                     row = self.con.execute(
-                        "SELECT 1 FROM diary_entries WHERE day=?", (today,)
+                        "SELECT MAX(at) FROM memory_units WHERE day=?", (today,)
                     ).fetchone()
-                    if not row:
+                    last_at = int((row[0] if row else 0) or 0)
+                    diary = self.con.execute(
+                        "SELECT at FROM diary_entries WHERE day=?", (today,)
+                    ).fetchone()
+                    diary_at = int((diary[0] if diary else 0) or 0)
+                    if last_at > diary_at:
                         await self._write_diary()
                         logger.info(f"[whale-diary] 已自动写 {today} 日记")
+                    else:
+                        logger.info(f"[whale-diary] {today} 日记已是最新，跳过")
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[whale-diary] 自动日记失败: {exc}")
             await asyncio.sleep(300)

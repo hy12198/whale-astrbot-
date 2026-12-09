@@ -249,6 +249,68 @@ class Main(star.Star):
             event,
         )
 
+    # ---------------- 提醒 ----------------
+
+    @filter.llm_tool(name="cap_remind")
+    async def cap_remind(
+        self,
+        event: AstrMessageEvent,
+        text: str,
+        minutes: str = "",
+        at: str = "",
+    ):
+        """设置一个到点提醒（到点会真的发微信，不是只在嘴上答应）。
+
+        Args:
+            text(string): 提醒内容，比如“晾衣服”
+            minutes(string): 多少分钟后提醒，纯数字
+            at(string): 或具体时间 HH:MM（和 minutes 二选一）
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        payload: dict = {"text": str(text)[:200]}
+        try:
+            minutes_val = int(str(minutes).strip()) if str(minutes).strip() else 0
+        except ValueError:
+            minutes_val = 0
+        if minutes_val > 0:
+            payload["minutes"] = minutes_val
+        elif at:
+            try:
+                hh, mm = [int(x) for x in str(at).split(":")]
+                now = time.localtime()
+                target = time.mktime(
+                    (now.tm_year, now.tm_mon, now.tm_mday, hh, mm, 0, 0, 0, -1)
+                )
+                if target <= time.time():
+                    target += 86400  # 过了今天就明天
+                payload["at"] = int(target * 1000)
+            except Exception:  # noqa: BLE001
+                return "时间格式不对，用 HH:MM，比如 22:30。"
+        else:
+            return "要告诉我是多少分钟后，还是具体几点。"
+        try:
+            import urllib.request
+
+            req = urllib.request.Request(
+                "http://127.0.0.1:8787/api/reminders",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if data.get("ok"):
+                when = (
+                    f"{minutes} 分钟后"
+                    if minutes
+                    else f"{at}"
+                )
+                return f"设好了：{when}提醒你「{text}」。到点会真的发微信。"
+            return f"没设上：{data.get('error')}"
+        except Exception as exc:  # noqa: BLE001
+            return f"设提醒失败：{exc}"
+
     # ---------------- 确认闸 ----------------
 
     @filter.on_llm_request()
