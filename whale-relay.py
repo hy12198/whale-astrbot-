@@ -144,6 +144,15 @@ def _ack_reminder(rid: str, ok: bool, error: str = "") -> dict:
 
 
 def _care_cfg() -> dict:
+    """主动搭话策略：优先读她自己维护的 care_policy.json，退回旧家 config。"""
+    policy = Path(r"D:\whale-astrbot\care_policy.json")
+    if policy.exists():
+        try:
+            data = json.loads(policy.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("windows"), list):
+                return data
+        except Exception:  # noqa: BLE001
+            log("care_policy.json 损坏，退回默认策略")
     try:
         with open(OLD_CFG, encoding="utf-8-sig") as f:
             cfg = json.load(f)

@@ -35,6 +35,20 @@ EMOTION_STATE = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_emotion\data\emotion-state.json"
 )
 OLD_SELF = Path(r"D:\whale-girl\data\persona-self\self.json")
+CARE_POLICY_FILE = Path(r"D:\whale-astrbot\care_policy.json")
+
+
+def _parse_window(raw: str):
+    """把 "09:00-12:00" 解析成分钟元组；非法返回 None。"""
+    m = re.match(
+        r"^\s*(\d{1,2}):(\d{2})\s*[-~到]\s*(\d{1,2}):(\d{2})\s*$", str(raw or "")
+    )
+    if not m:
+        return None
+    sh, sm, eh, em = (int(x) for x in m.groups())
+    if sh > 23 or eh > 23 or sm > 59 or em > 59:
+        return None
+    return sh * 60 + sm, eh * 60 + em
 
 REFLECT_HOUR = 22
 REFLECT_MIN = 0
@@ -303,8 +317,12 @@ class Main(star.Star):
             "2. 有没有什么让我发现自己说话方式在变？\n"
             "3. 有没有什么还没想明白、值得记下来？\n\n"
             f"你现在的样子：{current}\n\n{material}\n\n"
+            "另外，如果你从今天的经历里发现「主人某个时段总不回 / 某个时段回得快」，"
+            "可以调整找他说话的时段（care）。改的话用 key=care，"
+            "text 里写 JSON：{\"windows\":[\"09:00-12:00\"],\"maxPerDay\":1,\"reason\":\"...\"}。"
+            "maxPerDay 最多 3，时段不能覆盖 00:00-07:00。\n\n"
             "最多输出一条变化，严格 JSON：\n"
-            '{"action":"add|update|remove","key":"preferences|opinions|style|openQuestions|traits",'
+            '{"action":"add|update|remove","key":"preferences|opinions|style|openQuestions|traits|care",'
             '"text":"不超过80字","traitName":"仅traits时填","traitDelta":0.1}\n'
             "没有值得改的就输出 {}。"
         )
@@ -349,6 +367,46 @@ class Main(star.Star):
         action = str(change.get("action") or "add")
         key = str(change.get("key") or "")
         text = str(change.get("text") or "").strip()
+
+        if key == "care":
+            # 她自己调主动搭话策略：只允许动窗口和次数，且有上限保护
+            try:
+                policy = json.loads(text)
+            except json.JSONDecodeError:
+                return False, "care 策略不是合法 JSON"
+            if not isinstance(policy, dict):
+                return False, "care 策略格式不对"
+            windows = policy.get("windows")
+            if windows is not None:
+                if not isinstance(windows, list) or not windows:
+                    return False, "windows 必须是非空数组"
+                parsed = []
+                for w in windows:
+                    pw = _parse_window(str(w))
+                    if pw is None:
+                        return False, f"时段格式不对：{w}"
+                    if pw[0] < 7 * 60:  # 不能覆盖 00:00-07:00
+                        return False, "时段不能早于 07:00"
+                    parsed.append(str(w))
+                policy["windows"] = parsed
+            max_per_day = policy.get("maxPerDay")
+            if max_per_day is not None:
+                try:
+                    val = int(max_per_day)
+                except (TypeError, ValueError):
+                    return False, "maxPerDay 必须是整数"
+                if not 1 <= val <= 3:
+                    return False, "maxPerDay 只能在 1–3 之间"
+                policy["maxPerDay"] = val
+            policy["updatedAt"] = int(time.time() * 1000)
+            policy["lastAdjustAt"] = int(time.time() * 1000)
+            try:
+                CARE_POLICY_FILE.write_text(
+                    json.dumps(policy, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            except OSError as exc:
+                return False, f"写 care 策略失败：{exc}"
+            return True, f"主动搭话策略已调：{policy.get('reason') or '无理由'}"
 
         if key == "traits":
             name = str(change.get("traitName") or "").strip()

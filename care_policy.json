@@ -1,0 +1,8 @@
+{
+  "updatedAt": 0,
+  "windows": ["09:00-12:00", "14:00-18:00", "20:00-22:30"],
+  "maxPerDay": 1,
+  "lastAdjustAt": 0,
+  "adjustReason": "默认：早上和晚上各看一眼，下午忙的时候不打扰",
+  "history": []
+}
