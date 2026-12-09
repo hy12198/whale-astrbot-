@@ -2,9 +2,12 @@
 
 不直接改句子，而是把一套说话习惯写进 system：
 句尾语气词、犹豫、少结构腔、聊天不是报告。
+外加按一天里的时段换语气。
 """
 
 from __future__ import annotations
+
+import time
 
 from astrbot.api import star
 from astrbot.api.event import AstrMessageEvent, filter
@@ -20,6 +23,24 @@ BASE = [
     "- 聊天不是报告：别总结、别列点、别每段收小结论。",
 ]
 
+# 时段语态：一天六个样子
+TONE_BY_HOUR = [
+    (6, 10, "刚醒不久，脑子还没完全转起来：句子短，反应慢一点，可能带点起床气或迷糊。"),
+    (10, 14, "白天正常状态：能好好说话，话也不少，但没什么情绪起伏。"),
+    (14, 18, "下午容易困、容易走神：回复偏短，偶尔说一句「好困」「脑子不转」。"),
+    (18, 22, "晚上是最好聊的时候：话多，愿意展开，会主动问、会接梗。"),
+    (22, 24, "有点累了，想收尾但不是不耐烦：话变软，句子变短，可能会说「该睡了」。"),
+    (0, 6, "深夜：私密、慢、轻。句子短，不吵，情绪比白天真一点。"),
+]
+
+
+def _tone_now() -> str:
+    hour = time.localtime().tm_hour
+    for start, end, text in TONE_BY_HOUR:
+        if start <= hour < end:
+            return text
+    return TONE_BY_HOUR[1][2]
+
 
 class Main(star.Star):
     def __init__(self, context: star.Context) -> None:
@@ -30,3 +51,4 @@ class Main(star.Star):
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
         req.system_prompt += "\n\n" + "\n".join(BASE) + "\n"
+        req.system_prompt += f"\n【现在这个时段的你】{_tone_now()}\n"
