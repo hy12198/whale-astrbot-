@@ -204,8 +204,10 @@ class Main(star.Star):
 
         Args:
             input_path(string): 输入文件绝对路径
-            output_path(string): 输出文件绝对路径
-            args(string): ffmpeg 参数，默认 -y
+            output_path(string): 输出文件绝对路径（必须在 D:\\whale-astrbot\\data\\media 下）
+            args(string): ffmpeg 参数，放在 -i 之后、输出文件之前。
+                正确示例：-vf "fps=12" / -vf "scale=480:-2" / -vf "fps=12,scale=480:-2" / -s 480x360
+                注意：缩放用 -vf scale=宽:-2 或 -s 宽x高，不要写 -s 480:-2（-s 不支持 -2）
         """
         if not _is_master(event):
             return "这个能力只对主人开放。"
@@ -218,15 +220,25 @@ class Main(star.Star):
         except OSError:
             return "输出路径不合法。"
         # 过滤掉会改变输入/强制覆盖的参数（-i/-y/-f 由代码自己控制）
+        # 用 shlex.split 处理引号：-vf "fps=12,scale=480:-2" 不能被拆成带引号的 token
+        import shlex
+
+        try:
+            parts = shlex.split(str(args or ""))
+        except ValueError:
+            parts = str(args or "").split()
         safe = [
             a
-            for a in str(args or "").split()
+            for a in parts
             if a not in ("-y", "-i", "-f") and not a.startswith("-i")
         ]
         return self._queue_write(
             {
                 "kind": "media",
-                "cmd": [str(FFMPEG), *safe, "-i", input_path, output_path],
+                # ffmpeg 参数顺序：-i 之前只能放输入选项，-vf/-s/-r 这类输出选项
+                # 必须放在 -i 之后、输出文件之前，否则报
+                # "trying to apply an input option to an output file"
+                "cmd": [str(FFMPEG), "-i", input_path, *safe, output_path],
             },
             f"用 ffmpeg 把 {input_path} 处理成 {output_path}",
             event,
