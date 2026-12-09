@@ -129,6 +129,7 @@ def _default_self() -> dict:
         "traits": dict(INITIAL_TRAITS),
         "traitChangedAt": {},
         "items": items[:MAX_ITEMS],
+        "goals": [],
         "changes": [],
     }
 
@@ -235,6 +236,11 @@ class Main(star.Star):
             lines.append(f"【昨晚你自己记下的】{note}")
             self.self_data.pop("lastNote", None)
             _write(SELF_FILE, self.self_data)
+        # 长期目标：她想成为什么样的人
+        goals = self.self_data.get("goals") or []
+        if goals:
+            lines.append("【你想成为的样子】")
+            lines += [f"- {g.get('text')}" for g in goals[:5]]
         req.system_prompt += "\n\n" + "\n".join(lines) + "\n"
 
     # ---------- 自省 ----------
@@ -317,12 +323,14 @@ class Main(star.Star):
             "2. 有没有什么让我发现自己说话方式在变？\n"
             "3. 有没有什么还没想明白、值得记下来？\n\n"
             f"你现在的样子：{current}\n\n{material}\n\n"
+            "另外，如果你从今天的经历里发现「自己想成为什么样的人」，"
+            "可以给自己定一个长期目标（key=goal，60 字以内，最多 5 个）。\n"
             "另外，如果你从今天的经历里发现「主人某个时段总不回 / 某个时段回得快」，"
             "可以调整找他说话的时段（care）。改的话用 key=care，"
             "text 里写 JSON：{\"windows\":[\"09:00-12:00\"],\"maxPerDay\":1,\"reason\":\"...\"}。"
             "maxPerDay 最多 3，时段不能覆盖 00:00-07:00。\n\n"
             "最多输出一条变化，严格 JSON：\n"
-            '{"action":"add|update|remove","key":"preferences|opinions|style|openQuestions|traits|care",'
+            '{"action":"add|update|remove","key":"preferences|opinions|style|openQuestions|traits|care|goal",'
             '"text":"不超过80字","traitName":"仅traits时填","traitDelta":0.1}\n'
             "没有值得改的就输出 {}。"
         )
@@ -367,6 +375,30 @@ class Main(star.Star):
         action = str(change.get("action") or "add")
         key = str(change.get("key") or "")
         text = str(change.get("text") or "").strip()
+
+        if key == "goal":
+            # 长期目标：她想成为什么样的人（不是具体的事，是方向）
+            goals = self.self_data.setdefault("goals", [])
+            if not text:
+                return False, "目标不能为空"
+            if len(text) > 60:
+                return False, "目标太长（60 字以内）"
+            if _check_redline(text):
+                return False, "触碰红线"
+            if action == "remove":
+                before = len(goals)
+                goals[:] = [g for g in goals if g.get("text") != text]
+                if len(goals) == before:
+                    return False, "没找到这个目标"
+                self._save()
+                return True, f"放掉了一个目标：{text}"
+            if any(g.get("text") == text for g in goals):
+                return False, "已经有这个目标了"
+            if len(goals) >= 5:
+                return False, "目标最多 5 个"
+            goals.append({"text": text, "since": int(time.time() * 1000)})
+            self._save()
+            return True, f"给自己定了个目标：{text}"
 
         if key == "care":
             # 她自己调主动搭话策略：只允许动窗口和次数，且有上限保护
