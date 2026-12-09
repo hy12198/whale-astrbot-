@@ -122,13 +122,22 @@ def _ack_reminder(rid: str, ok: bool, error: str = "") -> dict:
         items = _load_reminders()
         for it in items:
             if it.get("id") == rid:
-                it["status"] = "done" if ok else "retrying"
                 it["ackedAt"] = int(time.time() * 1000)
-                if error:
-                    it["error"] = str(error)[:200]
-                # 失败的重试时间：5 分钟后
-                if not ok and it.get("at"):
-                    it["at"] = int(time.time() * 1000) + 5 * 60 * 1000
+                attempts = int(it.get("attempts") or 0) + 1
+                it["attempts"] = attempts
+                if ok:
+                    it["status"] = "done"
+                elif attempts >= 3:
+                    # 重试 3 次还不行就放弃，别再无限重试
+                    it["status"] = "failed"
+                    it["error"] = f"{error}（已重试 {attempts} 次，放弃）"
+                else:
+                    it["status"] = "retrying"
+                    if error:
+                        it["error"] = str(error)[:200]
+                    # 失败的重试时间：5 分钟后
+                    if it.get("at"):
+                        it["at"] = int(time.time() * 1000) + 5 * 60 * 1000
                 break
         _save_reminders(items)
     return {"ok": True}
