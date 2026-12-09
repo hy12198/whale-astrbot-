@@ -22,8 +22,31 @@ BRIDGE_PYTHON = Path(r"D:\whale-girl\runtime\python\python.exe")
 VENV_PYTHON = Path(r"D:\whale-astrbot\venv\Scripts\python.exe")
 ASTRBOT_DIR = Path(r"D:\whale-astrbot\AstrBot")
 RELAY_DIR = Path(r"D:\whale-astrbot")
-STALL_SECONDS = 300  # 桥接 5 分钟没写日志就判定卡住
-CHECK_INTERVAL = 120
+STALL_SECONDS = 600  # 桥接日志 10 分钟没动才怀疑（空闲时本来就不写日志）
+HEARTBEAT_FAIL_MARK = "心跳上报失败"
+
+
+def _bridge_stuck(age: float) -> tuple[bool, str]:
+    """桥接是否真卡住。
+
+    只看日志 mtime 会误判：心跳成功时不写日志，空闲时日志本来就不动。
+    真正的卡死信号是「日志长时间不动 + 最近有心跳失败」。
+    """
+    if age <= STALL_SECONDS:
+        return False, ""
+    # 超时了，再看看最近有没有心跳失败记录
+    try:
+        recent = []
+        with LOG.open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if HEARTBEAT_FAIL_MARK in line:
+                    recent.append(line[:40])
+        tail = recent[-3:]
+    except OSError:
+        tail = []
+    if tail:
+        return True, f"日志 {int(age)}s 没动 + 最近心跳失败 {len(tail)} 次"
+    return False, f"日志 {int(age)}s 没动，但无心跳失败（可能只是空闲）"
 
 
 def log(msg: str) -> None:
@@ -109,8 +132,9 @@ def main() -> int:
         spawn(BRIDGE_PYTHON, ["-u", str(BRIDGE_PY)], BRIDGE_PY.parent)
         return 0
 
-    if age > STALL_SECONDS:
-        log(f"桥接日志 {int(age)}s 没动（> {STALL_SECONDS}s），判定卡住，重启 pid={pids}")
+    stuck, why = _bridge_stuck(age)
+    if stuck:
+        log(f"桥接卡住（{why}），重启 pid={pids}")
         for pid in pids:
             subprocess.run(
                 ["taskkill", "/PID", str(pid), "/F"],
@@ -121,7 +145,7 @@ def main() -> int:
         spawn(BRIDGE_PYTHON, ["-u", str(BRIDGE_PY)], BRIDGE_PY.parent)
         log("桥接已重启")
     else:
-        log(f"桥接正常（日志 {int(age)}s 前更新，pid={pids}）")
+        log(f"桥接正常（{why or f'日志 {int(age)}s 前更新'}，pid={pids}）")
     return 0
 
 
