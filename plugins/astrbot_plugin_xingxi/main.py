@@ -280,10 +280,23 @@ class Main(star.Star):
         if not rows:
             return
         material = "\n".join(rows[:20])
+        card = self._read(ARCHIVE / "记忆卡.md")
+        # 取出已有的「我对你的看法」段落，让她可以改而不是每次重写
+        existing_views = ""
+        if "## 我对你的看法" in card:
+            after = card.split("## 我对你的看法", 1)[1]
+            existing_views = after.split("\n##", 1)[0].strip()[:600]
         prompt = (
-            "你在做每周记忆巩固。下面是这一周比较重要的经历。\n"
-            "提炼出 1–3 条「这一周我明白了什么 / 我变成了什么样」，第一人称，短句。\n"
-            f"{material}\n\n直接输出提炼结果（每行一条，不要标题、不要总结）。"
+            "你在做每周记忆巩固。下面是这一周比较重要的经历。\n\n"
+            "输出两段，严格用这个格式：\n"
+            "【我这周的明白】\n"
+            "1–3 条「这一周我明白了什么 / 我变成了什么样」，第一人称，短句。\n\n"
+            "【我对你的看法】\n"
+            "最多 5 条，每条 30 字内，写「我现在怎么看他」——可以是变化，也可以是确认。\n"
+            "这是会变的看法，不是标签；必须有这周的经历作依据，不许凭空夸或贬。\n"
+            f"已有的看法（可以改其中一条，也可以加，不要全删）：\n{existing_views or '（还没有）'}\n\n"
+            f"这一周的经历：\n{material}\n\n"
+            "直接输出上面两段，不要别的解释。"
         )
         try:
             prov_id = await self.context.get_current_chat_provider_id("")
@@ -299,10 +312,28 @@ class Main(star.Star):
         card_path = ARCHIVE / "记忆卡.md"
         card = self._read(card_path)
         week = time.strftime("%Y-W%W")
-        entry = f"\n\n### [巩固 {week}] {time.strftime('%Y-%m-%d')}\n{distilled}\n"
+        # 拆成两段：本周的明白 / 我对你的看法
+        views = ""
+        insights = distilled
+        if "【我对你的看法】" in distilled:
+            insights, views = distilled.split("【我对你的看法】", 1)
+            insights = insights.replace("【我这周的明白】", "").strip()
+            views = views.strip()
+        entry = f"\n\n### [巩固 {week}] {time.strftime('%Y-%m-%d')}\n{insights}\n"
+        new_card = card.rstrip() + entry
+        # 「我对你的看法」整段替换（允许她改，不是无限追加）
+        if views:
+            block = "## 我对你的看法\n" + views + "\n"
+            if "## 我对你的看法" in new_card:
+                head, _ = new_card.split("## 我对你的看法", 1)
+                new_card = head.rstrip() + "\n\n" + block
+            else:
+                new_card = new_card.rstrip() + "\n\n" + block
         try:
-            card_path.write_text(card.rstrip() + entry, encoding="utf-8")
-            logger.info(f"[xingxi] 记忆卡已巩固：{week}（{len(distilled)} 字）")
+            card_path.write_text(new_card, encoding="utf-8")
+            logger.info(
+                f"[xingxi] 记忆卡已巩固：{week}（明白 {len(insights)} 字，看法 {len(views)} 字）"
+            )
         except OSError as exc:
             logger.warning(f"[xingxi] 写记忆卡失败: {exc}")
 
