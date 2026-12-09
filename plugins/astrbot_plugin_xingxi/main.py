@@ -27,6 +27,12 @@ SEARCH_DAYS = 60
 BILI_DAYS = 1
 DIARY_DAYS = 2
 
+# 记忆重排方式：
+#   "rule" = 纯规则（0 额外 AI 请求，快、确定）
+#   "llm"  = 让 AI 挑（质量可能更好，但每次都要多问一次）
+# 改一行就能回滚，不用动别的代码。
+RERANK_MODE = "rule"
+
 # 三要素里的 importance：先用规则打分（不每条调 LLM，成本可控）
 EMO_WORDS = (
     "开心", "难过", "烦", "气", "委屈", "慌", "怕", "累", "喜欢", "讨厌",
@@ -85,6 +91,28 @@ class Main(star.Star):
         logger.info(f"[xingxi] 档案目录 {ARCHIVE}，存在={ARCHIVE.exists()}")
 
     # ---------- P4：LLM 重排 ----------
+    def _rank_rule(
+        self, query: str, hits: list[tuple[float, str]], top_n: int = 5
+    ) -> list[tuple[float, str]]:
+        """规则重排：三要素分 + 关键词命中数 + 长度惩罚，不问 AI。
+
+        为什么不用 AI：_rerank 每次对话要多发一个请求，实测能把一条回复
+        从 2 秒拖到 50 秒。规则重排是确定性的，最差只是选得略糙，不会挂。
+        """
+        qgrams = grams(query)
+        scored: list[tuple[float, str]] = []
+        for score, text in hits:
+            tgrams = grams(text)
+            overlap = len(qgrams & tgrams) if qgrams else 0
+            # 命中越多越相关，5 个封顶
+            hit_bonus = min(overlap / 5.0, 1.0)
+            # 太长的记忆可能把重点截掉
+            length_penalty = 1.0 if len(text) <= 100 else 0.95
+            final = (score * 0.7 + hit_bonus * 0.3) * length_penalty
+            scored.append((final, text))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return scored[:top_n]
+
     async def _rerank(self, query: str, hits: list[tuple[float, str]], top_n: int = 5) -> list[tuple[float, str]]:
         """对候选用 LLM 挑最相关的几条；失败就退回原顺序。"""
         if len(hits) <= top_n:
@@ -415,7 +443,15 @@ class Main(star.Star):
                     hits.append((score, f"{path.stem} {line[2:]}"))
             hits.sort(key=lambda x: x[0], reverse=True)
             if hits:
-                picked = await self._rerank(query, hits, 5)
+                _t0 = time.time()
+                if RERANK_MODE == "llm":
+                    picked = await self._rerank(query, hits, 5)
+                else:
+                    picked = self._rank_rule(query, hits, 5)
+                logger.info(
+                    f"[xingxi] 重排 mode={RERANK_MODE} 候选={len(hits)} "
+                    f"用时={time.time() - _t0:.3f}s"
+                )
                 lines = [f"- {h[1][:140]}" for h in picked]
                 sections.append((2, "【相关旧事（三要素+重排）】\n" + "\n".join(lines)))
 
