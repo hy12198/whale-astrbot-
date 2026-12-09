@@ -14,6 +14,7 @@ import asyncio
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
 
 from astrbot.api import logger, star
@@ -92,6 +93,8 @@ class Main(star.Star):
     def __init__(self, context: star.Context) -> None:
         self.context = context
         self._busy = False
+        self._task = None
+        self._last_auto_day = ""
         logger.info("[bili-browse] 插件已加载")
 
     async def _browse(self) -> list[dict]:
@@ -116,6 +119,26 @@ class Main(star.Star):
             return videos
         finally:
             self._busy = False
+
+    @filter.on_astrbot_loaded()
+    async def start_auto_browse(self, *args, **kwargs) -> None:
+        """每天固定几次自动刷首页——不然 daily_share 永远投同一批素材。"""
+        if self._task is None:
+            self._task = asyncio.create_task(self._auto_loop())
+            logger.info("[bili-browse] 自动刷新任务已启动（09/14/19 点）")
+
+    async def _auto_loop(self) -> None:
+        while True:
+            try:
+                now = time.localtime()
+                today = time.strftime("%Y-%m-%d")
+                if now.tm_hour in (9, 14, 19) and self._last_auto_day != f"{today}-{now.tm_hour}":
+                    self._last_auto_day = f"{today}-{now.tm_hour}"
+                    videos = await self._browse()
+                    logger.info(f"[bili-browse] 自动刷新 {len(videos)} 条")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[bili-browse] 自动刷新失败: {exc}")
+            await asyncio.sleep(600)
 
     @filter.command("bili")
     async def bili(self, event: AstrMessageEvent):
