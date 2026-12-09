@@ -1,0 +1,13 @@
+name: astrbot_plugin_whale_dashboard
+author: local
+version: "0.1.0"
+desc: |
+  鲸鲸面板（最简版）：每天 21:40 生成 D:\DeepSeekHarness\memory\today.md，
+  一页看完她今天什么样（性格/目标/情绪/日记/心愿/错误/看法）。
+  命令：/whale 手动刷新
+display_name: 鲸鲸面板
+short_desc: 她的今天，一页看完
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"
