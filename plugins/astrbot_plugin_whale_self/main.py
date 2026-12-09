@@ -241,6 +241,12 @@ class Main(star.Star):
         if goals:
             lines.append("【你想成为的样子】")
             lines += [f"- {g.get('text')}" for g in goals[:5]]
+        else:
+            lines.append(
+                "【目标】你还没有给自己定过长期目标。"
+                "如果你在对话里说出了「想成为什么样的人」，用 set_goal 记下来，"
+                "否则说完就忘了。"
+            )
         req.system_prompt += "\n\n" + "\n".join(lines) + "\n"
 
     # ---------- 自省 ----------
@@ -494,6 +500,20 @@ class Main(star.Star):
         return True, f"加了一条「{key}」：{text}"
 
     # ---------- 命令 ----------
+    @filter.llm_tool(name="set_goal")
+    async def set_goal(self, event: AstrMessageEvent, text: str):
+        """给自己定一个长期目标（想成为什么样的人，不是具体的事）。
+
+        只在真的想清楚了要成为什么样的人时才用；不要为了显得有目标而用。
+
+        Args:
+            text(string): 目标，60 字以内
+        """
+        ok, note = self._apply_change(
+            {"action": "add", "key": "goal", "text": str(text).strip()}
+        )
+        return note if ok else f"没定成：{note}"
+
     @filter.command("self")
     async def self_cmd(
         self, event: AstrMessageEvent, args: str = "", extra: str = ""
