@@ -279,7 +279,7 @@ class Main(star.Star):
         while True:
             try:
                 now = time.localtime()
-                if now.tm_wday == 6 and now.tm_hour == 22 and 20 <= now.tm_min < 50:
+                if now.tm_wday == 6 and now.tm_hour == 21 and now.tm_min >= 45:
                     if not self._consolidated_this_week():
                         await self._consolidate()
             except Exception as exc:  # noqa: BLE001

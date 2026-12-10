@@ -168,7 +168,7 @@ class Main(star.Star):
             try:
                 now = time.localtime()
                 today = time.strftime("%Y-%m-%d")
-                if now.tm_hour >= 21 and last != today:
+                if now.tm_hour == 21 and now.tm_min >= 40 and last != today:
                     last = today
                     OUT.parent.mkdir(parents=True, exist_ok=True)
                     OUT.write_text(self._build(), encoding="utf-8")
