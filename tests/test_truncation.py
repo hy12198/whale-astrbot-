@@ -86,6 +86,15 @@ class TruncationTest(unittest.TestCase):
 
 
 class RetryTest(unittest.TestCase):
+    def setUp(self):
+        # relay.log 是生产日志：测试跑出来的「转述失败」会混进真实统计，
+        # 让 monitor 的失败率变成假的（今天就被污染了 7 条）。
+        self.patch_log = patch.object(relay, "log", lambda *_a, **_k: None)
+        self.patch_log.start()
+
+    def tearDown(self):
+        self.patch_log.stop()
+
     def test_retries_three_times(self):
         """连续失败 → 试 3 次。"""
         calls = []
