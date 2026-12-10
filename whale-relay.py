@@ -275,6 +275,7 @@ def _ask_once(text: str, username: str, session_id: str) -> str:
     headers = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
     started = time.time()
     reply_parts: list[str] = []
+    complete = False  # AstrBot 正常结束会发 type=complete；没收到就是半截
     with requests.post(
         f"{ASTROBOT}/api/v1/chat",
         headers=headers,
@@ -308,10 +309,19 @@ def _ask_once(text: str, username: str, session_id: str) -> str:
                 data = event.get("data")
                 if isinstance(data, str):
                     reply_parts.append(data)
+            elif etype == "complete":
+                complete = True
             elif etype == "error":
                 log(f"astrobot error event: {str(event)[:300]}")
-    log(f"转述完成 {len(''.join(reply_parts))} 字，耗时 {time.time() - started:.1f}s")
-    return "".join(reply_parts).strip()
+    joined = "".join(reply_parts).strip()
+    # 没收到 complete 说明流被中途掐断——直接返回就是「说半截」。
+    # 抛出去让 ask_astrobot 重试一次；重试还断就宁可不回，也别发半句。
+    if not complete:
+        raise RuntimeError(
+            f"stream truncated (no complete event), got {len(joined)} chars"
+        )
+    log(f"转述完成 {len(joined)} 字，耗时 {time.time() - started:.1f}s")
+    return joined
 
 
 def plan_sticker(category: str, chat: str, chat_username: str) -> dict | None:
