@@ -250,18 +250,21 @@ def log(msg: str) -> None:
 def ask_astrobot(text: str, username: str, session_id: str) -> str:
     """调用 AstrBot OpenAPI，把 SSE 里的 plain 段拼成完整回复。
 
-    连接被重置（10054）时重试一次——AstrBot 偶发断连会让她完全没回，
-    重试比“不回”便宜得多。
+    AstrBot 偶发断连（10054）会让这条消息彻底丢掉。实测同一句话
+    连续两次都失败的概率不低，所以重试 3 次、间隔递增（2s/4s）。
     """
     last_exc = None
-    for attempt in range(2):
+    delays = [2, 4]
+    for attempt in range(3):
         try:
             return _ask_once(text, username, session_id)
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
-            if attempt == 0:
-                log(f"转述失败，重试一次：{str(exc)[:100]}")
-                time.sleep(1)
+            log(
+                f"转述失败（第 {attempt + 1}/3 次）：{str(exc)[:100]}"
+            )
+            if attempt < len(delays):
+                time.sleep(delays[attempt])
     raise last_exc  # type: ignore[misc]
 
 
@@ -558,8 +561,17 @@ class Handler(BaseHTTPRequestHandler):
                 reply = ask_astrobot(text, username, session_id)
             except Exception as exc:  # noqa: BLE001
                 log(f"转述失败: {exc}")
+                # 静默丢弃最伤：你只会看到「她不回」。宁可发一句系统提示，
+                # 让你知道是卡住了、可以再说一遍，而不是以为她不理你。
                 return self._json(
-                    {"ok": True, "action": "ignore", "reason": "relay_error", "error": str(exc)[:200]}
+                    {
+                        "ok": True,
+                        "action": "reply",
+                        "reply": "（刚才卡了一下，你再说一遍？）",
+                        "bubbles": ["（刚才卡了一下，你再说一遍？）"],
+                        "reason": "relay_error",
+                        "error": str(exc)[:200],
+                    }
                 )
 
         # 解析模型写的 [[sticker:分类]]，从正文里剥干净
