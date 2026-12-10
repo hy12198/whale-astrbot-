@@ -1,0 +1,12 @@
+name: astrbot_plugin_whale_truth
+author: local
+version: "0.1.0"
+desc: |
+  真实状态：把「她今天真的做了什么」（B站刷了几次、心愿进展、日记写没写）
+  注入 system，让她说的「事实」有据可查，而不是编造。
+display_name: 鲸鲸真实状态
+short_desc: 她说的事都有记录
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"
