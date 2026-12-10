@@ -131,7 +131,7 @@ class Main(star.Star):
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
         items = self.data.get("items") or []
-        pending = [i for i in items if i.get("status") == "want"]
+        pending = [i for i in items if i.get("status") in ("want", "thought")]
         done = [i for i in items if i.get("status") == "done"][-2:]
         lines = []
         if pending:
@@ -179,7 +179,7 @@ class Main(star.Star):
             return
 
         items = self.data.get("items") or []
-        pending = [i for i in items if i.get("status") == "want"]
+        pending = [i for i in items if i.get("status") in ("want", "thought")]
         done = [i for i in items if i.get("status") == "done"]
         lines = [f"想做 {len(pending)} 件，做完 {len(done)} 件"]
         for i in pending[:8]:
@@ -253,7 +253,7 @@ class Main(star.Star):
 
     async def _do_one_inner(self) -> None:
         items = self.data.get("items") or []
-        todo = [i for i in items if i.get("status") == "want"]
+        todo = [i for i in items if i.get("status") in ("want", "thought")]
         if not todo:
             return
         item = todo[0]
@@ -305,7 +305,16 @@ class Main(star.Star):
             return
         if not result:
             return
-        item["status"] = "done"
+        # 「只能想一想」不算做完：那是空口完成，跟编造没区别。
+        # 真做了才标 done，只想了标 thought，下一轮还能再做。
+        can_really_do = "没法用现有工具真做" not in material
+        if len(result) < 15:
+            logger.info(f"[whale-wants] 结果太短（{len(result)} 字），不标完成")
+            return
+        if can_really_do:
+            item["status"] = "done"
+        else:
+            item["status"] = "thought"
         item["doneAt"] = int(time.time() * 1000)
         item["result"] = result[:120]
         item["material"] = material[:300]
