@@ -188,8 +188,42 @@ class Main(star.Star):
             lines.append(f"- [做完] {i.get('text')}：{i.get('result') or ''}")
         yield event.plain_result("\n".join(lines))
 
-    # ---------- 定时：每天 15:00 去做一件 ----------
-    @filter.on_astrbot_loaded()
+    # ---------- 她说「我想做什么」时记下来 ----------
+    @filter.llm_tool(name="wish")
+    async def wish_tool(self, event: AstrMessageEvent, text: str):
+        """把「我想做某件事」记进心愿单。
+
+        只要你在对话里说出了「我想…」「好想…」「改天要…」这类具体的心愿，
+        就应该调用它记下来——不记的话，这句话说完就消失了，你过两天会忘，
+        而主人会记得你说过。
+
+        Args:
+            text(string): 心愿内容，40 字以内，写具体的事（不是「变强」这种空话）
+        """
+        text = str(text or "").strip()
+        if not text:
+            return "没说要记什么"
+        if len(text) > 80:
+            return "心愿太长，40 字以内说清楚"
+        items = self.data.setdefault("items", [])
+        if len(items) >= MAX_WANTS:
+            return "心愿单满了，先做完一条再记"
+        if any(i.get("text") == text for i in items):
+            return "这个心愿已经记过了"
+        items.append(
+            {
+                "id": f"w_{int(time.time())}",
+                "text": text[:80],
+                "status": "want",
+                "createdAt": int(time.time() * 1000),
+                "result": "",
+            }
+        )
+        _save(self.data)
+        logger.info(f"[whale-wants] 记下心愿：{text}")
+        return f"记下了：{text}"
+
+    # ---------- 定时：每天 15:00 去做一件 ----------    @filter.on_astrbot_loaded()
     async def start_loop(self, *args, **kwargs) -> None:
         if self._task is None:
             self._task = asyncio.create_task(self._loop())
