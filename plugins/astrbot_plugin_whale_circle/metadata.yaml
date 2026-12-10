@@ -1,0 +1,13 @@
+name: astrbot_plugin_whale_circle
+author: local
+version: "0.1.0"
+desc: |
+  社交圈：记录主人在对话里提到的人（"我老板""我同事"），
+  注入 system 让她知道这些人是谁。不做真社交，只记录。
+  命令：/circle 查看，/circle add 名字|关系 手动加
+display_name: 鲸鲸社交圈
+short_desc: 她记得你身边的人
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"
