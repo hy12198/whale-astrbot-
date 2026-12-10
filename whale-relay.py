@@ -45,6 +45,7 @@ OLD_CFG = r"D:\whale-girl\config.json"
 VISION_BASE = "https://api.deepseek.com/v1"
 VISION_MODEL = "deepseek-flash"
 ASTRBOT_CFG = r"D:\whale-astrbot\AstrBot\data\cmd_config.json"
+BRIDGE_HB = Path(r"D:\whale-astrbot\bridge-heartbeat.json")
 
 
 def _vision_key() -> str:
@@ -414,6 +415,31 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:  # 静默默认访问日志
         return
 
+    # ---------- 桥接心跳（判断它是不是真活着） ----------
+    def bridge_heartbeat(self) -> None:
+        """记录桥接心跳。
+
+        以前只回 ok、什么都不存：桥接心跳成功时不写日志，所以「日志不动」
+        既可能是空闲也可能是卡死，看门狗只能瞎猜。现在把它的自报状态存下来
+        （尤其 listener —— 监听线程是否还活着），看门狗读这个文件判断。
+        """
+        body = self._body()
+        snapshot = {
+            "at": int(time.time() * 1000),
+            "listener": body.get("listener"),
+            "uia": body.get("uia"),
+            "ffmpeg": body.get("ffmpeg"),
+            "account_ok": body.get("account_ok"),
+            "window": body.get("window"),
+        }
+        try:
+            BRIDGE_HB.write_text(
+                json.dumps(snapshot, ensure_ascii=False), encoding="utf-8"
+            )
+        except OSError:
+            pass
+        return self._json({"ok": True})
+
     # ---------- 视觉（桥接发图片/表情包来识别） ----------
     def api_vision(self) -> None:
         """把图交给多模态模型描述。
@@ -540,7 +566,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # 桥接会用到的内核接口：全部给安全默认值
         if path == "/api/bridge/heartbeat":
-            return self._json({"ok": True})
+            return self.bridge_heartbeat()
         if path == "/api/wechat/send-permission":
             return self._json({"ok": True, "allowed": True})
         if path == "/api/wechat/contacts/sync":

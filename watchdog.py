@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+import json
 
 LOG = Path(r"D:\whale-girl\data\wechat-bridge-4x.log")
 BRIDGE_PY = Path(r"D:\whale-girl\examples\wechatauto_bridge.py")
@@ -29,12 +30,24 @@ HEARTBEAT_FAIL_MARK = "心跳上报失败"
 def _bridge_stuck(age: float) -> tuple[bool, str]:
     """桥接是否真卡住。
 
-    只看日志 mtime 会误判：心跳成功时不写日志，空闲时日志本来就不动。
-    真正的卡死信号是「日志长时间不动 + 最近有心跳失败」。
+    现在有更好的证据：relay 会记录桥接心跳（bridge-heartbeat.json），
+    里面带 listener（监听线程是否活着）。听 listener 比猜日志可靠得多。
     """
+    hb = Path(r"D:\whale-astrbot\bridge-heartbeat.json")
+    try:
+        data = json.loads(hb.read_text(encoding="utf-8"))
+        hb_age = time.time() - int(data.get("at") or 0) / 1000
+        listener = data.get("listener")
+        if hb_age < 120:
+            if listener is False:
+                return True, f"心跳正常但 listener=False（监听线程死了，{int(hb_age)}s 前）"
+            return False, f"心跳正常（{int(hb_age)}s 前，listener={listener}）"
+        # 心跳也旧了，才看日志 + 心跳失败
+    except (OSError, ValueError):
+        pass
+
     if age <= STALL_SECONDS:
         return False, ""
-    # 超时了，再看看最近有没有心跳失败记录
     try:
         recent = []
         with LOG.open(encoding="utf-8", errors="replace") as f:
