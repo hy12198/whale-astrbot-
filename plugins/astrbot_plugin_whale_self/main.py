@@ -52,7 +52,9 @@ def _parse_window(raw: str):
 
 REFLECT_HOUR = 22
 REFLECT_MIN = 0
-MIN_INTERVAL_HOURS = 48
+# 20 小时：保证每晚 22 点都能自省（隔天跑一次），但同一天不会重复。
+# 原来是 48，导致「前天 22 点跑过 → 昨晚 22 点才 28 小时 → 跳过 → 隔天才反省」。
+MIN_INTERVAL_HOURS = 20
 TRAIT_STEP = 0.10
 TRAIT_MIN = 0.10
 TRAIT_MAX = 1.00
@@ -261,9 +263,10 @@ class Main(star.Star):
         while True:
             try:
                 now = time.localtime()
-                if now.tm_hour == REFLECT_HOUR and REFLECT_MIN <= now.tm_min < REFLECT_MIN + 10:
-                    if self._can_reflect():
-                        await self._reflect("定时自省")
+                # 22 点这整个小时都可以补：机器可能 22:11 才开机，
+                # 只认 22:00-22:09 会直接错过（12-09 就因此漏了一次）。
+                if now.tm_hour == REFLECT_HOUR and self._can_reflect():
+                    await self._reflect("定时自省")
                 elif self._emotion_intensity() >= 0.7 and self._can_reflect(12):
                     await self._reflect("高情绪")
             except Exception as exc:  # noqa: BLE001
