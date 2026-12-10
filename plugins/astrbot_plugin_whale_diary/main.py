@@ -135,7 +135,7 @@ class Main(star.Star):
                     ).fetchone()
                     last_at = int((row[0] if row else 0) or 0)
                     diary = self.con.execute(
-                        "SELECT at FROM diary_entries WHERE day=?", (today,)
+                        "SELECT written_at FROM diary_entries WHERE day=?", (today,)
                     ).fetchone()
                     diary_at = int((diary[0] if diary else 0) or 0)
                     if last_at > diary_at:
