@@ -128,7 +128,7 @@ class Main(star.Star):
             try:
                 now = time.localtime()
                 today = time.strftime("%Y-%m-%d")
-                if now.tm_hour == 21 and 15 <= now.tm_min < 30:
+                if now.tm_hour == 21 and 15 <= now.tm_min < 50:
                     # 当天最后一条记忆的时间：如果日记比它旧，说明晚上又聊过，要重写
                     row = self.con.execute(
                         "SELECT MAX(at) FROM memory_units WHERE day=?", (today,)

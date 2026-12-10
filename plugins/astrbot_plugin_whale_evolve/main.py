@@ -447,11 +447,11 @@ class Main(star.Star):
             try:
                 now = time.localtime()
                 is_sunday = now.tm_wday == 6
-                if is_sunday and now.tm_hour == 21 and now.tm_min < 10:
+                if is_sunday and now.tm_hour == 21 and now.tm_min < 15:
                     out = await self._conflicts()
                     logger.info(f"[whale-evolve] 一致性检查：{len(out)} 条")
                     await self._weekly()
-                if now.tm_mday == 1 and now.tm_hour == 21 and 10 <= now.tm_min < 20:
+                if now.tm_mday == 1 and now.tm_hour == 21 and 15 <= now.tm_min < 30:
                     await self._monthly()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[whale-evolve] 周期任务失败: {exc}")
