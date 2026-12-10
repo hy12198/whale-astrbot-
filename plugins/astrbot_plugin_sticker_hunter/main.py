@@ -207,6 +207,35 @@ class Main(star.Star):
         self.context = context
         logger.info(f"[sticker-hunter] 图库 {STICKER_DIR}，存在={STICKER_DIR.exists()}")
 
+    @filter.llm_tool(name="search_sticker")
+    async def search_sticker_tool(
+        self, event: AstrMessageEvent, keywords: str, category: str = ""
+    ):
+        """搜新的表情包存进图库（一次最多存 4 张）。
+
+        什么时候用：你确实想找一张「对应的」表情包，或者主人让你找。
+        不知道该不该搜就别搜——搜一次要花几十秒，而且会占用后台线程。
+
+        Args:
+            keywords(string): 搜什么，比如「猫 无语」「熊猫头 笑」
+            category(string): 存到哪个分类，留空自动用关键词
+        """
+        text = str(keywords or "").strip()
+        if not text:
+            return "要搜什么呢？给个关键词"
+        cat = str(category or "").strip() or text.split()[0][:8]
+        known = _known_categories()
+        if cat not in known:
+            return f"没有「{cat}」这个分类。现有：" + "、".join(sorted(known)[:10])
+        import asyncio
+
+        result = await asyncio.to_thread(_hunt, cat, text, 4)
+        saved = result.get("saved") or []
+        if not saved:
+            return f"没搜到能用的（{'; '.join((result.get('rejected') or ['无结果'])[:2])}）"
+        logger.info(f"[sticker-hunter] 她主动搜表情包：{text} → {len(saved)} 张")
+        return f"存了 {len(saved)} 张到「{cat}」：" + "、".join(saved[:4])
+
     @filter.command("hunt")
     async def hunt(self, event: AstrMessageEvent, args: GreedyStr = ""):
         if not _is_master(event):
