@@ -40,6 +40,31 @@ STICKER_STRIP = re.compile(r"\[\[sticker:[^\]]*\]\]")
 PENDING: dict[str, dict] = {}
 
 OLD_CFG = r"D:\whale-girl\config.json"
+
+# 视觉：复用 AstrBot 里配好的多模态 provider（手机发图要她看得懂）
+VISION_BASE = "https://api.deepseek.com/v1"
+VISION_MODEL = "deepseek-flash"
+ASTRBOT_CFG = r"D:\whale-astrbot\AstrBot\data\cmd_config.json"
+
+
+def _vision_key() -> str:
+    """从 AstrBot 配置里找支持 image 的 provider 的 key。"""
+    try:
+        with open(ASTRBOT_CFG, encoding="utf-8-sig") as f:
+            cfg = json.load(f)
+    except Exception:  # noqa: BLE001
+        return ""
+    image_ids = {
+        p.get("provider_source_id")
+        for p in (cfg.get("provider") or [])
+        if "image" in (p.get("modalities") or [])
+    }
+    for src in cfg.get("provider_sources") or []:
+        if src.get("id") in image_ids:
+            keys = src.get("key") or []
+            if keys:
+                return str(keys[0])
+    return ""
 MASTER_WXID = "wxid_c5jpthmgpy6222"
 MASTER_NAME = "02"
 CARE_STATE = {"lastTs": 0, "day": "", "count": 0}
@@ -389,6 +414,56 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:  # 静默默认访问日志
         return
 
+    # ---------- 视觉（桥接发图片/表情包来识别） ----------
+    def api_vision(self) -> None:
+        """把图交给多模态模型描述。
+
+        以前这里是空壳、永远返回空串，所以你把表情包发给她，她永远
+        「识别失败」。现在真的去问模型。失败仍返回空串（桥接会当没识别出来）。
+        """
+        body = self._body()
+        img = str(body.get("image") or "")
+        prompt = str(body.get("prompt") or "描述这张图，中文，简短。")
+        mime = str(body.get("mime") or "image/png")
+        if not img:
+            return self._json({"ok": True, "text": ""})
+        key = _vision_key()
+        if not key:
+            log("vision 跳过：没找到可用的多模态 API Key")
+            return self._json({"ok": True, "text": ""})
+        try:
+            resp = requests.post(
+                VISION_BASE + "/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": VISION_MODEL,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:{mime};base64,{img}"},
+                                },
+                            ],
+                        }
+                    ],
+                    "max_tokens": 400,
+                },
+                timeout=90,
+            )
+            data = resp.json()
+            text = str(data["choices"][0]["message"]["content"] or "").strip()
+            log(f"vision 完成：{len(text)} 字")
+            return self._json({"ok": True, "text": text})
+        except Exception as exc:  # noqa: BLE001
+            log(f"vision 失败：{type(exc).__name__} {str(exc)[:120]}")
+            return self._json({"ok": True, "text": ""})
+
     # ---------- 路由 ----------
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
@@ -528,8 +603,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/stickers/cancel":
             return self._json({"ok": True})
         if path == "/api/vision":
-            # 没有旧家视觉时返回空串，桥接会当作“没识别出来”，不会崩
-            return self._json({"ok": True, "text": ""})
+            return self.api_vision()
         if path.startswith("/api/moments/"):
             return self._json({"ok": False, "error": "moments_disabled"})
         return self._json({"ok": True})
