@@ -79,6 +79,31 @@ def relay_ok() -> bool:
         return False
 
 
+RELAY_LOG = Path(r"D:\whale-astrbot\relay.log")
+
+
+def failure_stats() -> tuple[int, int]:
+    """今天收到了几条、失败了几条。
+
+    服务活着不代表能用：今天就有 8 次「转述失败」，用户看到的是「她不回」。
+    只看 relay=True 会漏掉这种情况。
+    """
+    recv = fail = 0
+    today = time.strftime("%Y-%m-%d")
+    try:
+        with RELAY_LOG.open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.startswith(f"[{today}"):
+                    continue
+                if "收到 [" in line:
+                    recv += 1
+                elif "转述失败" in line:
+                    fail += 1
+    except OSError:
+        return -1, -1
+    return recv, fail
+
+
 def main() -> None:
     global _fail_streak
     while True:
@@ -87,7 +112,11 @@ def main() -> None:
         r = relay_ok()
         a = port_up(6185)
         b = bridge_up()
-        line = f"[{ts}] relay={r} astrbot={a} bridge={b} units={units} diaries={diaries}"
+        recv, fail = failure_stats()
+        line = (
+            f"[{ts}] relay={r} astrbot={a} bridge={b} "
+            f"units={units} diaries={diaries} recv={recv} fail={fail}"
+        )
         print(line, flush=True)
         try:
             with LOG.open("a", encoding="utf-8") as f:
@@ -109,6 +138,9 @@ def main() -> None:
                     ALERT.unlink()
             except OSError:
                 pass
+        # 消息失败率告警：今天失败 >= 3 条 且 失败率 >= 15%
+        if recv > 0 and fail >= 3 and fail / max(recv, 1) >= 0.15:
+            raise_alert(f"消息失败偏多：今天失败 {fail}/{recv} 条（{fail*100//recv}%）")
         time.sleep(INTERVAL)
 
 
