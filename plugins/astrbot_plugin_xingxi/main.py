@@ -98,6 +98,9 @@ class Main(star.Star):
 
         为什么不用 AI：_rerank 每次对话要多发一个请求，实测能把一条回复
         从 2 秒拖到 50 秒。规则重排是确定性的，最差只是选得略糙，不会挂。
+
+        去重：同一天（同 source）最多取 1 条——不然她一口气提 3 件同一天的事，
+        读起来像在复读（167 条回复里「尸体」「烤串」各出现 20+ 次就是这个原因）。
         """
         qgrams = grams(query)
         scored: list[tuple[float, str]] = []
@@ -111,7 +114,35 @@ class Main(star.Star):
             final = (score * 0.7 + hit_bonus * 0.3) * length_penalty
             scored.append((final, text))
         scored.sort(key=lambda x: x[0], reverse=True)
-        return scored[:top_n]
+
+        picked: list[tuple[float, str]] = []
+        seen_days: set[str] = set()
+        for item in scored:
+            day = item[1].split(" ", 1)[0]  # 文本以「YYYY-MM-DD」开头
+            if day in seen_days:
+                continue
+            seen_days.add(day)
+            picked.append(item)
+            if len(picked) >= top_n:
+                break
+        # 同一天只有一条时，候选不够 top_n：优先补不同天，实在不够才重复
+        if len(picked) < top_n:
+            rest = [x for x in scored if x not in picked]
+            for item in rest:
+                day = item[1].split(" ", 1)[0]
+                if day in seen_days:
+                    continue
+                seen_days.add(day)
+                picked.append(item)
+                if len(picked) >= top_n:
+                    break
+            if len(picked) < top_n:
+                for item in rest:
+                    if item not in picked:
+                        picked.append(item)
+                    if len(picked) >= top_n:
+                        break
+        return picked[:top_n]
 
     async def _rerank(self, query: str, hits: list[tuple[float, str]], top_n: int = 5) -> list[tuple[float, str]]:
         """对候选用 LLM 挑最相关的几条；失败就退回原顺序。"""
