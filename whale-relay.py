@@ -114,6 +114,13 @@ class _RemindersTxn:
                     time.sleep(0.02)
             raise TimeoutError("reminders 文件锁超时")
         except Exception:
+            # Q-4：拿锁超时/打开失败时，句柄也要关掉（__exit__ 不会被调用）
+            fh = getattr(self, "_fh", None)
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
             _reminders_lock.release()
             raise
 
@@ -161,14 +168,23 @@ def _match_reminder(items: list[dict], key: str) -> dict | None:
     return hits[0] if len(hits) == 1 else None
 
 
+# Q-2（2026-12-14）：改期/取消的状态口径必须一致。
+# 「还没发出去」的能改、能撤：pending（待发）和 retrying（发失败等重试）。
+# sending/done/failed/expired 都是已经发生过的事，不许改写（done→cancelled 是在伪造历史）。
+MODIFIABLE_STATUSES = ("pending", "retrying")
+
+
 def _update_reminder(key: str, body: dict) -> dict:
     with reminders_txn():
         items = _load_reminders()
         target = _match_reminder(items, key)
         if target is None:
             return {"ok": False, "error": "没找到唯一的提醒（id 不对，或内容匹配到多条）"}
-        if str(target.get("status")) != "pending":
-            return {"ok": False, "error": f"这条状态是 {target.get('status')}，不是待提醒"}
+        if str(target.get("status")) not in MODIFIABLE_STATUSES:
+            return {
+                "ok": False,
+                "error": f"这条状态是 {target.get('status')}，不是待提醒/重试中，不能改",
+            }
         if str(body.get("text") or "").strip():
             target["text"] = str(body["text"]).strip()[:200]
         if body.get("at"):
@@ -189,15 +205,26 @@ def _cancel_reminder(key: str) -> dict:
             return {"ok": False, "error": "没找到唯一的提醒（id 不对，或内容匹配到多条）"}
         if str(target.get("status")) == "cancelled":
             return {"ok": True, "item": target, "already": True}
+        if str(target.get("status")) not in MODIFIABLE_STATUSES:
+            return {
+                "ok": False,
+                "error": f"这条状态是 {target.get('status')}，不是待提醒/重试中，不能取消",
+            }
         target["status"] = "cancelled"
         target["cancelledAt"] = int(time.time() * 1000)
         _save_reminders(items)
         return {"ok": True, "item": target}
 
 
+def _new_reminder_id(now_ms: int) -> str:
+    """毫秒时间戳 + 短随机后缀（Q-3：同毫秒两次新增不再撞 id）。"""
+    return f"r_{now_ms}_{random.randint(0, 0xFFFF):04x}"
+
+
 def _add_reminder(text: str, at_ms: int) -> dict:
+    now_ms = int(time.time() * 1000)
     item = {
-        "id": f"r_{int(time.time() * 1000)}",
+        "id": _new_reminder_id(now_ms),
         "text": str(text)[:200],
         "at": int(at_ms),
         "wxid": MASTER_WXID,

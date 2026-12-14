@@ -100,15 +100,19 @@ class TestAdd:
         it = relay._add_reminder("x" * 500, int(time.time() * 1000) + 1000)
         assert len(it["text"]) == 200
 
-    def test_duplicate_ids_from_same_millisecond(self, store):
-        """id 用毫秒时间戳：同毫秒两次新增会拿到同一个 id。
+    def test_same_millisecond_ids_differ(self, store, monkeypatch):
+        """Q-3 修完：同一毫秒连加两条，id 必须不同，且都能被独立找到。"""
+        monkeypatch.setattr(relay.time, "time", lambda: 1800000000.0)
+        a = relay._add_reminder("A", 1800000060000)
+        b = relay._add_reminder("B", 1800000090000)
+        assert a["id"] != b["id"]
+        assert a["id"].startswith("r_") and b["id"].startswith("r_")
+        assert relay._match_reminder(relay._load_reminders(), a["id"])["text"] == "A"
+        assert relay._match_reminder(relay._load_reminders(), b["id"])["text"] == "B"
 
-        这里**记录行为**（不修）：两条都落盘，随后 _ack 只认第一条。
-        """
-        it_a = item("r_same", "A")
-        it_b = item("r_same", "B")
-        seed(store, [it_a, it_b])
-        assert len(relay._load_reminders()) == 2
+    def test_legacy_duplicate_ids_match_first(self, store):
+        """老数据里若已有撞 id 的两条，_match_reminder 仍然只认第一条（行为不变）。"""
+        seed(store, [item("r_same", "A"), item("r_same", "B")])
         assert relay._match_reminder(relay._load_reminders(), "r_same")["text"] == "A"
 
 
@@ -131,17 +135,14 @@ class TestUpdate:
         assert r["item"]["status"] == "pending"
         assert "ackedAt" not in r["item"]
 
-    def test_change_at_on_retrying_is_refused(self, store):
-        """缺陷记录：`retrying` 也是「还没发出去」，却不允许改时间。
-
-        `_update_reminder` 只认 `pending`，`_cancel_reminder` 却不校验状态——
-        两个接口的状态口径不一致。用户说「改到明早 8 点」时，如果那条正在
-        重试，会被回一句「不是待提醒」。
-        """
+    def test_change_at_on_retrying_is_allowed(self, store):
+        """Q-2 修完：`retrying` 也是「还没发出去」，改期必须放行（并回到 pending）。"""
         seed(store, [item("r_1", "晾衣服", status="retrying")])
-        r = relay._update_reminder("r_1", {"at": int(time.time() * 1000) + 7200_000})
-        assert r["ok"] is False
-        assert "retrying" in r["error"]
+        new_at = int(time.time() * 1000) + 7200_000
+        r = relay._update_reminder("r_1", {"at": new_at})
+        assert r["ok"] is True
+        assert r["item"]["at"] == new_at
+        assert r["item"]["status"] == "pending"
 
     def test_refuse_when_not_pending(self, store):
         seed(store, [item("r_1", "晾衣服", status="done")])
@@ -184,19 +185,47 @@ class TestCancel:
         assert r["ok"] is True
         assert r.get("already") is True
 
-    def test_cancel_done_reminder(self, store):
-        """边界：已完成/已失败的提醒也能被"取消"改成 cancelled。
-
-        这会把历史状态改写掉（done → cancelled），记录为已知行为。
-        """
+    def test_cancel_done_reminder_is_refused(self, store):
+        """Q-2 修完：done/failed 是已经发生过的事，取消不许改写历史。"""
         seed(store, [item("r_1", "晾衣服", status="done")])
         r = relay._cancel_reminder("r_1")
-        assert r["ok"] is True
-        assert r["item"]["status"] == "cancelled"
+        assert r["ok"] is False
+        assert "done" in r["error"]
+        assert relay._load_reminders()[0]["status"] == "done"
 
     def test_cancel_missing(self, store):
         seed(store, [item("r_1", "晾衣服")])
         assert relay._cancel_reminder("没有这条")["ok"] is False
+
+
+class TestStatusMatrix:
+    """Q-2：改期/取消的口径矩阵（只有 pending/retrying 能改能撤）。"""
+
+    def test_update_allowed_for_unfinished(self, store):
+        for st in ("pending", "retrying"):
+            seed(store, [item("r_1", "晾衣服", status=st)])
+            assert relay._update_reminder("r_1", {"text": "收衣服"})["ok"] is True, st
+
+    def test_update_refused_for_finished(self, store):
+        for st in ("sending", "done", "failed", "expired", "cancelled"):
+            seed(store, [item("r_1", "晾衣服", status=st)])
+            r = relay._update_reminder("r_1", {"text": "收衣服"})
+            assert r["ok"] is False, st
+            assert st in r["error"]
+
+    def test_cancel_allowed_for_unfinished(self, store):
+        for st in ("pending", "retrying"):
+            seed(store, [item("r_1", "晾衣服", status=st)])
+            r = relay._cancel_reminder("r_1")
+            assert r["ok"] is True, st
+            assert r["item"]["status"] == "cancelled"
+
+    def test_cancel_refused_for_finished(self, store):
+        for st in ("sending", "done", "failed", "expired"):
+            seed(store, [item("r_1", "晾衣服", status=st)])
+            r = relay._cancel_reminder("r_1")
+            assert r["ok"] is False, st
+            assert relay._load_reminders()[0]["status"] == st
 
 
 # ---------------- 到期 / 回执 状态机 ----------------
@@ -302,6 +331,22 @@ class TestTxnLock:
         th.start()
         th.join(timeout=5)
         assert done == [1], "线程锁没释放，后续写被卡死"
+
+    def test_enter_timeout_closes_handle(self, store, monkeypatch):
+        """Q-4：拿锁超时，文件句柄也要关（以前只释放线程锁，句柄泄漏）。"""
+        import msvcrt
+
+        monkeypatch.setattr(
+            msvcrt, "locking", lambda *a: (_ for _ in ()).throw(OSError("busy"))
+        )
+        monkeypatch.setattr(relay.time, "sleep", lambda *_a: None)
+        txn = relay.reminders_txn()
+        with pytest.raises(TimeoutError):
+            txn.__enter__()
+        assert txn._fh.closed is True
+        # 线程锁也没被带走
+        assert relay._reminders_lock.acquire(blocking=False) is True
+        relay._reminders_lock.release()
 
     def test_lock_file_created(self, store):
         relay._add_reminder("x", int(time.time() * 1000) + 1000)

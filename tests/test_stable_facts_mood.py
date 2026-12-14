@@ -59,7 +59,8 @@ def _stub_astrbot():
         "astrbot.core.star.filter": core_filter,
         "astrbot.core.star.filter.command": command_mod,
     }.items():
-        sys.modules.setdefault(name, mod)
+        # 强制覆盖：别的测试可能先塞了 MagicMock 版 filter（否则装饰器会把方法变成 MagicMock）
+        sys.modules[name] = mod
 
 
 def load_diary():
@@ -80,7 +81,7 @@ def facts(tmp_path, monkeypatch):
     p.write_text(json.dumps({"facts": [
         {"keys": ["咖啡"], "text": "主人一周两瓶咖啡。"},
         {"keys": ["生日"], "text": "她的生日是 11 月 15 日。"},
-        {"keys": ["班", "排班"], "text": "周一、周四晚八点到早八点。"},
+        {"keys": ["排班", "上班"], "text": "周一、周四晚八点到早八点。"},
         {"keys": [], "text": "没有 key 的事实不该命中。"},
         {"keys": ["空文本"], "text": ""},
     ]}, ensure_ascii=False), encoding="utf-8")
@@ -124,6 +125,15 @@ class TestFactsFor:
         assert len(out) == 2
         assert out[0] == "主人一周两瓶咖啡。"
 
+    def test_one_char_key_is_ignored(self, facts):
+        """Q-5：单字 key 不再参与匹配（「班」不该被「班长」触发）。"""
+        facts.write_text(json.dumps({"facts": [
+            {"keys": ["班"], "text": "不该命中"},
+            {"keys": ["排班"], "text": "该命中"},
+        ]}, ensure_ascii=False), encoding="utf-8")
+        assert diary._facts_for("班长叫什么") == []
+        assert diary._facts_for("班长排班怎么排") == ["该命中"]
+
 
 class TestMoodCarry:
     def _main(self):
@@ -161,14 +171,61 @@ class TestMoodCarry:
         mood.write_text("not json", encoding="utf-8")
         assert self._main()._mood_carry("2026-12-14") == ""
 
-    def test_non_numeric_intensity_crashes(self, mood):
-        """缺陷记录：intensity 不是数字时 `float(...)` 直接抛 ValueError。
+    def test_non_numeric_intensity_is_safe(self, mood):
+        """Q-1 修完：intensity 不是数字时不许抛——坏文件不能把整轮注入带崩。
 
-        调用点（`on_llm_request` 的 855 行）**没有 try 包裹**，一旦 diary-mood.json
-        被手改/旧版本写成 `"intensity": "abc"` 或 `""`，整个 LLM 请求钩子会抛异常。
+        （这条原来是 characterization test，断言 `ValueError`；修完必须翻过来。）
         """
-        mood.write_text(json.dumps(
-            {"day": "2026-12-13", "baseline": "开心", "intensity": "abc"}, ensure_ascii=False
-        ), encoding="utf-8")
-        with pytest.raises(ValueError):
-            self._main()._mood_carry("2026-12-14")
+        for bad in ("abc", "", None, [], {"x": 1}):
+            mood.write_text(json.dumps(
+                {"day": "2026-12-13", "baseline": "开心", "intensity": bad},
+                ensure_ascii=False,
+            ), encoding="utf-8")
+            got = self._main()._mood_carry("2026-12-14")
+            assert "开心" in got
+            assert "强度 0.0" in got
+
+
+class TestInjectDiarySurvivesBadMood:
+    """Q-1 的调用点验收：坏 mood 文件时整轮注入不许塌，其余块照常。"""
+
+    def test_bad_mood_does_not_break_other_blocks(self, mood):
+        import asyncio
+        import sqlite3
+        import types
+
+        con = sqlite3.connect(":memory:")
+        con.execute(
+            "CREATE TABLE memory_units (id TEXT PRIMARY KEY, at INTEGER, session TEXT,"
+            " day TEXT, user_msg TEXT, reply TEXT, faces TEXT, salience TEXT,"
+            " total REAL, source TEXT)"
+        )
+        con.execute(
+            "CREATE TABLE diary_entries (day TEXT PRIMARY KEY, text TEXT,"
+            " written_at INTEGER)"
+        )
+        con.execute(
+            "INSERT INTO memory_units VALUES ('a', 1000, '', '2026-12-14',"
+            " '九点睡醒了', '嗯', '{}', '{}', 7.0, 'chat')"
+        )
+        con.execute(
+            "INSERT INTO diary_entries VALUES ('2026-12-14', '今天的日记正文', 1)"
+        )
+        con.commit()
+
+        mood.write_text(
+            json.dumps({"day": "2026-12-13", "baseline": "开心", "intensity": "abc"},
+                       ensure_ascii=False),
+            encoding="utf-8",
+        )
+        inst = diary.Main.__new__(diary.Main)
+        inst.con = con
+        req = types.SimpleNamespace(prompt="你好", system_prompt="")
+        event = types.SimpleNamespace()
+
+        asyncio.run(inst.inject_diary(event, req))
+
+        assert "【你今天写的日记】" in req.system_prompt
+        assert "【你心里有数的几件事】" in req.system_prompt
+        assert "【昨天没散的那点情绪】" in req.system_prompt
+        assert "强度 0.0" in req.system_prompt

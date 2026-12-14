@@ -127,6 +127,14 @@ def _read_json(path: Path) -> dict:
         return {}
 
 
+def _safe_float(value, default: float = 0.0) -> float:
+    """JSON 里的数字可能是字符串/None/脏值——别让它把一个钩子带崩（Q-1）。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _emotion_intensity() -> float:
     try:
         return float(_read_json(EMOTION_FILE).get("intensity") or 0.3)
@@ -141,7 +149,8 @@ def _facts_for(query: str) -> list[str]:
         return []
     out: list[str] = []
     for f in _read_json(STABLE_FACTS_FILE).get("facts") or []:
-        keys = [str(k) for k in (f.get("keys") or []) if str(k)]
+        # Q-5：单字 key 命中面太宽（「班」会中「班长/上班」）——少于 2 字直接跳过
+        keys = [str(k) for k in (f.get("keys") or []) if len(str(k)) >= 2]
         if not any(k in q for k in keys):
             continue
         text = str(f.get("text") or "").strip()
@@ -165,7 +174,7 @@ def _current_emotion() -> dict:
             break
     return {
         "baseline": base,
-        "intensity": round(float(st.get("intensity") or 0.0), 2),
+        "intensity": round(_safe_float(st.get("intensity"), 0.0), 2),
         "why": why,
     }
 
@@ -621,7 +630,7 @@ class Main(star.Star):
             return ""
         why = str(st.get("why") or "").strip()
         line = (
-            f"昨天收尾的时候你心里是「{st['baseline']}」（强度 {float(st.get('intensity') or 0):.1f}）。"
+            f"昨天收尾的时候你心里是「{st['baseline']}」（强度 {_safe_float(st.get('intensity'), 0.0):.1f}）。"
             "今天醒来它还没完全散开——别一睁眼就假装没事，但也别一段话全在演它。"
         )
         if why:
@@ -852,7 +861,12 @@ class Main(star.Star):
                 "对方问起、或者你自然想起来的时候才说。）"
             )
         # H-1d 情绪余波：昨天收尾的情绪今天还带着，别一觉醒来重置成平静
-        mood = self._mood_carry(today)
+        # 坏文件不许把整轮注入带崩（Q-1）：这一块单独兜住
+        try:
+            mood = self._mood_carry(today)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[whale-diary] 情绪余波读不出来，跳过：{exc!r}")
+            mood = ""
         if mood:
             blocks.append("【昨天没散的那点情绪】\n" + mood)
 
