@@ -159,6 +159,32 @@ def _facts_for(query: str) -> list[str]:
     return out
 
 
+def _emotion_events_for(day: str) -> list[tuple[str, int]]:
+    """某一天她心里冒出来过的情绪（按次数排，来自情绪插件 history）。
+
+    2026-12-14 23:20 发现：底色（baseline）几乎从不切换（切换阈值高、衰减快），
+    所以 diary-mood.json 永远是「平静 0.3」——「余波」等于没有。改成以 history 为准。
+    """
+    if not day:
+        return []
+    st = _read_json(EMOTION_FILE)
+    counts: dict[str, int] = {}
+    for h in st.get("history") or []:
+        at = h.get("at")
+        if not at:
+            continue
+        try:
+            d = time.strftime("%Y-%m-%d", time.localtime(int(at) / 1000))
+        except (TypeError, ValueError, OSError):
+            continue
+        if d != day:
+            continue
+        emo = str(h.get("emotion") or "").strip()
+        if emo:
+            counts[emo] = counts.get(emo, 0) + 1
+    return sorted(counts.items(), key=lambda x: (-x[1], x[0]))
+
+
 def _current_emotion() -> dict:
     """当下情绪（baseline/强度/为什么），拿不到就是空。"""
     st = _read_json(EMOTION_FILE)
@@ -624,18 +650,46 @@ class Main(star.Star):
         return "\n".join(lines)
 
     def _mood_carry(self, today: str) -> str:
-        """昨天没散的那点情绪。拿不到 / 已经是今天的，就不注入。"""
+        """昨天没散的那点情绪。拿不到 / 已经是今天的，就不注入。
+
+        2026-12-14 23:20 发现：baseline 几乎从不切换（阈值高、衰减快），只靠
+        diary-mood.json 会永远是「平静 0.3」。所以改成两条腿：昨天真正在
+        history 里冒出来过的情绪（按次数）+ 收尾那一刻的底色快照。
+        """
+        try:
+            yday = time.strftime(
+                "%Y-%m-%d",
+                time.localtime(time.mktime(time.strptime(today, "%Y-%m-%d")) - 86400),
+            )
+        except (ValueError, OverflowError):
+            yday = ""
+        events = _emotion_events_for(yday) if yday else []
         st = _read_json(MOOD_FILE)
-        if not st or str(st.get("day") or "") == today or not st.get("baseline"):
-            return ""
-        why = str(st.get("why") or "").strip()
-        line = (
-            f"昨天收尾的时候你心里是「{st['baseline']}」（强度 {_safe_float(st.get('intensity'), 0.0):.1f}）。"
-            "今天醒来它还没完全散开——别一睁眼就假装没事，但也别一段话全在演它。"
+        snap_ok = (
+            bool(st)
+            and bool(st.get("day"))
+            and str(st.get("day")) != today
+            and bool(st.get("baseline"))
         )
-        if why:
-            line += f"记着是因为「{why}」。"
-        return line
+        if not snap_ok and not events:
+            return ""
+        parts: list[str] = []
+        if snap_ok:
+            why = str(st.get("why") or "").strip()
+            parts.append(
+                f"昨天收尾的时候你心里是「{st['baseline']}」"
+                f"（强度 {_safe_float(st.get('intensity'), 0.0):.1f}）。"
+            )
+            if why:
+                parts.append(f"记着是因为「{why}」。")
+        if events:
+            top = "、".join(f"{e}×{n}" for e, n in events[:4])
+            total = sum(n for _, n in events)
+            parts.append(f"昨天你心里冒出来过 {total} 次情绪：{top}。")
+        parts.append(
+            "今天醒来这些还没完全散开——别一睁眼就假装没事，但也别一段话全在演它。"
+        )
+        return "".join(parts)
 
     @filter.on_decorating_result()
     async def record_turn(self, event: AstrMessageEvent) -> None:

@@ -282,6 +282,38 @@ class CareTest(unittest.TestCase):
         diary.MOOD_FILE = self.tmp
         self.assertEqual(self.inst._mood_carry("2026-12-14"), "")
 
+    def test_yesterday_events_are_carried(self):
+        """baseline 从不切换时，余波也不能是空的——用 history 里昨天冒出来的情绪。"""
+        import json as _json
+
+        saved = diary.EMOTION_FILE
+        tmp = self.tmp.parent / "_tmp_emotion.json"
+        tmp.write_text(
+            _json.dumps(
+                {
+                    "baseline": "平静",
+                    "intensity": 0.3,
+                    "history": [
+                        {"at": 1797134400000, "emotion": "饿", "why": "饭点", "type": "body:饿"},
+                        {"at": 1797134401000, "emotion": "饿", "why": "饭点", "type": "body:饿"},
+                        {"at": 1797134402000, "emotion": "无语", "why": "被蠢到", "type": "reply:无语"},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        try:
+            diary.EMOTION_FILE = tmp
+            diary.MOOD_FILE = self.tmp
+            text = self.inst._mood_carry("2026-12-14")
+            self.assertIn("饿×2", text)
+            self.assertIn("无语×1", text)
+            self.assertIn("3 次情绪", text)
+        finally:
+            diary.EMOTION_FILE = saved
+            tmp.unlink(missing_ok=True)
+
 
 class CommandNotRecordedTest(unittest.TestCase):
     """命令（/diary、/alive…）不是对话，不该写进 memory_units。
