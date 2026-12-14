@@ -238,6 +238,30 @@ def _in_diary_window(now) -> bool:
     return False
 
 
+def _latest_source_ms(day: str, con: sqlite3.Connection) -> int:
+    """今天素材里最新的一处时间：记忆单元 + 草稿文件（她醒着写的）。
+
+    2026-12-15：以前只看 memory_units 的 MAX(at)——她醒着写草稿不会产生记忆单元，
+    所以 21:41 那种草稿不会被算成「有新东西」，日记就不重写。现在草稿的 mtime
+    也算进来；没有草稿就当没有。
+    """
+    latest = 0
+    try:
+        row = con.execute(
+            "SELECT MAX(at) FROM memory_units WHERE day=?", (day,)
+        ).fetchone()
+        if row and row[0]:
+            latest = int(row[0])
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        mtime = int((DRAFT_DIR / f"{day}.md").stat().st_mtime * 1000)
+        latest = max(latest, mtime)
+    except OSError:
+        pass
+    return latest
+
+
 def _is_probe_line(text: str) -> bool:
     t = (text or "").strip()
     return (not t) or bool(_PROBE_LINE.match(t))
@@ -521,11 +545,8 @@ class Main(star.Star):
                 now = time.localtime()
                 today = time.strftime("%Y-%m-%d")
                 if _in_diary_window(now):
-                    # 当天最后一条记忆的时间：如果日记比它旧，说明晚上又聊过，要重写
-                    row = self.con.execute(
-                        "SELECT MAX(at) FROM memory_units WHERE day=?", (today,)
-                    ).fetchone()
-                    last_at = int((row[0] if row else 0) or 0)
+                    # 今天素材里最新的一处（记忆或草稿）如果比日记新，就重写
+                    last_at = _latest_source_ms(today, self.con)
                     diary = self.con.execute(
                         "SELECT written_at FROM diary_entries WHERE day=?", (today,)
                     ).fetchone()

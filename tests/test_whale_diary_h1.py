@@ -392,5 +392,55 @@ class DiaryWindowTest(unittest.TestCase):
         self.assertFalse(diary._in_diary_window(self._t(15, 0)))
 
 
+class LatestSourceTest(unittest.TestCase):
+    """日记重写判据：草稿的 mtime 也要算（醒着写的东西不产生记忆单元）。"""
+
+    def _con(self):
+        import sqlite3
+
+        con = sqlite3.connect(":memory:")
+        con.execute(
+            "CREATE TABLE memory_units (id TEXT PRIMARY KEY, at INTEGER, session TEXT,"
+            " day TEXT, user_msg TEXT, reply TEXT, faces TEXT, salience TEXT,"
+            " total REAL, source TEXT)"
+        )
+        con.execute(
+            "INSERT INTO memory_units VALUES ('a', 1000, '', '2026-12-14',"
+            " 'x', 'y', '{}', '{}', 1.0, 'chat')"
+        )
+        return con
+
+    def test_draft_mtime_beats_memory(self):
+        import os
+        import tempfile
+        import time as _time
+
+        con = self._con()
+        saved = diary.DRAFT_DIR
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "2026-12-14.md"
+            p.write_text("draft", encoding="utf-8")
+            old = _time.time() - 100
+            os.utime(p, (old, old))
+            diary.DRAFT_DIR = Path(td)
+            try:
+                mtime_ms = int(p.stat().st_mtime * 1000)
+                self.assertEqual(diary._latest_source_ms("2026-12-14", con), mtime_ms)
+            finally:
+                diary.DRAFT_DIR = saved
+
+    def test_no_draft_falls_back_to_memory(self):
+        import tempfile
+
+        con = self._con()
+        saved = diary.DRAFT_DIR
+        with tempfile.TemporaryDirectory() as td:
+            diary.DRAFT_DIR = Path(td)
+            try:
+                self.assertEqual(diary._latest_source_ms("2026-12-14", con), 1000)
+            finally:
+                diary.DRAFT_DIR = saved
+
+
 if __name__ == "__main__":
     unittest.main()
