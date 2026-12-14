@@ -645,6 +645,14 @@ class Main(star.Star):
         OnAfterMessageSentEvent 只有命令回复才会触发。
         """
         try:
+            # 命令（/diary、/alive……）不是对话：AstrBot 匹配到命令时会写
+            # parsed_params，看到它就跳过。否则会变成一条「主人说 diary /
+            # 她回了日记」的假对话——2026-12-14 实锤（20:53 的 /diary 进了记忆）。
+            if event.get_extra("parsed_params") is not None:
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             user_msg = (event.get_message_str() or "").strip()
             result = event.get_result()
             reply = (result.get_plain_text() if result else "") or ""

@@ -283,5 +283,64 @@ class CareTest(unittest.TestCase):
         self.assertEqual(self.inst._mood_carry("2026-12-14"), "")
 
 
+class CommandNotRecordedTest(unittest.TestCase):
+    """命令（/diary、/alive…）不是对话，不该写进 memory_units。
+
+    2026-12-14 实锤：20:53 跑 /diary 后，记忆里多了一条「主人说 diary /
+    她回了整篇日记」，还被当成"新记忆"触发了 21:31 的重写。
+    """
+
+    def _con(self):
+        import sqlite3
+
+        con = sqlite3.connect(":memory:")
+        con.execute(
+            "CREATE TABLE memory_units (id TEXT PRIMARY KEY, at INTEGER, session TEXT,"
+            " day TEXT, user_msg TEXT, reply TEXT, faces TEXT, salience TEXT,"
+            " total REAL, source TEXT)"
+        )
+        return con
+
+    def _event(self, message, parsed_params=None, reply="嗯"):
+        class _Result:
+            def get_plain_text(self):
+                return reply
+
+        class _Event:
+            unified_msg_origin = ""
+
+            def get_message_str(self):
+                return message
+
+            def get_result(self):
+                return _Result()
+
+            def get_extra(self, key=None, default=None):
+                if key == "parsed_params":
+                    return parsed_params
+                return default
+
+        return _Event()
+
+    def test_command_is_skipped(self):
+        import asyncio
+
+        con = self._con()
+        inst = diary.Main.__new__(diary.Main)
+        inst.con = con
+        asyncio.run(inst.record_turn(self._event("diary", parsed_params={})))
+        assert con.execute("SELECT COUNT(*) FROM memory_units").fetchone()[0] == 0
+
+    def test_normal_message_is_recorded(self):
+        import asyncio
+
+        con = self._con()
+        inst = diary.Main.__new__(diary.Main)
+        inst.con = con
+        asyncio.run(inst.record_turn(self._event("九点睡醒了", parsed_params=None)))
+        rows = con.execute("SELECT user_msg FROM memory_units").fetchall()
+        assert [r[0] for r in rows] == ["九点睡醒了"]
+
+
 if __name__ == "__main__":
     unittest.main()
