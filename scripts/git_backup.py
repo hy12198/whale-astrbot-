@@ -73,22 +73,38 @@ def main() -> int:
     # 0 = 暂存区没变化，今天没东西可提交
     code, out = _git("diff", "--cached", "--quiet")
     if code == 0:
-        _log("没有改动，跳过")
-        return 0
+        _log("没有新改动")
+    else:
+        msg = "auto backup " + time.strftime("%Y-%m-%d %H:%M")
+        code, out = _git("-c", "user.name=whale-backup", "-c", "user.email=backup@local",
+                         "commit", "-m", msg)
+        if code != 0:
+            _alert(f"commit 失败：{out[:300]}")
+            return 1
+        _log(f"已提交 {msg}")
 
-    msg = "auto backup " + time.strftime("%Y-%m-%d %H:%M")
-    code, out = _git("-c", "user.name=whale-backup", "-c", "user.email=backup@local",
-                     "commit", "-m", msg)
+    # 2026-12-14 补：以前「没有改动」就直接 return 了——**上次推送失败留下的本地
+    # 提交永远不会被补推**（今天 43d911a 就被网络卡在本地两小时）。这里改成：
+    # 不管有没有新提交，只要本地领先 origin/main 就推。
+    code, out = _git("fetch", "origin", timeout=120)
     if code != 0:
-        _alert(f"commit 失败：{out[:300]}")
-        return 1
-    _log(f"已提交 {msg}")
+        _log(f"fetch 失败，用本地 origin/main 判断：{out[:120]}")
+    code, out = _git("rev-list", "--count", "origin/main..HEAD")
+    ahead = 0
+    if code == 0:
+        try:
+            ahead = int(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            ahead = 0
+    if ahead <= 0:
+        _log("与 origin/main 一致，不用推")
+        return 0
 
     code, out = _git("push", "origin", "HEAD:main")
     if code != 0:
         _alert(f"push 失败：{out[:300]}")
         return 1
-    _log("已推送 origin/main")
+    _log(f"已推送 {ahead} 个提交到 origin/main")
     return 0
 
 
