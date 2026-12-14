@@ -383,6 +383,212 @@ def _drive_context(max_items: int = 5) -> str:
     return "\n\n".join(parts)
 
 
+# ---------- 任务 5「选择与代价」：给她几个候选，让她放弃点什么 ----------
+# 12-08 定的 8 项里，只有这项不动架构就能改结构：她的每一个动作此前都只有
+# 「做这一件」，从来没有「因此没做那一件」。六天里 choices.json 一次都没写过。
+CHOICES_FILE = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_evolve\data\choices.json"
+)
+MAX_CHOICES = 30
+# 草稿里那些「还没做完」的线索（粗提，宁可少提也别乱提）
+_DRAFT_CLUE = re.compile(
+    r"(?:下次要|明天|回头|还没弄明白|没弄明白|想搞明白|想弄清楚|没查清)[^。\n；，]{0,30}"
+)
+
+
+def _trim_choices(items: list[dict], cap: int = MAX_CHOICES) -> list[dict]:
+    """留最近 30 条，但**没给她看过的（reviewed=false）不许丢**。"""
+    if len(items) <= cap:
+        return items
+    unseen = [x for x in items if not x.get("reviewed")]
+    seen = [x for x in items if x.get("reviewed")]
+    room = max(0, cap - len(unseen))
+    kept = (seen[-room:] if room else []) + unseen
+    kept.sort(key=lambda x: int(x.get("at") or 0))
+    return kept[-cap:]
+
+
+def _build_candidates(limit: int = 3) -> list[str]:
+    """今天能干的那几件——全部来自真实来源，**不许现编**。
+
+    来源优先级：心愿 want → 目标没满 → 主人答应过没兑现的 → 上次放掉的 → 草稿线索。
+    """
+    out: list[str] = []
+
+    def add(text) -> None:
+        t = re.sub(r"\s+", "", str(text or ""))
+        if len(t) < 4:
+            return
+        if any(t == o or t in o or o in t for o in out):
+            return
+        out.append(t[:60])
+
+    for w in _read_json(WANTS_FILE).get("items") or []:
+        if str(w.get("status") or "") == "want":
+            add(w.get("text"))
+
+    for g in _read_json(SELF_FILE).get("goals") or []:
+        raw = g.get("progress")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            val = 0.0
+        pct = val * 100 if val <= 1 else val
+        if pct < 100:
+            add(g.get("text"))
+
+    for x in _read_json(PROMISES_FILE).get("items") or []:
+        if not x.get("done"):
+            add(x.get("text"))
+
+    for it in _read_json(CHOICES_FILE).get("items") or []:
+        if it.get("pickedUp"):
+            continue
+        for d in it.get("discarded") or []:
+            add(d)
+
+    for m in _DRAFT_CLUE.finditer(_read_draft(_today())):
+        add(m.group(0))
+
+    return out[:limit]
+
+
+def _pending_discarded(days: int = 3) -> tuple[str, list[dict]]:
+    """上次放掉、还没给她看过的那些（返回文本 + 条目，稍后置 reviewed）。"""
+    cutoff = int((time.time() - days * 86400) * 1000)
+    items = [
+        it
+        for it in (_read_json(CHOICES_FILE).get("items") or [])
+        if not it.get("reviewed") and int(it.get("at") or 0) >= cutoff
+    ]
+    if not items:
+        return "", []
+    lines = ["【你最近放掉的】"]
+    for it in items[-3:]:
+        stamp = time.strftime(
+            "%m-%d %H:%M", time.localtime(int(it.get("at") or 0) / 1000)
+        )
+        dropped = "、".join(f"「{d}」" for d in (it.get("discarded") or []))
+        lines.append(f"- {stamp}：你选了「{it.get('chose')}」，放掉了{dropped}。")
+    lines.append(
+        "放掉的那些现在还想做吗？想，就今天捡回来；不想，就在草稿里写一句「算了」。"
+    )
+    return "\n".join(lines), items
+
+
+def _mark_reviewed(items: list[dict]) -> None:
+    """给她看过了，就标上——不然下次还拿出来，放弃就不算发生过。"""
+    if not items:
+        return
+    stamps = {int(it.get("at") or 0) for it in items}
+    data = _read_json(CHOICES_FILE) or {"items": []}
+    changed = False
+    for it in data.get("items") or []:
+        if int(it.get("at") or 0) in stamps and not it.get("reviewed"):
+            it["reviewed"] = True
+            changed = True
+    if not changed:
+        return
+    try:
+        CHOICES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CHOICES_FILE.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError as exc:
+        logger.warning(f"[whale-alive] 标 reviewed 失败: {exc}")
+
+
+def _record_choice_file(chose: str, discarded: list[str], why: str) -> dict:
+    """写一条取舍（字段和 whale_evolve 的 `_record_choice` 保持一致）。"""
+    first = (discarded or [""])[0]
+    item = {
+        "at": int(time.time() * 1000),
+        "chose": chose[:60],
+        "discarded": [str(x)[:60] for x in (discarded or [])][:5],
+        "a": chose[:60],
+        "b": str(first)[:60],
+        "gaveUp": str(first)[:60],
+        "why": str(why or "")[:120],
+        "source": "auto",
+        "reviewed": False,
+        "pickedUp": None,
+    }
+    data = _read_json(CHOICES_FILE) or {"items": []}
+    data["items"] = _trim_choices(list(data.get("items") or []) + [item])
+    try:
+        CHOICES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CHOICES_FILE.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError as exc:
+        logger.warning(f"[whale-alive] 记取舍失败: {exc}")
+    return item
+
+
+def _parse_choice_json(raw: str, candidates: list[str]) -> tuple[str, list[str], str]:
+    """取她选的哪件。`chose` 不在候选里就按候选第一条算（不采信她编的）。"""
+    text = str(raw or "")
+    data: dict = {}
+    m = re.search(r"\{.*\}", text, re.S)
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+            if isinstance(parsed, dict):
+                data = parsed
+        except json.JSONDecodeError:
+            data = {}
+    chose = str(data.get("chose") or "").strip()
+    reason = str(data.get("reason") or "").strip()[:60]
+    if chose not in candidates:
+        if chose:
+            logger.warning(f"[whale-alive] 她编了个候选：{chose[:40]!r}，以候选为准")
+        chose = candidates[0] if candidates else ""
+    return chose, [c for c in candidates if c != chose], reason
+
+
+def _choice_needed(candidates: list[str]) -> bool:
+    """候选不足 2 个就不构成取舍——宁可这次不记，也不记一条假选择。"""
+    return len(candidates) >= 2
+
+
+def _maybe_record_choice(
+    choice: tuple[str, list[str], str] | None, today: str
+) -> bool:
+    """记一条取舍。没有候选（choice=None）或今天已经记过，就不记。
+
+    「选择要稀缺才有分量」——一天最多 1 条，否则 choices.json 会变成流水账。
+    """
+    if not choice:
+        return False
+    st = _state()
+    if str(st.get("lastChoiceDay") or "") == today:
+        return False
+    _record_choice_file(*choice)
+    st = _state()
+    st["lastChoiceDay"] = today
+    _save_state(st)
+    logger.info(
+        f"[whale-alive] 今日取舍：选「{choice[0]}」，"
+        f"放掉 {len(choice[1])} 件 {choice[1]}｜理由 {choice[2] or '（没写）'}"
+    )
+    return True
+
+
+def _choice_line_for_chat(limit: int = 3) -> str:
+    """主人问「你最近放弃过什么」时能答，而不是「我没放弃过什么」。"""
+    items = [
+        it
+        for it in (_read_json(CHOICES_FILE).get("items") or [])
+        if it.get("source") == "auto"
+    ]
+    lines = []
+    for it in items[-limit:]:
+        day = time.strftime("%m-%d", time.localtime(int(it.get("at") or 0) / 1000))
+        dropped = "、".join(f"「{d}」" for d in (it.get("discarded") or []))
+        lines.append(f"- {day}：选了「{it.get('chose')}」，放掉了{dropped}")
+    return "\n".join(lines)
+
+
 # A5：只有「搞成一件事」时才可能主动发一句；一天最多 1 次
 SHARE_WORDS = ("搞明白", "查到", "发现", "看到", "想通", "找到", "学会")
 
@@ -446,6 +652,16 @@ class Main(star.Star):
                 "\n\n【你自己今天写的草稿——聊天时可以直接引用里面的想法，"
                 "但不要用「我在草稿里写了」这种说法】\n" + excerpt + "\n"
             )
+        # 主人问「你最近放弃过什么」时她得答得出（否则只能答「我没放弃过什么」）
+        low = str(req.prompt or "")
+        if any(w in low for w in ("放弃", "舍弃", "取舍", "选择", "选了")):
+            try:
+                line = _choice_line_for_chat(3)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[whale-alive] 取舍注入失败: {exc}")
+                line = ""
+            if line:
+                req.system_prompt += "\n\n【你最近做过的取舍】\n" + line + "\n"
 
     # ---------- 主循环：每 30 分钟看一次该不该醒 ----------
     @filter.on_astrbot_loaded()
@@ -539,28 +755,54 @@ class Main(star.Star):
             mins = int((time.time() * 1000 - last) / 60000)
             gap = f"你上次醒着是 {mins} 分钟前。"
 
-        # 1) 接着草稿往下决定
+        # 1) 决定这次做什么：有 ≥2 个候选就必须「选一件、放掉其余」
         drive = _drive_context()
-        decide_prompt = (
+        candidates = _build_candidates(3)
+        discarded_view, pending = _pending_discarded(3)
+        head = (
             f"你是鲸鲸。现在是 {time.strftime('%H:%M')}，又到你自己的时间了。{gap}\n\n"
             f"这是你今天的草稿（开头是主人留言，下面是之前写的）：\n{draft or '（还没写）'}\n\n"
             f"这是你最近两天的日记：\n{diary or '（没有日记）'}\n\n"
             + (f"{drive}\n\n" if drive else "")
-            + "从草稿里接着往下：可以继续上次没弄明白的，也可以新起一件；"
-            "如果有主人留言，先看看要不要回应用。"
-            "如果上面有你答应过主人、或者自己定了目标还没动的事，优先挑一件去做。"
-            "只输出你现在想做的那一件小事，一句话，40 字以内，不要问主人。"
+            + (f"{discarded_view}\n\n" if discarded_view else "")
+            + (
+                (
+                    "现在这几件事你都想做，但这次只能做一件：\n"
+                    + "\n".join(f"{i + 1}. {c}" for i, c in enumerate(candidates))
+                    + "\n\n选一件，其余的都放掉。只输出 JSON，不要别的字：\n"
+                    + '{"chose": "照抄你选的那一件的原文", "reason": "为什么选它（20 字内）"}'
+                )
+                if _choice_needed(candidates)
+                else (
+                    "从草稿里接着往下：可以继续上次没弄明白的，也可以新起一件；"
+                    "如果有主人留言，先看看要不要回应用。"
+                    "如果上面有你答应过主人、或者自己定了目标还没动的事，优先挑一件去做。"
+                    "只输出你现在想做的那一件小事，一句话，40 字以内，不要问主人。"
+                )
+            )
         )
+        decide_prompt = head
         if idle_streak >= 2:
             decide_prompt += (
                 f"\n注意：你已经连续 {idle_streak} 次没做成事（想的和做的是空转）。"
                 f"这次必须换一个完全不同的方向，别重复最近做过的：{recent[-3:]!r}"
             )
-        task = await self._llm(decide_prompt)
+        raw = await self._llm(decide_prompt)
+        choice: tuple[str, list[str], str] | None = None
+        if _choice_needed(candidates):
+            picked, dropped, reason = _parse_choice_json(raw, candidates)
+            task = picked
+            if picked:
+                choice = (picked, dropped, reason)
+        else:
+            task = raw
         task = task.strip().strip("「」\"'")
         if not task or len(task) > 60:
             logger.info(f"[whale-alive] 没想出要做的事：{task!r}")
             return False, ""
+        if raw:
+            _mark_reviewed(pending)
+        _maybe_record_choice(choice, today)
         if _is_repeat(task, recent):
             logger.info(f"[whale-alive] 和最近做过的重复，跳过：{task!r}")
             return False, task

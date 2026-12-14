@@ -174,7 +174,14 @@ class Main(star.Star):
             chose, gave_up = b, a
         else:
             return
-        self._record_choice(chose, gave_up, chose, "自动识别（问句取舍）")
+        self._record_choice(
+            chose,
+            gave_up,
+            chose,
+            "自动识别（问句取舍）",
+            discarded=[gave_up],
+            source="auto-detect",
+        )
         logger.info(f"[whale-evolve] 自动记取舍：选 {chose}，放弃 {gave_up}")
 
     # ---------- 自动检测：错误信号（任务 6 的自动化） ----------
@@ -261,17 +268,39 @@ class Main(star.Star):
         return text
 
     # ---------- 任务 5：选择与代价 ----------
-    def _record_choice(self, a: str, b: str, chose: str, why: str) -> dict:
+    def _record_choice(
+        self,
+        a: str,
+        b: str,
+        chose: str,
+        why: str,
+        discarded: list[str] | None = None,
+        source: str = "command",
+    ) -> dict:
+        """记一次取舍。旧字段 a/b/chose/gaveUp/why 保留，新增 discarded/source/reviewed/pickedUp。"""
+        drops = [str(x)[:60] for x in (discarded or [b])][:5]
         item = {
             "at": int(time.time() * 1000),
+            "chose": chose[:60],
+            "discarded": drops,
             "a": a[:60],
             "b": b[:60],
-            "chose": chose,
             "gaveUp": b if chose == a else a,
             "why": why[:120],
+            "source": source,
+            "reviewed": False,
+            "pickedUp": None,
         }
         data = _read(CHOICES, {"items": []})
-        data["items"] = (data.get("items") or [])[-30:] + [item]
+        items = list(data.get("items") or []) + [item]
+        if len(items) > 30:
+            # 上限 30，但没给她看过的（reviewed=false）不能丢
+            unseen = [x for x in items if not x.get("reviewed")]
+            seen = [x for x in items if x.get("reviewed")]
+            room = max(0, 30 - len(unseen))
+            items = (seen[-room:] if room else []) + unseen
+            items.sort(key=lambda x: int(x.get("at") or 0))
+        data["items"] = items[-30:]
         _write(CHOICES, data)
         return item
 
@@ -507,8 +536,14 @@ class Main(star.Star):
                 )
                 return
             a, b = parts[0], parts[1]
-            item = self._record_choice(a, b, a, "当时想选这个")
-            yield event.plain_result(f"记下了：你选了「{a}」，放弃了「{b}」。")
+            # 约定：第一个是「选中的」，第二个是「放掉的」（以前没写清楚，
+            # 看起来像「永远记 a」，其实是把 a 当选中、b 当放弃）
+            item = self._record_choice(
+                a, b, a, "命令输入：第一个为选中", source="command"
+            )
+            yield event.plain_result(
+                f"记下了：选「{item['chose']}」，放掉「{item['gaveUp']}」。"
+            )
             return
         # 默认：总览
         lines = [
