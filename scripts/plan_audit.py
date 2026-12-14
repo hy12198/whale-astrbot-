@@ -26,7 +26,7 @@ ARCHIVE = ROOT / "docs" / "计划归档.md"
 
 LEGAL = {"待做", "进行中", "待验收", "已闭环", "已归档"}
 COOLDOWN_DAYS = 7
-MAX_LINES = 150
+MAX_LINES = 200  # 2026-12-14 主人拍板：150 → 200（只放宽上限，不改表结构）
 ID_RE = re.compile(r"^[A-Z]{1,2}-?\d+$")
 
 

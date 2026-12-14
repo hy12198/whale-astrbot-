@@ -374,5 +374,23 @@ class CommandNotRecordedTest(unittest.TestCase):
         assert [r[0] for r in rows] == ["九点睡醒了"]
 
 
+class DiaryWindowTest(unittest.TestCase):
+    """自动日记的时间窗：21:30–23:30（2026-12-14 延长，22:00 后对话不再掉出日记）。"""
+
+    def _t(self, h, m):
+        import time as _time
+
+        return _time.struct_time((2026, 12, 14, h, m, 0, 0, 348, 0))
+
+    def test_window_extended_to_2330(self):
+        self.assertFalse(diary._in_diary_window(self._t(21, 29)))
+        self.assertTrue(diary._in_diary_window(self._t(21, 30)))
+        self.assertTrue(diary._in_diary_window(self._t(22, 15)))
+        self.assertTrue(diary._in_diary_window(self._t(23, 30)))
+        self.assertFalse(diary._in_diary_window(self._t(23, 31)))
+        self.assertFalse(diary._in_diary_window(self._t(0, 0)))
+        self.assertFalse(diary._in_diary_window(self._t(15, 0)))
+
+
 if __name__ == "__main__":
     unittest.main()

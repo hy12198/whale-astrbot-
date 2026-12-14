@@ -204,17 +204,22 @@ class TestInjectDiarySurvivesBadMood:
             "CREATE TABLE diary_entries (day TEXT PRIMARY KEY, text TEXT,"
             " written_at INTEGER)"
         )
+        # 日期用「运行时今天」——写死 2026-12-14 会过了午夜就挂（2026-12-15 00:00 真挂了）
+        import time as _time
+
+        today = _time.strftime("%Y-%m-%d")
+        yesterday = _time.strftime("%Y-%m-%d", _time.localtime(_time.time() - 86400))
         con.execute(
-            "INSERT INTO memory_units VALUES ('a', 1000, '', '2026-12-14',"
+            f"INSERT INTO memory_units VALUES ('a', 1000, '', '{today}',"
             " '九点睡醒了', '嗯', '{}', '{}', 7.0, 'chat')"
         )
         con.execute(
-            "INSERT INTO diary_entries VALUES ('2026-12-14', '今天的日记正文', 1)"
+            f"INSERT INTO diary_entries VALUES ('{today}', '今天的日记正文', 1)"
         )
         con.commit()
 
         mood.write_text(
-            json.dumps({"day": "2026-12-13", "baseline": "开心", "intensity": "abc"},
+            json.dumps({"day": yesterday, "baseline": "开心", "intensity": "abc"},
                        ensure_ascii=False),
             encoding="utf-8",
         )

@@ -221,6 +221,23 @@ _PROBE_LINE = re.compile(
 )
 
 
+def _in_diary_window(now) -> bool:
+    """自动写当天日记的时间窗（本地时间）。
+
+    2026-12-14：原来是「21:30–21:59」，22:00 之后的对话既进不了今天的日记
+    （已经写完了）也进不了明天的日记（明天的只取 day=明天）。按主人要求
+    延长到 23:30——电脑长时间不关机，晚间的对话也能收进她的一天。
+    """
+    h, m = int(now.tm_hour), int(now.tm_min)
+    if h == 21 and m >= 30:
+        return True
+    if h == 22:
+        return True
+    if h == 23 and m <= 30:
+        return True
+    return False
+
+
 def _is_probe_line(text: str) -> bool:
     t = (text or "").strip()
     return (not t) or bool(_PROBE_LINE.match(t))
@@ -503,7 +520,7 @@ class Main(star.Star):
             try:
                 now = time.localtime()
                 today = time.strftime("%Y-%m-%d")
-                if now.tm_hour == 21 and now.tm_min >= 30:
+                if _in_diary_window(now):
                     # 当天最后一条记忆的时间：如果日记比它旧，说明晚上又聊过，要重写
                     row = self.con.execute(
                         "SELECT MAX(at) FROM memory_units WHERE day=?", (today,)
