@@ -33,7 +33,11 @@ KEY_FILE = r"D:\whale-astrbot\.api-key"
 LOG_FILE = r"D:\whale-astrbot\relay.log"
 PORT = 8787
 
-STICKER_DIR = Path(r"D:\whale-girl\data\stickers")
+# 表情包目录：走新家（whale_sticker 的 33 个分类），不再读旧家 data/stickers。
+# 旧家断掉之后这一行就是"表情包还能不能发"的开关。
+STICKER_DIR = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_sticker\data\stickers"
+)
 STICKER_GENERATION = "relay-gen-001"
 STICKER_MARK = re.compile(r"\[\[sticker:\s*([^\]]+?)\s*\]\]")
 STICKER_STRIP = re.compile(r"\[\[sticker:[^\]]*\]\]")
@@ -42,30 +46,42 @@ PENDING: dict[str, dict] = {}
 OLD_CFG = r"D:\whale-girl\config.json"
 
 # 视觉：复用 AstrBot 里配好的多模态 provider（手机发图要她看得懂）
-VISION_BASE = "https://api.deepseek.com/v1"
-VISION_MODEL = "deepseek-flash"
+# 不写死模型——2026-12-13 写死 deepseek-flash 导致「图片请求成功但 content 空」，
+# 现在由 `_vision_resolve()` 按配置里的 image 模态挑。
 ASTRBOT_CFG = r"D:\whale-astrbot\AstrBot\data\cmd_config.json"
 BRIDGE_HB = Path(r"D:\whale-astrbot\bridge-heartbeat.json")
 
 
-def _vision_key() -> str:
-    """从 AstrBot 配置里找支持 image 的 provider 的 key。"""
+def _vision_resolve() -> tuple[str, str, str]:
+    """从 AstrBot 配置里解出 (base_url, model, key)。
+
+    2026-12-13：以前 VISION_BASE/VISION_MODEL 写死成 deepseek-flash，而它根本没有
+    视觉能力（图片被忽略、content 返回空串），主人发图她只能回「没识别出来」。
+    现在严格按配置来：只有 `modalities` 里声明了 image 的 provider 才用；
+    配了真多模态（doubao-vision / qwen-vl / gpt-4o 之类）就自动生效，不用改代码。
+    """
     try:
-        with open(ASTRBOT_CFG, encoding="utf-8-sig") as f:
-            cfg = json.load(f)
+        cfg = json.loads(Path(ASTRBOT_CFG).read_text(encoding="utf-8-sig"))
     except Exception:  # noqa: BLE001
-        return ""
-    image_ids = {
-        p.get("provider_source_id")
-        for p in (cfg.get("provider") or [])
-        if "image" in (p.get("modalities") or [])
-    }
-    for src in cfg.get("provider_sources") or []:
-        if src.get("id") in image_ids:
-            keys = src.get("key") or []
-            if keys:
-                return str(keys[0])
-    return ""
+        return "", "", ""
+    sources = {s.get("id"): s for s in (cfg.get("provider_sources") or [])}
+    for p in cfg.get("provider") or []:
+        if p.get("enable") is False:
+            continue
+        if "image" not in (p.get("modalities") or []):
+            continue
+        src = sources.get(p.get("provider_source_id")) or {}
+        keys = src.get("key") or []
+        base = str(src.get("api_base") or "").rstrip("/")
+        model = str(p.get("model") or "")
+        if keys and base and model:
+            return base, model, str(keys[0])
+    return "", "", ""
+
+
+def _vision_key() -> str:
+    """兼容旧调用：只要 key。"""
+    return _vision_resolve()[2]
 MASTER_WXID = "wxid_c5jpthmgpy6222"
 MASTER_NAME = "02"
 CARE_STATE = {"lastTs": 0, "day": "", "count": 0}
@@ -74,6 +90,49 @@ PENDING_SHARE: dict = {}
 # 提醒存储：桥接的 reminder_watch 会轮询 /api/reminders/due，到点发微信
 REMINDERS_FILE = Path(r"D:\whale-astrbot\reminders.json")
 _reminders_lock = threading.Lock()
+
+
+class _RemindersTxn:
+    """读-改-写 reminders.json 的事务：线程锁 + 跨进程文件锁。
+
+    2026-12-14：relay（8787）和 capability 插件（6185）是两个进程，都会写
+    这个文件。以前只有 threading.Lock，跨进程等于没锁——「添加」和「注入时
+    回写 notifiedFailed」会互相覆盖。加锁是给新功能（改/删）铺路，也是修旧账。
+    """
+
+    def __enter__(self) -> "_RemindersTxn":
+        _reminders_lock.acquire()
+        try:
+            import msvcrt
+
+            self._fh = open(REMINDERS_FILE.with_suffix(".lock"), "a+")
+            for _ in range(100):
+                try:
+                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    return self
+                except OSError:
+                    time.sleep(0.02)
+            raise TimeoutError("reminders 文件锁超时")
+        except Exception:
+            _reminders_lock.release()
+            raise
+
+    def __exit__(self, *_a) -> None:
+        try:
+            import msvcrt
+
+            msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._fh.close()
+        except Exception:  # noqa: BLE001
+            pass
+        _reminders_lock.release()
+
+
+def reminders_txn() -> _RemindersTxn:
+    return _RemindersTxn()
 
 
 def _load_reminders() -> list[dict]:
@@ -90,6 +149,52 @@ def _save_reminders(items: list[dict]) -> None:
     tmp.replace(REMINDERS_FILE)
 
 
+def _match_reminder(items: list[dict], key: str) -> dict | None:
+    """先按 id 精确匹配，再按内容模糊匹配（她记不住 r_1797… 这种 id）。"""
+    key = str(key or "").strip()
+    if not key:
+        return None
+    for it in items:
+        if str(it.get("id")) == key:
+            return it
+    hits = [it for it in items if key in str(it.get("text") or "")]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _update_reminder(key: str, body: dict) -> dict:
+    with reminders_txn():
+        items = _load_reminders()
+        target = _match_reminder(items, key)
+        if target is None:
+            return {"ok": False, "error": "没找到唯一的提醒（id 不对，或内容匹配到多条）"}
+        if str(target.get("status")) != "pending":
+            return {"ok": False, "error": f"这条状态是 {target.get('status')}，不是待提醒"}
+        if str(body.get("text") or "").strip():
+            target["text"] = str(body["text"]).strip()[:200]
+        if body.get("at"):
+            target["at"] = int(body["at"])
+            target["status"] = "pending"
+            target.pop("ackedAt", None)
+        target["updatedAt"] = int(time.time() * 1000)
+        _save_reminders(items)
+        return {"ok": True, "item": target}
+
+
+def _cancel_reminder(key: str) -> dict:
+    """软删：只把 status 改成 cancelled，桥接的 due 只认 pending，自然不再触发。"""
+    with reminders_txn():
+        items = _load_reminders()
+        target = _match_reminder(items, key)
+        if target is None:
+            return {"ok": False, "error": "没找到唯一的提醒（id 不对，或内容匹配到多条）"}
+        if str(target.get("status")) == "cancelled":
+            return {"ok": True, "item": target, "already": True}
+        target["status"] = "cancelled"
+        target["cancelledAt"] = int(time.time() * 1000)
+        _save_reminders(items)
+        return {"ok": True, "item": target}
+
+
 def _add_reminder(text: str, at_ms: int) -> dict:
     item = {
         "id": f"r_{int(time.time() * 1000)}",
@@ -101,7 +206,7 @@ def _add_reminder(text: str, at_ms: int) -> dict:
         "status": "pending",
         "createdAt": int(time.time() * 1000),
     }
-    with _reminders_lock:
+    with reminders_txn():
         items = _load_reminders()
         items.append(item)
         _save_reminders(items)
@@ -111,7 +216,7 @@ def _add_reminder(text: str, at_ms: int) -> dict:
 def _due_reminders() -> dict:
     """返回到点的提醒 + 下一条的时间（桥接据此准点睡眠）。"""
     now = int(time.time() * 1000)
-    with _reminders_lock:
+    with reminders_txn():
         items = _load_reminders()
         due = []
         next_at = 0
@@ -144,7 +249,7 @@ def _due_reminders() -> dict:
 
 
 def _ack_reminder(rid: str, ok: bool, error: str = "") -> dict:
-    with _reminders_lock:
+    with reminders_txn():
         items = _load_reminders()
         for it in items:
             if it.get("id") == rid:
@@ -273,25 +378,82 @@ def log(msg: str) -> None:
         pass
 
 
+ALERT_FILE = Path(r"D:\whale-astrbot\ALERT.txt")
+
+
+def _alert(msg: str) -> None:
+    """写 ALERT.txt（monitor 用同一份），连接类彻底失败时留个能对上的时间点。"""
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    try:
+        ALERT_FILE.write_text(line + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+# 连接类失败：服务端可能正在重启（watchdog 拉起 AstrBot 的窗口），
+# 这类错误值得等——重启窗口内的消息不该丢。
+CONN_ERROR_MARKERS = (
+    "ConnectionResetError",
+    "Connection aborted",
+    "Connection refused",
+    "10054",
+    "10060",
+    "10061",
+    "Max retries exceeded",
+    "Failed to establish a new connection",
+)
+
+
+def _is_conn_error(exc: BaseException) -> bool:
+    text = str(exc)
+    return any(marker in text for marker in CONN_ERROR_MARKERS)
+
+
 def ask_astrobot(text: str, username: str, session_id: str) -> str:
     """调用 AstrBot OpenAPI，把 SSE 里的 plain 段拼成完整回复。
 
-    AstrBot 偶发断连（10054）会让这条消息彻底丢掉。实测同一句话
-    连续两次都失败的概率不低，所以重试 3 次、间隔递增（2s/4s）。
+    两类失败分开处理（以前一刀切重试 3 次、6 秒就放弃）：
+    - 连接类（10054/10061/超时）：AstrBot 可能正在被 watchdog 重启，
+      60 秒内按 3/6/12/24 秒退避重试，期间不向用户报错。
+    - 内容类（stream truncated，没收到 complete）：重试 2 次（2s/4s），
+      仍断就报错——宁可不回，也不发半句。
     """
-    last_exc = None
-    delays = [2, 4]
-    for attempt in range(3):
+    conn_delays = [3, 6, 12, 24]
+    content_delays = [2, 4]
+    is_command = str(text or "").lstrip().startswith("/")
+    last_exc: BaseException | None = None
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             return _ask_once(text, username, session_id)
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
-            log(
-                f"转述失败（第 {attempt + 1}/3 次）：{str(exc)[:100]}"
-            )
-            if attempt < len(delays):
-                time.sleep(delays[attempt])
-    raise last_exc  # type: ignore[misc]
+            if is_command:
+                # 命令有副作用（/wants do 会真去做一件事），重试 = 重复执行
+                raise last_exc  # type: ignore[misc]
+            if _is_conn_error(exc):
+                if attempt <= len(conn_delays):
+                    delay = conn_delays[attempt - 1]
+                    log(
+                        f"转述失败（连接类 {attempt}/{len(conn_delays)}）："
+                        f"{str(exc)[:80]}；{delay}s 后重试"
+                    )
+                    time.sleep(delay)
+                    continue
+            elif attempt <= len(content_delays):
+                delay = content_delays[attempt - 1]
+                log(
+                    f"转述失败（内容类 {attempt}/{len(content_delays)}）："
+                    f"{str(exc)[:80]}；{delay}s 后重试"
+                )
+                time.sleep(delay)
+                continue
+            # 重试耗尽。连接类说明 AstrBot 真的不在，光写 relay.log 没人看；
+            # 落一份 ALERT.txt（monitor 用同一份），至少事后能对上时间。
+            if _is_conn_error(last_exc):
+                _alert(f"relay 连不上 AstrBot（{len(conn_delays)} 次重试耗尽）：{str(last_exc)[:120]}")
+            raise last_exc  # type: ignore[misc]
 
 
 def _ask_once(text: str, username: str, session_id: str) -> str:
@@ -343,9 +505,11 @@ def _ask_once(text: str, username: str, session_id: str) -> str:
             elif etype == "error":
                 log(f"astrobot error event: {str(event)[:300]}")
     joined = "".join(reply_parts).strip()
-    # 没收到 complete 说明流被中途掐断——直接返回就是「说半截」。
-    # 抛出去让 ask_astrobot 重试一次；重试还断就宁可不回，也别发半句。
-    if not complete:
+    # 命令（/ 开头）的回复不走 LLM 流式，AstrBot 不发 type=complete。
+    # 把它当「半截」处理会触发重试——而命令有副作用（/wants do 会真去做事），
+    # 重试一次就等于重复执行一次。所以命令只要求「有内容」。
+    is_command = str(text or "").lstrip().startswith("/")
+    if not complete and not is_command:
         raise RuntimeError(
             f"stream truncated (no complete event), got {len(joined)} chars"
         )
@@ -453,19 +617,26 @@ class Handler(BaseHTTPRequestHandler):
         mime = str(body.get("mime") or "image/png")
         if not img:
             return self._json({"ok": True, "text": ""})
-        key = _vision_key()
-        if not key:
-            log("vision 跳过：没找到可用的多模态 API Key")
-            return self._json({"ok": True, "text": ""})
+        v_base, v_model, v_key = _vision_resolve()
+        if not v_key:
+            log("vision 跳过：配置里没有声明 image 模态的 provider（她看不了图）")
+            return self._json(
+                {
+                    "ok": True,
+                    "text": "我这边没有能看图的模型（配置里没有支持 image 的 provider），"
+                    "你可以自己描述一下，或者让我按文字帮你查。",
+                    "reason": "no_vision_provider",
+                }
+            )
         try:
             resp = requests.post(
-                VISION_BASE + "/chat/completions",
+                v_base + "/chat/completions",
                 headers={
-                    "Authorization": f"Bearer {key}",
+                    "Authorization": f"Bearer {v_key}",
                     "Content-Type": "application/json",
                 },
                 json={
-                    "model": VISION_MODEL,
+                    "model": v_model,
                     "messages": [
                         {
                             "role": "user",
@@ -482,8 +653,25 @@ class Handler(BaseHTTPRequestHandler):
                 },
                 timeout=90,
             )
-            data = resp.json()
-            text = str(data["choices"][0]["message"]["content"] or "").strip()
+            # 视觉服务出错时返回的是 {"error": {...}} 之类的结构，没有 choices。
+            # 直接 data["choices"] 会 KeyError，被上层吞成一句「vision 失败」，
+            # 你发图她看不懂，日志里还只有一行警告。这里把原始响应前 200 字留下来。
+            if resp.status_code != 200:
+                log(f"vision 失败：HTTP {resp.status_code} {resp.text[:200]}")
+                return self._json({"ok": True, "text": ""})
+            try:
+                data = resp.json()
+            except ValueError:
+                log(f"vision 失败：响应不是 JSON：{resp.text[:200]}")
+                return self._json({"ok": True, "text": ""})
+            choices = data.get("choices") if isinstance(data, dict) else None
+            if not choices:
+                log(f"vision 失败：响应里没有 choices：{str(data)[:200]}")
+                return self._json({"ok": True, "text": ""})
+            message = (choices[0] or {}).get("message") or {}
+            text = str(message.get("content") or "").strip()
+            if not text:
+                log(f"vision 空回复：{str(data)[:200]}")
             log(f"vision 完成：{len(text)} 字")
             return self._json({"ok": True, "text": text})
         except Exception as exc:  # noqa: BLE001
@@ -498,6 +686,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(
                 {"ok": True, "up": True, "service": "whale-girl", "pid": os.getpid()}
             )
+        if path == "/api/reminders":
+            qs = parse_qs(urlparse(self.path).query)
+            status = (qs.get("status") or [""])[0]
+            items = _load_reminders()
+            if status:
+                items = [x for x in items if str(x.get("status")) == status]
+            return self._json({"ok": True, "items": items[-30:]})
         if path == "/api/reminders/due":
             return self._json(_due_reminders())
         if path == "/api/care/due":
@@ -614,6 +809,19 @@ class Handler(BaseHTTPRequestHandler):
             item = _add_reminder(text, at_ms)
             log(f"新提醒：{text[:40]}（{time.strftime('%H:%M', time.localtime(at_ms / 1000))}）")
             return self._json({"ok": True, "item": item})
+        if path.startswith("/api/reminders/"):
+            parts = [p for p in path.strip("/").split("/") if p]
+            if len(parts) >= 4 and parts[0] == "api" and parts[1] == "reminders":
+                rid, action = parts[2], parts[3]
+                body = self._body()
+                if action == "update":
+                    out = _update_reminder(rid, body)
+                    log(f"改提醒 {rid[:24]}：{out.get('ok')}")
+                    return self._json(out)
+                if action == "cancel":
+                    out = _cancel_reminder(rid)
+                    log(f"取消提醒 {rid[:24]}：{out.get('ok')}")
+                    return self._json(out)
         if path == "/api/stickers/claim":
             body = self._body()
             job = PENDING.get(str(body.get("id") or ""))
@@ -652,7 +860,9 @@ class Handler(BaseHTTPRequestHandler):
                 {"ok": True, "action": "ignore", "reason": "group_not_supported"}
             )
 
-        log(f"收到 [{chat_type}] {nickname or user_id} → {text[:80]}")
+        # D1（2026-12-13）：带上 chat_id。以前只记 nickname/user_id，
+        # 同一条消息被两个会话各推一次时（一个 02、一个 wxid）完全看不出是重复。
+        log(f"收到 [{chat_type}] chat={chat_id or '-'} from={nickname or user_id} → {text[:80]}")
         username = user_id or "wechat_unknown"
         session_id = f"wechat:{chat_type}:{chat_id or user_id}"
 

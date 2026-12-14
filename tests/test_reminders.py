@@ -116,3 +116,72 @@ class ReminderStateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class ReminderCrudTest(unittest.TestCase):
+    """2026-12-14 新增：查/改/删 + 按内容模糊匹配。"""
+
+    def setUp(self):
+        self.items = [
+            {"id": "r_1", "text": "晾衣服", "at": 1000, "status": "pending"},
+            {"id": "r_2", "text": "喝水", "at": 2000, "status": "pending"},
+            {"id": "r_3", "text": "晾衣服", "at": 3000, "status": "done"},
+        ]
+        self.p1 = patch.object(relay, "_load_reminders", side_effect=lambda: [dict(i) for i in self.items])
+        self.p2 = patch.object(relay, "_save_reminders", side_effect=self._save)
+        self.p3 = patch.object(
+            relay, "reminders_txn", lambda: _NullCtx()
+        )
+        for p in (self.p1, self.p2, self.p3):
+            p.start()
+
+    def tearDown(self):
+        for p in (self.p1, self.p2, self.p3):
+            p.stop()
+
+    def _save(self, items):
+        self.items = [dict(i) for i in items]
+
+    def test_match_by_id(self):
+        self.assertEqual(relay._match_reminder(self.items, "r_2")["text"], "喝水")
+
+    def test_match_by_text_needs_unique(self):
+        # 「晾衣服」出现在两条里 → 不给唯一结果
+        self.assertIsNone(relay._match_reminder(self.items, "晾衣服"))
+        self.assertEqual(relay._match_reminder(self.items, "喝")["id"], "r_2")
+
+    def test_update_text_and_at(self):
+        out = relay._update_reminder("r_2", {"text": "喝水两次", "at": 9999})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["item"]["text"], "喝水两次")
+        self.assertEqual(out["item"]["at"], 9999)
+
+    def test_update_rejects_non_pending(self):
+        out = relay._update_reminder("r_3", {"text": "x"})
+        self.assertFalse(out["ok"])
+        self.assertIn("done", out["error"])
+
+    def test_cancel_soft_deletes(self):
+        out = relay._cancel_reminder("r_1")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["item"]["status"], "cancelled")
+        # 数据还在（软删），不是被移除
+        self.assertEqual(len(self.items), 3)
+
+    def test_cancel_is_idempotent(self):
+        relay._cancel_reminder("r_1")
+        out = relay._cancel_reminder("r_1")
+        self.assertTrue(out["ok"])
+        self.assertTrue(out.get("already"))
+
+    def test_cancel_unknown_returns_error(self):
+        out = relay._cancel_reminder("nope")
+        self.assertFalse(out["ok"])
+
+
+class _NullCtx:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        return False

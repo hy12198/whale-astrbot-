@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -24,8 +25,8 @@ from astrbot.api.provider import ProviderRequest
 DATA_DIR = Path(__file__).parent / "data"
 ATLAS_FILE = DATA_DIR / "emotion-atlas.json"
 STATE_FILE = DATA_DIR / "emotion-state.json"
-OLD_ATLAS = Path(r"D:\whale-girl\data\emotion-atlas.json")
-OLD_STATE = Path(r"D:\whale-girl\data\emotion-state.json")
+OLD_ATLAS = Path(r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_emotion\data\emotion-atlas.json")
+OLD_STATE = Path(r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_emotion\data\emotion-state.json")
 
 DEFAULT_INTENSITY = 0.3
 DECAY_PER_HOUR = 0.85
@@ -36,6 +37,66 @@ MAX_DAILY_DELTA = 1.0
 SAME_SOURCE_COOLDOWN = 3600 * 1000
 ACCUMULATE_WINDOW = 6 * 3600 * 1000
 MAX_HISTORY = 60
+
+# 2026-12-14（H-1d）：情绪以前只靠「用户这句里恰好出现 atlas 触发词」驱动，
+# 而 atlas 的触发词是描述性的（「被戳中软肋」），真实聊天里几乎不出现——
+# 结果 12-08 之后状态机一次没动过，她永远是「平静 0.30」，昨天的难过也就
+# 无从「带到今天」。补两路确定性的驱动：钟点（身体）+ 她自己说的话。
+BODY_RULES = (
+    (23, 3, "困", "这个点身体在闹"),
+    (11, 13, "饿", "饭点早就到了"),
+    (17, 19, "饿", "晚饭的点"),
+    (6, 9, "平静", "刚睡醒，脑子还没转过来"),
+)
+REPLY_RULES = (
+    (r"笑死|哈哈哈|哈哈|嘿嘿|乐死|绷不住", "嘲笑", "自己都笑了"),
+    (r"无语|服了|离谱|什么鬼|绝了", "无语", "被蠢到"),
+    (r"烦死|气死|受不了|憋屈", "烦躁", "有点烦"),
+    (r"委屈|想哭|难过|心里堵", "委屈", "心里堵着"),
+    (r"害羞|脸红|别夸|不好意思", "害羞", "被夸到"),
+    (r"心疼|心软", "心动", "被戳到"),
+)
+BODY_COOLDOWN_H = 2.0
+
+
+def ambient_event(local_now) -> dict | None:
+    """按钟点给一个身体事件（跨零点的时段也认）。"""
+    hour = int(local_now.tm_hour)
+    for start, end, emotion, why in BODY_RULES:
+        hit = start <= hour < end if start <= end else (hour >= start or hour < end)
+        if hit:
+            return {
+                "type": f"body:{emotion}",
+                "emotion": emotion,
+                "delta": 0.15,
+                "why": why,
+            }
+    return None
+
+
+def reply_event(text: str) -> dict | None:
+    """从她自己说出的话里读情绪（她写「笑死」就是真被逗到了）。"""
+    t = str(text or "")
+    if not t:
+        return None
+    for pattern, emotion, why in REPLY_RULES:
+        if re.search(pattern, t):
+            return {
+                "type": f"reply:{emotion}",
+                "emotion": emotion,
+                "delta": 0.2,
+                "why": why,
+            }
+    return None
+
+
+def _due_for(state: dict, etype: str, now: int, hours: float) -> bool:
+    """同一个来源在 hours 内只算一次，别让身体事件把 history 刷满。"""
+    window = hours * 3600 * 1000
+    return not any(
+        h.get("type") == etype and now - int(h.get("at") or 0) < window
+        for h in state.get("history") or []
+    )
 
 
 def clamp(n: float, lo: float, hi: float) -> float:
@@ -287,6 +348,11 @@ class Main(star.Star):
         text = (req.prompt or "")[:500]
         now = int(time.time() * 1000)
 
+        # 身体节律先走：这个点该困就是困，与聊了什么无关
+        amb = ambient_event(time.localtime())
+        if amb and _due_for(self.emotion.load(), amb["type"], now, BODY_COOLDOWN_H):
+            self.emotion.apply_event(amb, now)
+
         # 按 triggers 关键词匹配，做一轮事件注入
         emotions = self.emotion.atlas()["emotions"]
         for name, meta in emotions.items():
@@ -316,3 +382,22 @@ class Main(star.Star):
             lines.append(f"注意：{cur['avoid']}")
         block = "\n".join(lines)
         req.system_prompt += f"\n\n{block}\n"
+
+    @filter.on_decorating_result()
+    async def feel_reply(self, event: AstrMessageEvent) -> None:
+        """她自己说出口的话也会反过来影响她（说完「笑死」自己也乐一下）。"""
+        try:
+            res = event.get_result()
+            text = (res.get_plain_text() if res else "") or ""
+        except Exception:  # noqa: BLE001
+            return
+        ev = reply_event(text)
+        if not ev:
+            return
+        now = int(time.time() * 1000)
+        if not _due_for(self.emotion.load(), ev["type"], now, 1.0):
+            return
+        try:
+            self.emotion.apply_event(ev, now)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[whale-emotion] 她自己的话没算进去：{exc}")

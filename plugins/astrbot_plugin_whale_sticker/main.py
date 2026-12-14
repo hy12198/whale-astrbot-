@@ -18,8 +18,8 @@ from astrbot.api.provider import ProviderRequest
 
 DATA_DIR = Path(__file__).parent / "data"
 # 直接读 relay 实际发图用的图库，不用插件自带副本（副本会和 relay 漂移）
-STICKER_DIR = Path(r"D:\whale-girl\data\stickers")
-CATEGORIES_FILE = Path(r"D:\whale-girl\data\sticker-categories.json")
+STICKER_DIR = Path(r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_sticker\data\stickers")
+CATEGORIES_FILE = Path(r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_sticker\data\sticker-categories.json")
 
 SEED = "对方说「老板居然提前下班」→ 回「还不快跑 [[sticker:开心]]」"
 

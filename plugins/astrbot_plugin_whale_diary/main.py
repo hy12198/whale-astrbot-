@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 import time
@@ -25,6 +26,31 @@ from astrbot.api.provider import ProviderRequest
 
 DATA_DIR = Path(__file__).parent / "data"
 DB_FILE = DATA_DIR / "memory.db"
+PROMISES_FILE = Path(r"D:\whale-astrbot\pending-promises.json")
+
+# H-1（2026-12-14）：日记要从「今天聊了什么」改成「她这一天怎么过的」。
+# 素材不在 memory.db 里——在别处：草稿纸（她醒着时自己写的）、B 站首页刷到什么、
+# 心愿（她自己冒出来的「我想…」）、情绪事件、身体节律。
+DRAFT_DIR = Path(r"D:\DeepSeekHarness\memory\草稿")
+BILI_STATE = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_bili_browse\data\state.json"
+)
+SHARE_STATE = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_daily_share\data\state.json"
+)
+WANTS_FILE = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_wants\data\wants.json"
+)
+EMOTION_FILE = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_emotion\data\emotion-state.json"
+)
+# 日记写完时把当天收尾的情绪留在这一份里，第二天再拿出来（情绪余波）
+MOOD_FILE = DATA_DIR / "diary-mood.json"
+# H-2：稳定事实卡。常例/外号/生日这类事不该靠 2-gram 相似度碰运气——
+# 检索没召回就等于「她真的不知道」，同一题就会时好时坏。
+STABLE_FACTS_FILE = Path(
+    r"D:\whale-astrbot\plugins\astrbot_plugin_whale_diary\stable-facts.json"
+)
 
 EMOTION_WORDS = (
     "开心", "难过", "烦", "气", "委屈", "慌", "怕", "累", "喜欢", "讨厌",
@@ -94,15 +120,329 @@ def _recent_words(con: sqlite3.Connection, limit: int = 5) -> set[str]:
     return words
 
 
+def _read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def _emotion_intensity() -> float:
     try:
-        p = Path(
-            r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_emotion\data\emotion-state.json"
-        )
-        st = json.loads(p.read_text(encoding="utf-8-sig"))
-        return float(st.get("intensity") or 0.3)
+        return float(_read_json(EMOTION_FILE).get("intensity") or 0.3)
     except Exception:  # noqa: BLE001
         return 0.3
+
+
+def _facts_for(query: str) -> list[str]:
+    """稳定事实：问句命中 keys 就把那条摆出来（H-2 回答骨架的数据层）。"""
+    q = str(query or "")
+    if not q:
+        return []
+    out: list[str] = []
+    for f in _read_json(STABLE_FACTS_FILE).get("facts") or []:
+        keys = [str(k) for k in (f.get("keys") or []) if str(k)]
+        if not any(k in q for k in keys):
+            continue
+        text = str(f.get("text") or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _current_emotion() -> dict:
+    """当下情绪（baseline/强度/为什么），拿不到就是空。"""
+    st = _read_json(EMOTION_FILE)
+    if not st:
+        return {}
+    base = str(st.get("baseline") or "")
+    if not base:
+        return {}
+    why = ""
+    for h in reversed(st.get("history") or []):
+        if h.get("emotion") == base and h.get("why"):
+            why = str(h["why"])
+            break
+    return {
+        "baseline": base,
+        "intensity": round(float(st.get("intensity") or 0.0), 2),
+        "why": why,
+    }
+
+
+def _hhmm(ms) -> str:
+    try:
+        return time.strftime("%H:%M", time.localtime(int(ms) / 1000))
+    except (TypeError, ValueError, OSError):
+        return ""
+
+
+# B 站快照里混着播放量/时长这种噪声（"186.8万 1338 08:12"），当标题用会毁了素材
+_BILI_NOISE = re.compile(r"^\s*[\d.]+\s*万?\s+\d+\s+\d{1,2}:\d{2}\s*$")
+# 验收脚本（memory_acceptance.py）用主人身份跑题，会把探测句写进草稿的
+# 「主人留言」区。日记读草稿时必须把它们当没看见，否则她的一天里全是「测试去重」。
+_PROBE_LINE = re.compile(
+    r"^(\[文本\]|[\d\s,，.、]+|测试.*|test.*|TEST.*|\d+\s*)$"
+)
+
+
+def _is_probe_line(text: str) -> bool:
+    t = (text or "").strip()
+    return (not t) or bool(_PROBE_LINE.match(t))
+
+
+def parse_draft(text: str) -> dict:
+    """把草稿纸拆成「别人来找过我的痕迹」和「我自己写的」。
+
+    草稿格式（whale_alive 写的）：
+        ## 主人留言
+        - 10:10 主人：……
+        ## 10:10 醒着
+        （她自己写的一段）
+    """
+    owner: list[tuple[str, str]] = []
+    mine: list[tuple[str, str]] = []
+    if not text:
+        return {"owner": owner, "mine": mine}
+
+    m = re.search(r"##\s*主人留言\s*\n(.*?)(?=\n##\s|\Z)", text, re.S)
+    if m:
+        for raw in m.group(1).splitlines():
+            mm = re.match(r"\s*-\s*(\d{1,2}:\d{2})\s*主人[：:]\s*(.*)$", raw)
+            if not mm:
+                continue
+            body = mm.group(2).strip()
+            if _is_probe_line(body):
+                continue
+            owner.append((mm.group(1), body))
+
+    heads = list(re.finditer(r"^##\s*(\d{1,2}:\d{2})\s*(?:醒着|自由时间)\s*$", text, re.M))
+    for i, h in enumerate(heads):
+        start = h.end()
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+        body = text[start:end]
+        nxt = re.search(r"\n##\s", body)
+        if nxt:
+            body = body[: nxt.start()]
+        body = body.strip()
+        if body:
+            mine.append((h.group(1), body))
+    return {"owner": owner, "mine": mine}
+
+
+def _bili_titles(day: str) -> list[str]:
+    """那天刷 B 站刷到的标题（挑前 5 条，去掉播放量噪声）。"""
+    raw = _read_json(BILI_STATE)
+    out: list[str] = []
+    for rnd in raw.get("rounds") or []:
+        stamp = _hhmm(rnd.get("at"))
+        if not stamp or time.strftime("%Y-%m-%d", time.localtime(int(rnd.get("at")) / 1000)) != day:
+            continue
+        picked = []
+        for v in rnd.get("videos") or []:
+            t = str((v or {}).get("title") or "").strip()
+            if not t or _BILI_NOISE.match(t) or t in picked:
+                continue
+            picked.append(t[:40])
+            if len(picked) >= 5:
+                break
+        if picked:
+            out.append(f"{stamp} 刷到：" + " / ".join(picked))
+    return out
+
+
+def _body_events(day: str) -> list[str]:
+    """那天身体和情绪上的动静（饿/困/烦…），时间戳来自她自己的状态机。"""
+    st = _read_json(EMOTION_FILE)
+    out: list[str] = []
+    for h in st.get("history") or []:
+        at = h.get("at")
+        if not at:
+            continue
+        stamp = _hhmm(at)
+        if not stamp or time.strftime("%Y-%m-%d", time.localtime(int(at) / 1000)) != day:
+            continue
+        why = str(h.get("why") or "").strip()
+        emo = str(h.get("emotion") or "").strip()
+        if emo and why:
+            out.append(f"{stamp} {why}（{emo}）")
+        elif emo:
+            out.append(f"{stamp} {emo}")
+    return out[-6:]
+
+
+def _wants_that_day(day: str) -> list[str]:
+    out: list[str] = []
+    for it in _read_json(WANTS_FILE).get("items") or []:
+        at = it.get("createdAt")
+        if not at:
+            continue
+        try:
+            made = time.strftime("%Y-%m-%d", time.localtime(int(at) / 1000))
+        except (TypeError, ValueError, OSError):
+            continue
+        if made != day:
+            continue
+        text = str(it.get("text") or "").strip()
+        if not text:
+            continue
+        status = str(it.get("status") or "")
+        mark = "（真去做了）" if status == "done" else "（只想了一下）"
+        out.append(f"{_hhmm(at)} 你自己冒出个念头：{text[:50]}{mark}")
+    return out
+
+
+def _shared_that_day(day: str) -> list[str]:
+    st = _read_json(SHARE_STATE)
+    at = st.get("lastPostAt")
+    if not at:
+        return []
+    try:
+        if time.strftime("%Y-%m-%d", time.localtime(float(at))) != day:
+            return []
+    except (TypeError, ValueError, OSError):
+        return []
+    videos = [str(v)[:40] for v in (st.get("videos") or []) if str(v).strip()]
+    if not videos:
+        return []
+    return [f"{_hhmm(float(at) * 1000)} 你翻到这些： " + " / ".join(videos[:4])]
+
+
+def build_timeline(day: str, con: sqlite3.Connection, draft_text: str = "") -> tuple[str, str]:
+    """拼出「她的一天」素材。返回 (时间线正文, 来人记录)。"""
+    draft = parse_draft(draft_text)
+    rows: list[tuple[str, str]] = []
+
+    for stamp, body in draft["mine"]:
+        rows.append((stamp, f"你自己写的：{body[:400]}"))
+    for line in _bili_titles(day):
+        rows.append((line[:5], line[6:]))
+    for line in _shared_that_day(day):
+        rows.append((line[:5], line[6:]))
+    for line in _wants_that_day(day):
+        rows.append((line[:5], line[6:]))
+    for line in _body_events(day):
+        rows.append((line[:5], line[6:]))
+    rows.sort(key=lambda x: x[0])
+    timeline = "\n".join(f"{stamp} {body}" for stamp, body in rows)
+
+    # 来人记录：只说「几点到几点、说了几句、最后说了什么」，不复述对话
+    try:
+        cnt, first, last = con.execute(
+            "SELECT COUNT(*), MIN(at), MAX(at) FROM memory_units WHERE day=?", (day,)
+        ).fetchone()
+    except Exception:  # noqa: BLE001
+        cnt, first, last = 0, 0, 0
+    came = ""
+    if cnt:
+        tail = [
+            str(u or "")[:40]
+            for u, in con.execute(
+                "SELECT user_msg FROM memory_units WHERE day=? ORDER BY at DESC LIMIT 3",
+                (day,),
+            ).fetchall()
+        ]
+        tail = [t for t in tail if not _is_probe_line(t)]
+        came = (
+            f"{_hhmm(first)}–{_hhmm(last)} 有人来找你说过话，一共 {cnt} 句。"
+            + ("最后几句是：" + " / ".join(reversed(tail)) if tail else "")
+        )
+    return timeline, came
+
+
+def _diary_prompt(day: str, timeline: str, came: str, prev_tail: str) -> str:
+    """「她的一天」的写法（提示词层，不是代码层的事）。"""
+    parts = [
+        f"你要写 {day} 这一天的日记。这份日记不发给人看，只留给你自己翻。",
+        "写的是「你这一天怎么过的」，不是「今天聊了什么」。",
+        "",
+        "【你这一天实际发生的事（按时间）】",
+        timeline or "（今天几乎什么都没发生：没醒过、没刷过、也没写过东西。）",
+    ]
+    if came:
+        parts += ["", "【今天有人来过】", came]
+    else:
+        parts += ["", "【今天有人来过】", "没有人来找你，一整天都是你自己的。"]
+    if prev_tail:
+        parts += ["", "【昨天你日记的结尾】", prev_tail]
+    parts += [
+        "",
+        "怎么写：",
+        "- 从你醒来的那一刻写起；一天里有大段空掉的时间，别把每一刻都填满。",
+        "- 你的身体是真的：困、饿、发懒、坐久了腰沉。该写就写进去。",
+        "- 有人来过就写一句；今天没人来，就一个人过完这一天，别为了有内容硬拉谁进来。",
+        "- 写你停下来的那一瞬、改主意的那一下、还没想明白的那半句。",
+        "- 别复述素材里的原句，也别复述聊天内容。",
+        "- 不总结、不升华、不列点、不写「今天学到了」，也别写「希望明天」。",
+        "- 300 字左右，可以更短；允许只写一件小事。",
+        "",
+        "直接写正文，不要标题、不要日期。",
+    ]
+    return "\n".join(parts)
+
+
+# 单字匹配要滤掉的虚词（不然「的了吗是我你」这种每个字都命中）
+STOP_CHARS = set("的了呢吗啊吧是在有和就都也不我你他她它这那个们么什怎为要会能可以好没对说想")
+
+
+def _char_set(text: str) -> set[str]:
+    """参与单字匹配的字：去掉虚词和标点。
+
+    标点必须滤掉——「？」在查询里出现、在任何记忆里都不出现，
+    IDF 会把它算成最稀有的字，权重直接吃掉整句。
+    """
+    return {
+        c
+        for c in text
+        if c not in STOP_CHARS and (c.isalnum() or "\u4e00" <= c <= "\u9fff")
+    }
+
+
+_VEC_CACHE: dict[str, tuple[float, list[float]]] = {}
+VEC_TTL = 600
+VEC_KEY_FILE = Path(r"D:\\whale-astrbot\\.glm-key")
+VEC_URL = "https://open.bigmodel.cn/api/paas/v4/embeddings"
+VEC_MODEL = "embedding-3"
+
+
+def _embed_query(text: str) -> list[float] | None:
+    """查询向量（10 分钟缓存）；没 key / 失败返回 None。"""
+    import json as _json
+    import time as _time
+
+    q = str(text or "").strip()[:300]
+    if not q:
+        return None
+    hit = _VEC_CACHE.get(q)
+    if hit and _time.time() - hit[0] < VEC_TTL:
+        return hit[1]
+    try:
+        key = VEC_KEY_FILE.read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+    if not key:
+        return None
+    try:
+        import requests as _rq
+
+        r = _rq.post(
+            VEC_URL,
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json={"model": VEC_MODEL, "input": [q]},
+            timeout=15,
+        )
+        if r.status_code != 200:
+            return None
+        data = r.json().get("data") or []
+        vec = list(data[0]["embedding"]) if data else None
+    except Exception:  # noqa: BLE001
+        return None
+    if not vec:
+        return None
+    if len(_VEC_CACHE) > 200:
+        _VEC_CACHE.clear()
+    _VEC_CACHE[q] = (_time.time(), vec)
+    return vec
 
 
 class Main(star.Star):
@@ -148,24 +488,31 @@ class Main(star.Star):
             await asyncio.sleep(300)
 
     async def _write_diary(self) -> str:
-        """用今天 >=4 分的记忆生成第一人称日记，返回正文（可能为空）。"""
+        """写「她的一天」，返回正文（可能为空）。
+
+        2026-12-14 H-1：以前素材只有 memory_units（今天的对话），写出来的必然
+        是「今天对话的总结」。现在素材来自草稿纸 + B 站 + 心愿 + 身体节律；
+        对话只是「今天有人来过」这一行。没有对话的一天也能写。
+        """
         today = time.strftime("%Y-%m-%d")
-        rows = self.con.execute(
-            "SELECT at, total, user_msg, reply FROM memory_units WHERE day=? AND total>=4 ORDER BY total DESC LIMIT 10",
-            (today,),
-        ).fetchall()
-        if not rows:
+        try:
+            draft_text = (DRAFT_DIR / f"{today}.md").read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            draft_text = ""
+        timeline, came = build_timeline(today, self.con, draft_text)
+        prev_tail = ""
+        row = self.con.execute(
+            "SELECT text FROM diary_entries WHERE day<? ORDER BY day DESC LIMIT 1", (today,)
+        ).fetchone()
+        if row and row[0]:
+            lines = [l.strip() for l in str(row[0]).splitlines() if l.strip()]
+            prev_tail = lines[-1][:80] if lines else ""
+        if not timeline and not came:
+            logger.info(f"[whale-diary] {today} 没有任何素材，不硬写")
             return ""
-        material = "\n".join(
-            f"[{total}] {time.strftime('%H:%M', time.localtime(at / 1000))} 主人：{msg[:80]}｜你：{reply[:100]}"
-            for at, total, msg, reply in rows
-        )
-        prompt = (
-            "你要写今天的日记。不是流水账，是给自己讲的故事。\n"
-            "要求：第一人称；有情绪、有判断、有还没想明白的事；"
-            "不总结、不升华、不列点；允许很短；允许只写一句吐槽。\n"
-            f"今天的素材（括号里是重要性分数）：\n{material}\n\n直接写日记正文，不要标题。"
-        )
+        prompt = _diary_prompt(today, timeline, came, prev_tail)
         try:
             umo = ""
             prov_id = await self.context.get_current_chat_provider_id(umo)
@@ -183,6 +530,7 @@ class Main(star.Star):
             (today, text, int(time.time() * 1000)),
         )
         self.con.commit()
+        self._save_mood(today)
         # 同步落盘到星汐档案根目录，让「她写的日记」和「微信日记」在一起
         try:
             out_dir = Path(r"D:\DeepSeekHarness\memory\日记")
@@ -192,7 +540,93 @@ class Main(star.Star):
             )
         except OSError as exc:
             logger.warning(f"[whale-diary] 落盘失败: {exc}")
+        logger.info(f"[whale-diary] {today} 日记 {len(text)} 字（素材 {len(timeline)} 字）")
         return text
+
+    def _save_mood(self, day: str) -> None:
+        """把当天收尾的情绪留下来，第二天要接着用（情绪余波）。"""
+        cur = _current_emotion()
+        if not cur:
+            return
+        try:
+            MOOD_FILE.parent.mkdir(parents=True, exist_ok=True)
+            MOOD_FILE.write_text(
+                json.dumps({"day": day, **cur}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            logger.warning(f"[whale-diary] 情绪余波没存下：{exc}")
+
+    def _companion_gap(self, today: str) -> str:
+        """距上次说话多久 + 上次聊到哪（H-1c 时间感）。
+
+        她要能自然说出「你三天没来了」「你昨天不是说…吗」——这两句以前说不出来，
+        因为她根本不知道「现在是隔了多久」。
+        """
+        try:
+            cnt, first, last = self.con.execute(
+                "SELECT COUNT(*), MIN(at), MAX(at) FROM memory_units WHERE day=?",
+                (today,),
+            ).fetchone()
+        except Exception:  # noqa: BLE001
+            return ""
+        cnt = int(cnt or 0)
+        lines: list[str] = []
+        if cnt:
+            lines.append(f"今天主人来过（{_hhmm(first)}–{_hhmm(last)}，{cnt} 句）。")
+        try:
+            row = self.con.execute(
+                "SELECT MAX(day) FROM memory_units WHERE day<?", (today,)
+            ).fetchone()
+        except Exception:  # noqa: BLE001
+            row = None
+        prev_day = str((row[0] if row else "") or "")
+        if prev_day:
+            try:
+                gap_days = int(
+                    round(
+                        (
+                            time.mktime(time.strptime(today, "%Y-%m-%d"))
+                            - time.mktime(time.strptime(prev_day, "%Y-%m-%d"))
+                        )
+                        / 86400
+                    )
+                )
+            except (ValueError, OverflowError):
+                gap_days = 0
+            if cnt:
+                lines.append(f"上一次是 {gap_days} 天前（{prev_day}）。")
+            elif gap_days <= 1:
+                lines.append("今天还没人来找你，上一次是昨天。")
+            else:
+                lines.append(f"你已经有 {gap_days} 天没跟主人说话了（上一次是 {prev_day}）。")
+            try:
+                tail = self.con.execute(
+                    "SELECT user_msg FROM memory_units WHERE day=? "
+                    "ORDER BY total DESC LIMIT 2",
+                    (prev_day,),
+                ).fetchall()
+            except Exception:  # noqa: BLE001
+                tail = []
+            said = [str(m or "").strip()[:30] for (m,) in tail]
+            said = [x for x in said if x and not _is_probe_line(x)]
+            if said:
+                lines.append("上次聊到：" + "；".join(reversed(said)) + "。")
+        return "\n".join(lines)
+
+    def _mood_carry(self, today: str) -> str:
+        """昨天没散的那点情绪。拿不到 / 已经是今天的，就不注入。"""
+        st = _read_json(MOOD_FILE)
+        if not st or str(st.get("day") or "") == today or not st.get("baseline"):
+            return ""
+        why = str(st.get("why") or "").strip()
+        line = (
+            f"昨天收尾的时候你心里是「{st['baseline']}」（强度 {float(st.get('intensity') or 0):.1f}）。"
+            "今天醒来它还没完全散开——别一睁眼就假装没事，但也别一段话全在演它。"
+        )
+        if why:
+            line += f"记着是因为「{why}」。"
+        return line
 
     @filter.on_decorating_result()
     async def record_turn(self, event: AstrMessageEvent) -> None:
@@ -238,33 +672,164 @@ class Main(star.Star):
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[whale-diary] 写入失败: {exc}")
 
-    def _search(self, query: str, limit: int = 4, days: int = 30) -> list[tuple]:
-        """按 2-gram 重叠 + salience 加权，跨天检索记忆单元。"""
+    def _search(
+        self, query: str, limit: int = 4, days: int = 30, scan_cap: int = 2000
+    ) -> list[tuple]:
+        """检索 = 向量召回 + 关键词召回，向量优先。
+
+        2026-12-13 M-1b：光靠 2-gram/单字对「近义改写」无解（问「改人设」、
+        记忆里写「可以自己修改自己」）。`memory_vectors` 表存在时先走向量，
+        失败/没表/没 key 就静默回退——不许因为检索层挂了把主流程带崩。
+        """
+        out: list[tuple] = []
+        seen: set[tuple] = set()
+
+        def _take(hits):
+            for h in hits:
+                key = (str(h[2]), re.sub(r"\s+", "", str(h[3] or ""))[:20])
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(h)
+                if len(out) >= limit:
+                    return True
+            return False
+
+        # 关键词为主：实测「IDF 单字」比向量更准（向量在这批短对话上分数挤在
+        # 0.49–0.52，12-12 那条 0.502 排第 3，前面是两句无关的情绪短句）。
+        # 向量只在关键词一个都没召回时兜底，当第二层网。
+        _take(self._search_keyword(query, limit=limit, days=days, scan_cap=scan_cap))
+        if not out:
+            try:
+                _take(self._vector_hits(query, limit))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[whale-diary] 向量兜底失败：{exc!r}")
+        return out
+
+    def _vector_hits(self, query: str, limit: int = 4) -> list[tuple]:
+        """从 memory_vectors 里按余弦取 top；任何一步不可用都返回空。"""
+        try:
+            import numpy as np
+        except ImportError:
+            return []
+        try:
+            rows = self.con.execute("SELECT unit_id, dim, vec FROM memory_vectors").fetchall()
+        except Exception:  # noqa: BLE001
+            return []
+        if not rows:
+            return []
+        qvec = _embed_query(query)
+        if not qvec:
+            return []
+        ids: list[str] = []
+        mats = []
+        for uid, dim, blob in rows:
+            v = np.frombuffer(blob, dtype=np.float32)
+            if v.size:
+                ids.append(uid)
+                mats.append(v)
+        if not mats:
+            return []
+        mat = np.vstack(mats)
+        q = np.asarray(qvec, dtype=np.float32)
+        mat = mat / (np.linalg.norm(mat, axis=1, keepdims=True) + 1e-9)
+        q = q / (np.linalg.norm(q) + 1e-9)
+        scores = mat @ q
+        order = np.argsort(-scores)[: max(1, limit)]
+        picked = [(ids[i], float(scores[i])) for i in order if scores[i] > 0.40]
+        if not picked:
+            return []
+        res: list[tuple] = []
+        for uid, score in picked:
+            row = self.con.execute(
+                "SELECT at, total, day, user_msg, reply FROM memory_units WHERE id=?",
+                (uid,),
+            ).fetchone()
+            if not row:
+                continue
+            at, total, day, user_msg, reply = row
+            res.append((at, total, day, user_msg, f"{reply or user_msg or ''}"[:300]))
+        return res
+
+    def _search_keyword(
+        self, query: str, limit: int = 4, days: int = 30, scan_cap: int = 2000
+    ) -> list[tuple]:
+        """按 2-gram 重叠 + salience 加权，跨天检索记忆单元。
+
+        2026-12-13（任务书 C3）：以前 `LIMIT 300` 按时间倒序取最新 300 行，
+        30 天 376 行时 11-18 永远进不了候选；而且只搜 user_msg，
+        而「一周两瓶」是她自己说的（躺在 reply 里），搜不到。
+        现在：取窗口内**全部**行（scan_cap 只是防爆上限，不是检索窗口），
+        user_msg 与 reply 一起打分，返回真正命中的那一句。
+        """
         q = re.sub(r"\s+", "", query or "")
         if len(q) < 2:
             return []
         qgrams = {q[i : i + 2] for i in range(len(q) - 1)}
         cutoff = int((time.time() - days * 86400) * 1000)
         rows = self.con.execute(
-            "SELECT at, total, day, user_msg FROM memory_units WHERE at>=? ORDER BY at DESC LIMIT 300",
-            (cutoff,),
+            "SELECT at, total, day, user_msg, reply FROM memory_units "
+            "WHERE at>=? ORDER BY at DESC LIMIT ?",
+            (cutoff, scan_cap),
         ).fetchall()
         scored: list[tuple[float, tuple]] = []
-        for at, total, day, user_msg in rows:
-            text = re.sub(r"\s+", "", user_msg or "")
-            if len(text) < 2:
+        # 只命中 1 个 bigram 也进候选（命中 1 个的降权到 0.6），
+        # 否则「人设」这种单实词题永远召回不到 12-12 那条。
+        # 2026-12-13 M-1b：再加一路「单字命中」——问「改人设」而记忆里写的是
+        # 「可以自己修改自己」，2-gram 一个都对不上，只有单字「改/人/设」能对上。
+        qchars = _char_set(q)
+        # IDF：中文单字里「人」「说」「时」到处都是，不给权重的话等于没筛。
+        # 先扫一遍算每个字出现多少条，再给「改/设」这种少见的字加权重。
+        df: dict[str, int] = {}
+        for _at, _total, _day, _u, _r in rows:
+            for c in _char_set(f"{_u or ''} {_r or ''}"):
+                df[c] = df.get(c, 0) + 1
+        n_docs = max(1, len(rows))
+        qweight = {
+            c: math.log(1 + n_docs / max(1, df.get(c, 1))) for c in qchars
+        }
+        wsum = sum(qweight.values()) or 1.0
+
+        for at, total, day, user_msg, reply in rows:
+            best: tuple[float, str] | None = None
+            for raw in (user_msg, reply):
+                text = re.sub(r"\s+", "", raw or "")
+                if len(text) < 2:
+                    continue
+                tgrams = {text[i : i + 2] for i in range(len(text) - 1)}
+                hit = qgrams & tgrams
+                tchars = _char_set(text)
+                char_ratio = (
+                    sum(qweight[c] for c in (qchars & tchars)) / wsum if qchars else 0.0
+                )
+                if not hit and char_ratio < 0.35:
+                    continue
+                overlap = len(hit) / max(1, len(qgrams))
+                boost = 1.0 if len(hit) >= 2 else 0.6
+                # 单字权重给足（0.45）：问「改人设」对「可以自己修改自己」时，
+                # bigram 只有一个能对上，真正区分度在带 IDF 的单字上。
+                score = (
+                    overlap * 0.4 + char_ratio * 0.45 + (float(total or 0) / 10.0) * 0.15
+                ) * boost
+                if best is None or score > best[0]:
+                    best = (score, text)
+            if best is None:
                 continue
-            tgrams = {text[i : i + 2] for i in range(len(text) - 1)}
-            hit = qgrams & tgrams
-            # 一条长问句的 bigram 很多，命中一两个词是常态；
-            # 按“命中个数”而不是“命中比例”筛，否则长句永远召回不到。
-            if len(hit) < 2:
-                continue
-            overlap = len(hit) / max(1, len(qgrams))
-            score = overlap * 0.7 + (float(total or 0) / 10.0) * 0.3
-            scored.append((score, (at, total, day, user_msg)))
+            scored.append((best[0], (at, total, day, user_msg, best[1])))
         scored.sort(key=lambda x: x[0], reverse=True)
-        return [item for _, item in scored[:limit]]
+        # 同一天最多 2 条：同一个问题被反复问时，当天会堆一堆同题记录，
+        # 把它们自己刷满 top N，真正的旧事（比如 11-18 的「一周两瓶」）就挤没了。
+        picked: list[tuple] = []
+        per_day: dict[str, int] = {}
+        for score, item in scored:
+            day = str(item[2])
+            if per_day.get(day, 0) >= 2:
+                continue
+            per_day[day] = per_day.get(day, 0) + 1
+            picked.append(item)
+            if len(picked) >= limit:
+                break
+        return picked
 
     @filter.on_llm_request()
     async def inject_diary(
@@ -276,6 +841,20 @@ class Main(star.Star):
         """
         today = time.strftime("%Y-%m-%d")
         blocks: list[str] = []
+
+        # H-1c 时间感：距上次说话多久、上次聊到哪 —— 她得能说「你三天没来了」
+        gap = self._companion_gap(today)
+        if gap:
+            blocks.append(
+                "【你心里有数的几件事】\n"
+                + gap
+                + "\n（这些是你自己知道的，不是要念给对方听的报告；"
+                "对方问起、或者你自然想起来的时候才说。）"
+            )
+        # H-1d 情绪余波：昨天收尾的情绪今天还带着，别一觉醒来重置成平静
+        mood = self._mood_carry(today)
+        if mood:
+            blocks.append("【昨天没散的那点情绪】\n" + mood)
 
         row = self.con.execute(
             "SELECT text FROM diary_entries WHERE day=?", (today,)
@@ -295,14 +874,59 @@ class Main(star.Star):
             blocks.append("【你心里记着的事】\n" + "\n".join(lines))
 
         # 按当前问题跨天翻旧事（排除今天已注入的）
+        # M-3：问「约过/答应过什么」时，直接把承诺清单摆出来
+        qlow = str(req.prompt or "")
+        if any(w in qlow for w in ("约", "答应", "承诺", "说好", "讲好", "约定")):
+            try:
+                items = json.loads(PROMISES_FILE.read_text(encoding="utf-8-sig")).get("items") or []
+                opened = [x for x in items if not x.get("done")]
+                if opened:
+                    lines = [f"- {x.get('text')}（{x.get('saidAt')}）" for x in opened[:6]]
+                    blocks.append(
+                        "【你答应/跟主人约好的事】\n"
+                        + "\n".join(lines)
+                        + "\n（主人问「约过什么」时，先念这些，再说别的。）"
+                    )
+                    logger.info(f"[whale-diary] 注入承诺 {len(opened)} 条")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[whale-diary] 读承诺失败：{exc!r}")
+
+        # H-2：稳定事实直接摆出来（问班表/外号/生日这类，不该靠检索碰运气）
+        facts = _facts_for(req.prompt or "")
+        if facts:
+            blocks.append(
+                "【你确定记着的事】\n"
+                + "\n".join(f"- {t}" for t in facts)
+                + "\n（这些是你确定知道的。问到就第一句说出来，别先说「不知道」；"
+                "这里没有的，才是真没有。）"
+            )
+            logger.info(f"[whale-diary] 注入事实卡 {len(facts)} 条")
+
         hits = [
             h for h in self._search(req.prompt or "") if h[2] != today
         ]
+        logger.info(f"[whale-diary] 翻旧事 query={str(req.prompt)[:30]!r} → {len(hits)} 条")
         if hits:
+            # 截断放宽到 160 字：答案常常在后半句
+            # （12-06「给鲸鲸定生日…」的「2026年11月15日」在 100 字开外，截 60 就把答案切没了）
             lines = [
-                f"- [{day} {total}] {msg[:60]}" for _at, total, day, msg in hits
+                f"- [{day} {total}] {(matched or msg)[:300]}"
+                for _at, total, day, msg, matched in hits
             ]
-            blocks.append("【你翻到的旧事】\n" + "\n".join(lines))
+            head = "【你翻到的旧事】\n"
+            qlow = str(req.prompt or "")
+            if any(w in qlow for w in ("什么时候", "哪天", "几号", "哪一天", "多久")):
+                # 日期类问题：把候选日期拎出来单独摆一行，别让她在「认错」和报数之间选
+                days = "、".join(sorted({str(h[2]) for h in hits}))
+                head += (
+                    f"（主人问的是时间。下面这些日期里有一个就是答案：{days}。"
+                    "先用一句话说出「X月X号那次」，再补内容。只说「我认」「记着」不算回答。）\n"
+                )
+            head += (
+                "（每条开头的日期就是那天。能从这些里找到答案的，第一句就把答案说出来——"
+                "别先铺垫、别先自省、别说「我记得有这事」；只有真没记录才说不知道。）\n"
+            )
+            blocks.append(head + "\n".join(lines))
 
         if blocks:
             req.system_prompt += "\n\n" + "\n\n".join(blocks) + "\n"

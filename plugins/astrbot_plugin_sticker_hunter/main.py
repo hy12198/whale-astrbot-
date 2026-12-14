@@ -1,7 +1,7 @@
 """表情包猎人（移植自 sticker-hunter，简化版）。
 
 流程：Bing 图片搜索 → 下载 → 校验（格式/尺寸/大小）→ 存进旧家图库。
-必须写旧家图库：桥接的 validate_path 只认 D:\\whale-girl\\data\\stickers。
+图库在新家：桥接的 sticker.dir 已指到新家，这里必须写同一目录。
 
 用法：在微信/WebChat 发 /hunt 无语  （分类名 + 可选关键词）
 """
@@ -24,8 +24,8 @@ from astrbot.api import logger, star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.core.star.filter.command import GreedyStr
 
-STICKER_DIR = Path(r"D:\whale-girl\data\stickers")
-CATEGORY_FILE = Path(r"D:\whale-girl\data\sticker-categories.json")
+STICKER_DIR = Path(r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_sticker\data\stickers")
+CATEGORY_FILE = Path(r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_sticker\data\sticker-categories.json")
 DATA_DIR = Path(__file__).parent / "data"
 STATE_FILE = DATA_DIR / "state.json"
 LOG_FILE = DATA_DIR / "hunt.log"

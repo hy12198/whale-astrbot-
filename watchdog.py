@@ -2,9 +2,9 @@
 
 检查顺序（每 2 分钟）：
   1. 6185（AstrBot）没监听 → 拉起
-  2. 8787（relay）没监听   → 拉起
-  3. 桥接进程不在          → 拉起
-  4. 桥接日志 5 分钟没动   → 杀掉重启
+  2. 8787（relay）没监听   → 拉起（本轮跳过桥接判死：心跳是 relay 写的）
+  3. 桥接进程不在          → 拉起（带 --mode full）
+  4. 桥接心跳 300s 没更新  → 杀掉重启（日志静默不再单独判死）
 
 用法：
   D:\\whale-astrbot\\venv\\Scripts\\python.exe D:\\whale-astrbot\\watchdog.py
@@ -17,49 +17,94 @@ import time
 from pathlib import Path
 import json
 
-LOG = Path(r"D:\whale-girl\data\wechat-bridge-4x.log")
-BRIDGE_PY = Path(r"D:\whale-girl\examples\wechatauto_bridge.py")
-BRIDGE_PYTHON = Path(r"D:\whale-girl\runtime\python\python.exe")
+LOG = Path(r"D:\whale-bridge\state\new-stderr.log")
+HB_PATH = Path(r"D:\whale-astrbot\bridge-heartbeat.json")
+BRIDGE_PY = Path(r"D:\whale-bridge")
+BRIDGE_PYTHON = Path(r"D:\whale-astrbot\python\python.exe")
+# --mode full 必须显式带上：config.toml 万一被改回 shadow，watchdog 拉起的就是
+# 只读桥接——消息进库、一句话不回，而且日志一切正常，排查半天。
+BRIDGE_ARGS = [
+    "-m",
+    "bridge",
+    "--config",
+    r"D:\whale-bridge\config.toml",
+    "--mode",
+    "full",
+]
 VENV_PYTHON = Path(r"D:\whale-astrbot\venv\Scripts\python.exe")
 ASTRBOT_DIR = Path(r"D:\whale-astrbot\AstrBot")
 RELAY_DIR = Path(r"D:\whale-astrbot")
-STALL_SECONDS = 600  # 桥接日志 10 分钟没动才怀疑（空闲时本来就不写日志）
+# 桥接每 20s 上报一次心跳，心跳文件由 relay 落盘。
+HB_FRESH_S = 120  # 120s 内有心跳 = 活着
+HB_STALL_S = 300  # 300s 无心跳 = 死（15 次上报全丢）
+STALL_SECONDS = 600  # 仅当心跳文件缺失时，退回日志兜底
+FAIL_EVIDENCE_MIN = 10  # 日志里的「心跳上报失败」只认最近 10 分钟
 HEARTBEAT_FAIL_MARK = "心跳上报失败"
+
+
+def _read_heartbeat() -> tuple[float | None, object]:
+    """读 relay 落盘的桥接心跳，返回 (多久之前, listener)。读不到返回 (None, None)。"""
+    try:
+        data = json.loads(HB_PATH.read_text(encoding="utf-8"))
+        at = int(data.get("at") or 0)
+        if not at:
+            return None, None
+        return time.time() - at / 1000, data.get("listener")
+    except (OSError, ValueError, TypeError):
+        return None, None
+
+
+def _recent_fail_lines(minutes: int) -> list[str]:
+    """最近 N 分钟内的「心跳上报失败」行。
+
+    以前是扫全文件——一条历史失败记录会变成永久罪证，之后每次日志静默都被判死。
+    """
+    cutoff = time.time() - minutes * 60
+    out: list[str] = []
+    try:
+        with LOG.open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if HEARTBEAT_FAIL_MARK not in line:
+                    continue
+                try:
+                    ts = time.mktime(time.strptime(line[:19], "%Y-%m-%d %H:%M:%S"))
+                except ValueError:
+                    continue
+                if ts >= cutoff:
+                    out.append(line[:40])
+    except OSError:
+        pass
+    return out[-3:]
 
 
 def _bridge_stuck(age: float) -> tuple[bool, str]:
     """桥接是否真卡住。
 
-    现在有更好的证据：relay 会记录桥接心跳（bridge-heartbeat.json），
-    里面带 listener（监听线程是否活着）。听 listener 比猜日志可靠得多。
+    主判据是心跳：桥接每 20s 上报，relay 落盘，还带 listener（监听线程是否活着）。
+    日志只作兜底——新桥接 INFO 日志本来就少，空闲时不写是常态，拿它判死会误杀。
     """
-    hb = Path(r"D:\whale-astrbot\bridge-heartbeat.json")
-    try:
-        data = json.loads(hb.read_text(encoding="utf-8"))
-        hb_age = time.time() - int(data.get("at") or 0) / 1000
-        listener = data.get("listener")
-        if hb_age < 120:
-            if listener is False:
-                return True, f"心跳正常但 listener=False（监听线程死了，{int(hb_age)}s 前）"
-            return False, f"心跳正常（{int(hb_age)}s 前，listener={listener}）"
-        # 心跳也旧了，才看日志 + 心跳失败
-    except (OSError, ValueError):
-        pass
+    hb_age, listener = _read_heartbeat()
 
+    if hb_age is not None:
+        if hb_age < HB_FRESH_S:
+            if listener is False:
+                return True, f"心跳新鲜但 listener=False（监听线程死了，{int(hb_age)}s 前）"
+            return False, f"心跳正常（{int(hb_age)}s 前，listener={listener}）"
+        if hb_age < HB_STALL_S:
+            return False, f"心跳 {int(hb_age)}s 前（偏旧，未到 {HB_STALL_S}s）"
+        fails = _recent_fail_lines(FAIL_EVIDENCE_MIN)
+        why = f"心跳 {int(hb_age)}s 没更新（> {HB_STALL_S}s）"
+        if fails:
+            why += f"，最近 {FAIL_EVIDENCE_MIN} 分钟上报失败 {len(fails)} 次"
+        return True, why
+
+    # 心跳文件都没有：退回日志兜底，失败证据必须限时
     if age <= STALL_SECONDS:
         return False, ""
-    try:
-        recent = []
-        with LOG.open(encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if HEARTBEAT_FAIL_MARK in line:
-                    recent.append(line[:40])
-        tail = recent[-3:]
-    except OSError:
-        tail = []
-    if tail:
-        return True, f"日志 {int(age)}s 没动 + 最近心跳失败 {len(tail)} 次"
-    return False, f"日志 {int(age)}s 没动，但无心跳失败（可能只是空闲）"
+    fails = _recent_fail_lines(FAIL_EVIDENCE_MIN)
+    if fails:
+        return True, f"无心跳文件 + 日志 {int(age)}s 没动 + 最近失败 {len(fails)} 次"
+    return False, f"无心跳文件，日志 {int(age)}s 没动（可能只是空闲）"
 
 
 def log(msg: str) -> None:
@@ -100,7 +145,7 @@ def bridge_pids() -> list[int]:
         return []
     pids = []
     for line in out.splitlines():
-        if "wechatauto_bridge" in line:
+        if "-m bridge" in line or "whale-bridge" in line:
             parts = [p.strip() for p in line.split(",") if p.strip()]
             for p in parts:
                 if p.isdigit():
@@ -108,32 +153,93 @@ def bridge_pids() -> list[int]:
     return pids
 
 
-def spawn(exe: Path, args: list[str], cwd: Path) -> None:
-    subprocess.Popen(
-        [str(exe), *args],
-        cwd=str(cwd),
-        creationflags=subprocess.CREATE_NO_WINDOW
-        if hasattr(subprocess, "CREATE_NO_WINDOW")
-        else 0,
-    )
+LOGS = Path(r"D:\whale-astrbot\logs")
+
+
+def spawn(
+    exe: Path, args: list[str], cwd: Path, stderr_name: str | None = None
+) -> None:
+    """拉起子进程；stderr 落盘，崩溃/端口冲突时才有据可查。
+
+    两个坑都在这里：
+    1. 不接 stderr（stderr=None）时子进程会**继承父进程的 stderr**——watchdog 前台
+       跑时，管道被长命子进程占着不关，父进程就跑不完（monitor.py 挂住同源）。
+    2. 桥接以前没传 stderr_name，日志全进继承的管道，等于全丢——所以
+       new-stderr.log 永远只有两行。
+    所以默认用 DEVNULL，绝不继承；要日志就显式给路径（支持绝对路径）。
+    """
+    stderr = subprocess.DEVNULL
+    if stderr_name:
+        target = Path(stderr_name)
+        if not target.is_absolute():
+            target = LOGS / target
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            stderr = open(target, "a", encoding="utf-8", errors="replace")
+        except OSError:
+            stderr = subprocess.DEVNULL
+    try:
+        subprocess.Popen(
+            [str(exe), *args],
+            cwd=str(cwd),
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
+            creationflags=subprocess.CREATE_NO_WINDOW
+            if hasattr(subprocess, "CREATE_NO_WINDOW")
+            else 0,
+        )
+    finally:
+        if stderr is not subprocess.DEVNULL:
+            stderr.close()
+
+
+def _check_bridge_zstd() -> None:
+    """桥接解释器缺 zstandard 时告警（微信 4.x 长文本会静默变成占位符）。
+
+    以前这个检查根本不存在：包缺了，vendor 静默降级成 "[文本]"，
+    三层日志都是「成功」，只有主人眼睛能看出她答非所问。
+    """
+    try:
+        proc = subprocess.run(
+            [str(BRIDGE_PYTHON), "-c", "import zstandard"],
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"桥接依赖自检跑不动：{exc!r}")
+        return
+    if proc.returncode != 0:
+        msg = (
+            f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 桥接解释器缺 zstandard："
+            f"微信 4.x 的长文本会读成 [文本]（约 30% 消息被吞）。"
+            f"修法：{BRIDGE_PYTHON} -m pip install zstandard 然后重启桥接"
+        )
+        log(msg)
+        try:
+            Path(r"D:\whale-astrbot\ALERT.txt").write_text(msg + "\n", encoding="utf-8")
+        except OSError:
+            pass
 
 
 def main() -> int:
+    _check_bridge_zstd()
     # 1. AstrBot
     if not port_up(6185):
         log("AstrBot 6185 没监听，拉起")
-        spawn(VENV_PYTHON, ["main.py"], ASTRBOT_DIR)
+        spawn(VENV_PYTHON, ["main.py"], ASTRBOT_DIR, "astrbot-stderr.log")
     else:
         log("AstrBot 正常")
 
     # 2. relay
+    relay_restarted = False
     if not port_up(8787):
         log("relay 8787 没监听，拉起")
-        spawn(VENV_PYTHON, ["whale-relay.py"], RELAY_DIR)
+        spawn(VENV_PYTHON, ["whale-relay.py"], RELAY_DIR, "relay-stderr.log")
+        relay_restarted = True
     else:
         log("relay 正常")
 
-    # 3. 桥接进程 + 4. 日志卡死
+    # 3. 桥接进程 + 4. 心跳/日志卡死
     if not LOG.exists():
         log("桥接日志不存在，跳过桥接检查")
         return 0
@@ -142,7 +248,13 @@ def main() -> int:
 
     if not pids:
         log("桥接进程不在，拉起")
-        spawn(BRIDGE_PYTHON, ["-u", str(BRIDGE_PY)], BRIDGE_PY.parent)
+        spawn(BRIDGE_PYTHON, BRIDGE_ARGS, BRIDGE_PY, str(LOG))
+        return 0
+
+    if relay_restarted:
+        # 心跳文件是 relay 落盘的：relay 刚拉起时心跳必然是旧值，
+        # 这一轮判死会白白误杀一个活着的桥接。下一轮再看。
+        log("relay 刚拉起，本轮跳过桥接卡死判定")
         return 0
 
     stuck, why = _bridge_stuck(age)
@@ -155,7 +267,7 @@ def main() -> int:
                 timeout=20,
             )
         time.sleep(3)
-        spawn(BRIDGE_PYTHON, ["-u", str(BRIDGE_PY)], BRIDGE_PY.parent)
+        spawn(BRIDGE_PYTHON, BRIDGE_ARGS, BRIDGE_PY, str(LOG))
         log("桥接已重启")
     else:
         log(f"桥接正常（{why or f'日志 {int(age)}s 前更新'}，pid={pids}）")

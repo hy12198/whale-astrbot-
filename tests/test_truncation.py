@@ -2,7 +2,7 @@
 
 覆盖今天修的两个点：
   - 没收到 complete 事件 → 抛异常（不发半句）
-  - ask_astrobot 重试 3 次，最后仍失败才抛
+  - ask_astrobot 分类重试：连接类 5 次（等重启）、内容类 3 次
 
 跑法：
   D:\\whale-astrbot\\venv\\Scripts\\python.exe -m unittest tests.test_truncation -v
@@ -27,6 +27,8 @@ def load_relay():
 
 
 relay = load_relay()
+# 测试不写生产 relay.log（否则 monitor 的失败统计会被测试污染）
+relay.log = lambda msg: None
 
 
 class FakeResp:
@@ -110,6 +112,23 @@ class RetryTest(unittest.TestCase):
                 relay.ask_astrobot("在吗", "u", "s")
         self.assertEqual(len(calls), 3)
 
+    def test_conn_error_retries_five_times(self):
+        """连接类失败（10054）→ AstrBot 可能正在重启，试 5 次（1+4 退避）。"""
+        calls = []
+
+        def boom(*a, **kw):
+            calls.append(1)
+            raise ConnectionResetError(
+                10054, "远程主机强迫关闭了一个现有的连接。"
+            )
+
+        with patch.object(relay, "_ask_once", side_effect=boom), patch.object(
+            relay.time, "sleep"
+        ):
+            with self.assertRaises(ConnectionResetError):
+                relay.ask_astrobot("在吗", "u", "s")
+        self.assertEqual(len(calls), 5)
+
     def test_succeeds_on_second_try(self):
         """第二次成功 → 返回结果，不再重试。"""
         results = [RuntimeError("断连"), "成功了"]
@@ -125,6 +144,42 @@ class RetryTest(unittest.TestCase):
         ):
             out = relay.ask_astrobot("在吗", "u", "s")
         self.assertEqual(out, "成功了")
+
+    def test_conn_exhausted_writes_alert(self):
+        """审计 P1-6：连接类重试耗尽后不能只有 relay.log，要落 ALERT.txt。"""
+
+        def boom(*a, **kw):
+            raise ConnectionResetError(10054, "远程主机强迫关闭了一个现有的连接。")
+
+        with patch.object(relay, "_ask_once", side_effect=boom), patch.object(
+            relay.time, "sleep"
+        ), patch.object(relay, "_alert") as alert:
+            with self.assertRaises(ConnectionResetError):
+                relay.ask_astrobot("在吗", "u", "s")
+        alert.assert_called_once()
+        self.assertIn("AstrBot", alert.call_args[0][0])
+
+    def test_content_error_does_not_alert(self):
+        """内容类失败不是「AstrBot 不在」，不该发 ALERT。"""
+
+        def boom(*a, **kw):
+            raise RuntimeError("stream truncated (no complete event), got 0 chars")
+
+        with patch.object(relay, "_ask_once", side_effect=boom), patch.object(
+            relay.time, "sleep"
+        ), patch.object(relay, "_alert") as alert:
+            with self.assertRaises(RuntimeError):
+                relay.ask_astrobot("在吗", "u", "s")
+        alert.assert_not_called()
+
+    def test_alert_writes_file(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "ALERT.txt"
+            with patch.object(relay, "ALERT_FILE", target):
+                relay._alert("测试告警")
+            self.assertIn("测试告警", target.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

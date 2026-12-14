@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import urllib.parse
 import re
 import subprocess
 import time
@@ -25,15 +26,16 @@ from astrbot.api import logger, star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 
-OLD = Path(r"D:\whale-girl")
 # 运行时从旧家复制到了新家（解耦）：node / browser-cli 不再依赖旧家目录
 RUNTIME = Path(r"D:\whale-astrbot\runtime")
 NODE = RUNTIME / "node.exe"
 BROWSER_CLI = RUNTIME / "cli-anything" / "browser-cli.js"
 FFMPEG = RUNTIME / "ffmpeg" / "bin" / "ffmpeg.exe"
-DESKTOP = OLD / "data" / "desktop-control" / "desktop.py"
-OLD_PYTHON = OLD / "runtime" / "python" / "python.exe"
-REGISTRY = OLD / "data" / "capabilities" / "registry.json"
+DESKTOP = Path(r"D:\whale-astrbot\data\desktop-control\desktop.py")
+# desktop.py 要 uiautomation + pywin32，AstrBot 的 venv 里没有这两个；
+# 用新家自带的完整解释器（旧家 runtime 那个已退役，别再借）。
+WHALE_PYTHON = Path(r"D:\whale-astrbot\python\python.exe")
+REGISTRY = Path(r"D:\whale-astrbot\data\capabilities\registry.json")
 # 记忆数据已复制到新家（解耦）
 MEMORY_DIR = Path(r"D:\whale-astrbot\memory\chats")
 
@@ -41,6 +43,35 @@ MASTER_WXID = "wxid_c5jpthmgpy6222"
 DATA_DIR = Path(__file__).parent / "data"
 STATE_FILE = DATA_DIR / "state.json"
 REMINDERS_FILE = Path(r"D:\whale-astrbot\reminders.json")
+
+
+class _RemindersLock:
+    """跨进程互斥（relay 8787 与 AstrBot 6185 两个进程都写 reminders.json）。"""
+
+    def __enter__(self):
+        import msvcrt
+        import time as _t
+
+        self._fh = open(REMINDERS_FILE.with_suffix(".lock"), "a+")
+        for _ in range(100):
+            try:
+                msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
+                return self
+            except OSError:
+                _t.sleep(0.02)
+        raise TimeoutError("reminders 文件锁超时")
+
+    def __exit__(self, *_a):
+        try:
+            import msvcrt
+
+            msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except Exception:
+            pass
+        try:
+            self._fh.close()
+        except Exception:
+            pass
 MEDIA_ROOT = Path(r"D:\whale-astrbot\data\media")
 PENDING_TTL = 600  # 10 分钟
 
@@ -106,7 +137,10 @@ class Main(star.Star):
 
     @filter.llm_tool(name="cap_web_read")
     async def cap_web_read(self, event: AstrMessageEvent, url: str):
-        """读取一个网页的正文和可点击元素。需要看网页、查正文、点链接时用。
+        """读取一个网页的正文和可点击元素（走浏览器 CDP，慢，偶尔 host_call_failed）。
+
+        只是查资料、读正文时优先用 web_read（HTTP，快得多、还带表格）；
+        这个工具只在需要「可点击元素/序号」时用。
 
         Args:
             url(string): 完整网址
@@ -128,7 +162,6 @@ class Main(star.Star):
         # 只读白名单：限制在项目/档案目录内，防止被提示注入后读 .api-key 或系统文件
         allowed_roots = (
             Path(r"D:\whale-astrbot"),
-            Path(r"D:\whale-girl"),
             Path(r"D:\DeepSeekHarness\memory"),
         )
         try:
@@ -288,15 +321,120 @@ class Main(star.Star):
             + "\n".join(lines)
             + "\n如果主人问起，就说清楚没发成；不用主动道歉，但别装作发过了。\n"
         )
-        # 标记已告知，避免每轮都提
+        # 标记已告知（读-改-写要跨进程加锁：relay 也在写这个文件）
         for it in failed:
             it["notifiedFailed"] = True
         try:
-            REMINDERS_FILE.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-        except OSError:
+            with _RemindersLock():
+                current = json.loads(REMINDERS_FILE.read_text(encoding="utf-8"))
+                if isinstance(current, list):
+                    ids = {it.get("id") for it in failed}
+                    for it in current:
+                        if it.get("id") in ids:
+                            it["notifiedFailed"] = True
+                    REMINDERS_FILE.write_text(
+                        json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+        except Exception:  # noqa: BLE001
             pass
+
+    def _relay(self, method: str, path: str, payload: dict | None = None) -> dict:
+        import urllib.parse
+        import urllib.request
+
+        # target 可能是中文（按内容匹配），URL 必须编码，否则 urllib 报 ascii codec
+        url = "http://127.0.0.1:8787" + urllib.parse.quote(path, safe="/?=&")
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=data, headers={"Content-Type": "application/json"}, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)[:160]}
+
+    @filter.llm_tool(name="cap_list_reminders")
+    async def cap_list_reminders(self, event: AstrMessageEvent, status: str = "pending"):
+        """看主人还有哪些提醒没到点（他说「我有哪些提醒」时用）。
+
+        Args:
+            status(string): pending（待提醒，默认）/ done / failed / cancelled / 空=全部
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        q = f"?status={urllib.parse.quote(status)}" if status else ""
+        data = self._relay("GET", "/api/reminders" + q)
+        items = data.get("items") or []
+        if not items:
+            return "没有待提醒的事。"
+        lines = []
+        for it in items[-10:]:
+            at = it.get("at")
+            when = (
+                time.strftime("%m-%d %H:%M", time.localtime(int(at) / 1000))
+                if at
+                else "?"
+            )
+            lines.append(f"- {it.get('text')}（{when}，{it.get('status')}，id={it.get('id')}）")
+        return "\n".join(lines)
+
+    @filter.llm_tool(name="cap_update_reminder")
+    async def cap_update_reminder(
+        self,
+        event: AstrMessageEvent,
+        target: str,
+        new_text: str = "",
+        new_at: str = "",
+    ):
+        """改一条还没到点的提醒（改内容或改时间）。
+
+        Args:
+            target(string): 提醒的 id，或者内容里的几个字（比如「晾衣服」）
+            new_text(string): 新内容，不改就留空
+            new_at(string): 新时间 HH:MM（过了今天就明天），不改就留空
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        payload: dict = {}
+        if str(new_text).strip():
+            payload["text"] = str(new_text).strip()
+        if str(new_at).strip():
+            try:
+                hh, mm = [int(x) for x in str(new_at).split(":")]
+                now = time.localtime()
+                tgt = time.mktime(
+                    (now.tm_year, now.tm_mon, now.tm_mday, hh, mm, 0, 0, 0, -1)
+                )
+                if tgt <= time.time():
+                    tgt += 86400
+                payload["at"] = int(tgt * 1000)
+            except Exception:  # noqa: BLE001
+                return "时间格式不对，用 HH:MM，比如 08:30。"
+        if not payload:
+            return "没说要改什么（new_text 或 new_at 至少给一个）。"
+        data = self._relay("POST", f"/api/reminders/{target}/update", payload)
+        if not data.get("ok"):
+            return f"没改成：{data.get('error')}"
+        it = data.get("item") or {}
+        return f"改好了：{it.get('text')}（id={it.get('id')}）"
+
+    @filter.llm_tool(name="cap_cancel_reminder")
+    async def cap_cancel_reminder(self, event: AstrMessageEvent, target: str):
+        """取消一条还没到点的提醒（主人说「不用提醒了」时用）。
+
+        Args:
+            target(string): 提醒的 id，或者内容里的几个字（比如「晾衣服」）
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        data = self._relay("POST", f"/api/reminders/{target}/cancel", {})
+        if not data.get("ok"):
+            return f"没取消成：{data.get('error')}"
+        it = data.get("item") or {}
+        return f"取消了：{it.get('text')}"
 
     @filter.llm_tool(name="cap_remind")
     async def cap_remind(
@@ -403,7 +541,7 @@ class Main(star.Star):
                 detail = (proc.stderr or b"").decode("utf-8", "replace")[-300:]
                 return proc.returncode == 0, detail
             if kind == "desktop":
-                cmd = [str(OLD_PYTHON), str(DESKTOP)]
+                cmd = [str(WHALE_PYTHON), str(DESKTOP)]
                 if action.get("action") == "screenshot":
                     cmd.append("screenshot")
                 elif action.get("action") == "type":

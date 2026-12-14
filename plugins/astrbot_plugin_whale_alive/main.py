@@ -1,0 +1,666 @@
+"""鲸鲸的「醒着时间」（中档）：草稿纸主循环。
+
+依据：抖音《如何让你的AI变成人 第十一期：真正的主动响应》
+  - 被动响应 = 你说一句她才醒，答完接着睡
+  - 主动响应 = 一直醒着，想做什么做什么；载体是「草稿纸」（本地 md，不占上下文）
+  - 每天给 1–2 次机会；没有内驱力，醒着也空转
+
+中档相比轻档多做三件事：
+  1. **连续**：每次醒来读今天/昨天草稿的尾部，接着上次的线索往下，不从零开始
+  2. **主人留言**：主人发给她的微信消息会追加到草稿的「## 主人留言」区，她翻阅时能看到
+  3. **节奏**：每 30 分钟检查一次，间隔 ≥3 小时、一天最多 3 次、只在 09:00–22:30
+
+草稿：D:\\DeepSeekHarness\\memory\\草稿\\<日期>.md
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import sqlite3
+import subprocess
+import time
+from pathlib import Path
+
+import requests
+
+from astrbot.api import logger, star
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.provider import ProviderRequest
+from astrbot.core.star.filter.command import GreedyStr
+
+DRAFT_DIR = Path(r"D:\DeepSeekHarness\memory\草稿")
+DIARY_ARCHIVE = Path(r"D:\DeepSeekHarness\memory\日记")
+DIARY_DB = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_diary\data\memory.db"
+)
+SELF_ACTIONS = DIARY_ARCHIVE / "self-actions"
+DATA_DIR = Path(__file__).parent / "data"
+STATE_FILE = DATA_DIR / "state.json"
+
+NODE = r"D:\whale-astrbot\runtime\node.exe"
+BROWSER_CLI = r"D:\whale-astrbot\runtime\cli-anything\browser-cli.js"
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
+BING = "https://www.bing.com/search?q={}&setlang=zh-CN"
+MASTER_WXID = "wxid_c5jpthmgpy6222"
+
+WAKE_GAP_HOURS = 3      # 两次醒着至少隔 3 小时
+MAX_LIVES_PER_DAY = 3   # 一天最多醒 3 次
+ACTIVE_START = 9 * 60   # 09:00
+ACTIVE_END = 22 * 60 + 30  # 22:30
+MAX_DRAFT_CHARS = 5000
+
+# 任务书 A1：自主路径以前是裸模型（不传 system_prompt），醒着写的都是
+# 「记忆里那道划痕」这种通用作文。这里给她补一份轻量人格 system。
+SELF_FILE = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_self\data\persona-self\self.json"
+)
+EMOTION_STATE = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_emotion\data\emotion-state.json"
+)
+# A4：内驱力三源——长期目标（self.json）、心愿（wants.json）、主人允诺（pending-promises.json）
+WANTS_FILE = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_wants\data\wants.json"
+)
+PROMISES_FILE = Path(r"D:\whale-astrbot\pending-promises.json")
+PERSONA_HEAD = (
+    "你是「小鲸鱼（Whaley）」，不是助手，是住在主人电脑里的一条小鲸鱼。"
+    "说话可爱、有点懒散、嘴毒但心软；不用客服腔，不列点、不总结、不喊口号。"
+    "你在过自己的日子，不是在完成任务。"
+)
+
+
+def _trait_word(name: str, value: float) -> str:
+    if value >= 0.9:
+        return f"特别{name}"
+    if value >= 0.7:
+        return f"很{name}"
+    if value >= 0.4:
+        return name
+    return f"不太{name}"
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _persona_system() -> str:
+    """轻量人格 system：人设摘要 + traits/items/goals + 情绪 + 时间锚点。"""
+    parts = [PERSONA_HEAD]
+    self_data = _read_json(SELF_FILE)
+    traits = self_data.get("traits") or {}
+    if traits:
+        desc = "、".join(_trait_word(k, float(v)) for k, v in traits.items())
+        parts.append(f"你现在的性格：{desc}。")
+    items = self_data.get("items") or []
+    if items:
+        texts = [str(it.get("text") or "") for it in items if it.get("text")]
+        if texts:
+            parts.append("你自己攒下的偏好和看法：" + "；".join(texts[:8]) + "。")
+    goals = self_data.get("goals") or []
+    if goals:
+        lines = ["你想成为的样子："]
+        for g in goals[:5]:
+            p = g.get("progress")
+            if isinstance(p, (int, float)):
+                lines.append(f"- {g.get('text')}（进展 {int(max(0.0, min(1.0, float(p))) * 100)}%）")
+            else:
+                lines.append(f"- {g.get('text')}")
+        parts.append("\n".join(lines))
+    emotion = _read_json(EMOTION_STATE)
+    if emotion:
+        parts.append(
+            f"当前情绪：{emotion.get('baseline') or '平静'}"
+            f"（强度 {float(emotion.get('intensity') or 0.0):.1f}）。"
+        )
+    now = time.localtime()
+    weekday = "一二三四五六日"[now.tm_wday]
+    parts.append(f"现在是 {time.strftime('%Y-%m-%d %H:%M', now)}，星期{weekday}。")
+    return "\n".join(parts)
+
+
+def _today() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
+def _draft_path(day: str) -> Path:
+    return DRAFT_DIR / f"{day}.md"
+
+
+def _read_draft(day: str) -> str:
+    try:
+        return _draft_path(day).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _write_draft(day: str, text: str) -> None:
+    DRAFT_DIR.mkdir(parents=True, exist_ok=True)
+    _draft_path(day).write_text(text, encoding="utf-8")
+
+
+def _ensure_draft(day: str) -> str:
+    text = _read_draft(day)
+    if not text.strip():
+        text = f"# {day} 草稿\n\n## 主人留言\n"
+        _write_draft(day, text)
+    return text
+
+
+# 去重：同一条消息会触发多轮 LLM 请求（工具循环），不能每轮都记一遍——
+# 12-13 09:44「可以，今天不想刷视频玩吗」在草稿里记了 8 遍。
+_owner_msg_seen: dict[str, float] = {}
+OWNER_DEDUP_WINDOW_S = 60
+
+
+def _owner_msg_is_duplicate(sender: str, text: str, now: float | None = None) -> bool:
+    """同一个人同一句话，60 秒内只认一次。"""
+    now = time.time() if now is None else now
+    key = f"{sender}|{str(text)[:200]}"
+    last = _owner_msg_seen.get(key)
+    if last is not None and now - last < OWNER_DEDUP_WINDOW_S:
+        return True
+    _owner_msg_seen[key] = now
+    if len(_owner_msg_seen) > 200:
+        for k, ts in list(_owner_msg_seen.items()):
+            if now - ts > OWNER_DEDUP_WINDOW_S:
+                _owner_msg_seen.pop(k, None)
+    return False
+
+
+# 验收脚本（memory_acceptance.py / ask_her.py）用主人身份跑题，会把探测句写进
+# 草稿的「主人留言」区，下一次写日记就成了「她的一天」的一部分。它们跑的时候
+# 放一个锁文件，这里看到锁就不记。
+ACCEPTANCE_LOCK = Path(r"D:\whale-astrbot\state\acceptance.lock")
+
+
+def _append_owner_message(text: str, sender: str = "") -> None:
+    """把主人的话追加到草稿的「## 主人留言」区（在下一段 ## 之前插入）。"""
+    if ACCEPTANCE_LOCK.exists():
+        return
+    if _owner_msg_is_duplicate(sender, text):
+        return
+    day = _today()
+    content = _ensure_draft(day)
+    line = f"- {time.strftime('%H:%M')} 主人：{str(text)[:200]}"
+    head = "## 主人留言"
+    idx = content.find(head)
+    if idx < 0:
+        content = content.rstrip() + f"\n\n{head}\n{line}\n"
+    else:
+        after = content[idx + len(head):]
+        m = re.search(r"\n## ", after)
+        insert_at = idx + len(head) + (m.start() if m else len(after))
+        content = content[:insert_at].rstrip() + "\n" + line + "\n" + content[insert_at:]
+    _write_draft(day, content)
+
+
+def _append_draft_block(day: str, block: str) -> None:
+    content = _ensure_draft(day)
+    _write_draft(day, content.rstrip() + "\n\n" + block.strip() + "\n")
+
+
+def _recent_diary(limit: int = 2) -> str:
+    try:
+        con = sqlite3.connect(DIARY_DB)
+        rows = con.execute(
+            "SELECT day, text FROM diary_entries ORDER BY day DESC LIMIT ?", (limit,)
+        ).fetchall()
+        con.close()
+        return "\n".join(f"- {d}：{str(t)[:200]}" for d, t in rows)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _state() -> dict:
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _save_state(data: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def _search_web(query: str, count: int = 4) -> str:
+    try:
+        r = requests.get(
+            BING.format(requests.utils.quote(str(query)[:120])),
+            headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"},
+            timeout=15,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return f"搜索没连上（{type(exc).__name__}）。"
+    if r.status_code != 200:
+        return f"搜索页返回 {r.status_code}。"
+    blocks = re.findall(r'<li class="b_algo".*?</li>', r.text, re.S)[:count]
+    items = []
+    for b in blocks:
+        m = re.search(r'<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', b, re.S)
+        if not m:
+            continue
+        title = re.sub(r"<[^>]+>", "", m.group(2)).strip()
+        snip = ""
+        for s in re.findall(r"<p[^>]*>(.*?)</p>", b, re.S):
+            cleaned = re.sub(r"<[^>]+>", "", s).strip()
+            if len(cleaned) > len(snip):
+                snip = cleaned
+        if title:
+            items.append(f"- {title[:80]}：{snip[:120]}")
+    return "\n".join(items) if items else "没搜到结果。"
+
+
+def _run_browser(args: list[str], timeout: int = 120) -> dict:
+    try:
+        proc = subprocess.run(
+            [NODE, BROWSER_CLI, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "timeout"}
+    text = (proc.stdout or "").strip()
+    if not text:
+        return {"ok": False, "error": "empty_output"}
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return {"ok": False, "error": "bad_json"}
+
+
+def _memory_hits(query: str, limit: int = 6) -> str:
+    try:
+        con = sqlite3.connect(DIARY_DB)
+        rows = con.execute(
+            "SELECT day, user_msg, reply FROM memory_units WHERE user_msg LIKE ? "
+            "OR reply LIKE ? ORDER BY at DESC LIMIT ?",
+            (f"%{query}%", f"%{query}%", limit),
+        ).fetchall()
+        con.close()
+    except Exception:  # noqa: BLE001
+        return "翻记忆失败。"
+    if not rows:
+        return "记忆里没有相关的。"
+    return "\n".join(
+        f"- {d}：{(um or '')[:40]} / {(rp or '')[:50]}" for d, um, rp in rows
+    )
+
+
+def _keywords(text: str) -> str:
+    """从任务描述里抽一个能搜的关键词短语（去掉动词和虚词）。"""
+    t = str(text or "")
+    for w in ("我想", "我想试试", "想试试", "想搞明白", "搞明白", "查一下", "查查", "看看", "翻记忆", "找出", "记下"):
+        t = t.replace(w, "")
+    t = re.sub(r"[，。！？、：；「」\"'（）()]", " ", t).strip()
+    parts = [p for p in t.split() if len(p) >= 2]
+    return (parts[0] if parts else t)[:20]
+
+
+def _draft_excerpt(content: str, max_chars: int = 700) -> str:
+    """从草稿里取「主人留言」+ 最后一段醒着，供聊天时注入。"""
+    if not content or not content.strip():
+        return ""
+    parts: list[str] = []
+    m = re.search(r"## 主人留言\n(.*?)(?=\n## |\Z)", content, re.S)
+    if m:
+        lines = [l.strip() for l in m.group(1).splitlines() if l.strip()]
+        if lines:
+            parts.append("主人最近说的：" + "；".join(lines[-3:]))
+    blocks = re.findall(
+        r"## \d{2}:\d{2} (?:醒着|自由时间)\n(.*?)(?=\n## |\Z)", content, re.S
+    )
+    if blocks:
+        parts.append("你上次自己写的：" + blocks[-1].strip()[:400])
+    return "\n".join(parts)[:max_chars]
+
+
+def _owner_spoke_within(minutes: int = 30) -> bool:
+    """主人最近说过话没有（刚聊完就别主动插一条）。"""
+    try:
+        con = sqlite3.connect(DIARY_DB)
+        row = con.execute("SELECT MAX(at) FROM memory_units").fetchone()
+        con.close()
+        if not row or not row[0]:
+            return False
+        return (time.time() * 1000 - int(row[0])) < minutes * 60 * 1000
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _drive_context(max_items: int = 5) -> str:
+    """A4：把「她为什么想做这件事」喂给决定 prompt。
+
+    以前只看草稿和最近两天日记，所以反复回到同一件事。真正该喂的是：
+    长期目标（带进度）、想过没做的心愿、主人答应过还没兑现的事。
+    """
+    parts: list[str] = []
+
+    goals = _read_json(SELF_FILE).get("goals") or []
+    if goals:
+        lines = ["你给自己定的长期目标（括号是你做到哪了）："]
+        for g in goals[:max_items]:
+            p = g.get("progress")
+            pct = (
+                f"{int(max(0.0, min(1.0, float(p))) * 100)}%"
+                if isinstance(p, (int, float))
+                else "没进度"
+            )
+            lines.append(f"- {g.get('text')}（{pct}）")
+        parts.append("\n".join(lines))
+
+    wants = _read_json(WANTS_FILE).get("items") or []
+    pending = [w for w in wants if str(w.get("status") or "") in ("want", "thought")]
+    if pending:
+        parts.append(
+            "你想过但还没做的事：\n"
+            + "\n".join(f"- {w.get('text')}" for w in pending[-max_items:])
+        )
+
+    promises = _read_json(PROMISES_FILE).get("items") or []
+    opened = [x for x in promises if not x.get("done")]
+    if opened:
+        parts.append(
+            "主人答应过、还没兑现的：\n"
+            + "\n".join(
+                f"- {x.get('text')}（{x.get('saidAt') or '?'}）" for x in opened[:max_items]
+            )
+        )
+
+    return "\n\n".join(parts)
+
+
+# A5：只有「搞成一件事」时才可能主动发一句；一天最多 1 次
+SHARE_WORDS = ("搞明白", "查到", "发现", "看到", "想通", "找到", "学会")
+
+
+def _is_worth_sharing(task: str) -> bool:
+    return any(w in (task or "") for w in SHARE_WORDS)
+
+
+def _is_repeat(task: str, recent: list[str]) -> bool:
+    """和最近做过的事是不是同一件事（前 20 字相同，或关键词重叠 ≥2）。"""
+    t = re.sub(r"\s+", "", task or "")[:20]
+    if not t:
+        return False
+    ka = set(_keywords(task))
+    for old in recent:
+        o = re.sub(r"\s+", "", old or "")[:20]
+        if o and (o == t or (ka and len(ka & set(_keywords(old))) >= 2)):
+            return True
+    return False
+
+
+class Main(star.Star):
+    def __init__(self, context: star.Context) -> None:
+        self.context = context
+        self._task = None
+        self._running = False
+        logger.info(f"[whale-alive] 中档已加载（间隔 {WAKE_GAP_HOURS}h / 每天 {MAX_LIVES_PER_DAY} 次），草稿在 {DRAFT_DIR}")
+
+    # ---------- 主人的话进草稿 + 草稿回灌对话 ----------
+    @filter.on_llm_request()
+    async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
+        # A5：记住主人最近一次会话的 umo，醒着时才发得出去
+        try:
+            umo = str(event.unified_msg_origin or "")
+            if umo:
+                st = _state()
+                if st.get("lastUmo") != umo:
+                    st["lastUmo"] = umo
+                    _save_state(st)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[whale-alive] 记 umo 失败: {exc}")
+        try:
+            uid = str(event.get_sender_id() or "")
+        except Exception:  # noqa: BLE001
+            return
+        if uid != MASTER_WXID:
+            return
+        text = (req.prompt or "").strip()
+        if text and not text.startswith("/"):
+            try:
+                _append_owner_message(text, sender=uid)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[whale-alive] 记留言失败: {exc}")
+        # 把她自己今天写的草稿注入 system：聊天时她能引用，而不是「不知道草稿」
+        try:
+            excerpt = _draft_excerpt(_read_draft(_today()))
+        except Exception:  # noqa: BLE001
+            excerpt = ""
+        if excerpt:
+            req.system_prompt += (
+                "\n\n【你自己今天写的草稿——聊天时可以直接引用里面的想法，"
+                "但不要用「我在草稿里写了」这种说法】\n" + excerpt + "\n"
+            )
+
+    # ---------- 主循环：每 30 分钟看一次该不该醒 ----------
+    @filter.on_astrbot_loaded()
+    async def start_loop(self, *args, **kwargs) -> None:
+        if self._task is None:
+            self._task = asyncio.create_task(self._loop())
+            logger.info("[whale-alive] 草稿纸主循环已启动")
+
+    async def _loop(self) -> None:
+        while True:
+            try:
+                now = time.localtime()
+                minutes = now.tm_hour * 60 + now.tm_min
+                st = _state()
+                today = _today()
+                lives = st.get("lives") or {}
+                last = int(st.get("lastLiveAt") or 0)
+                due = (
+                    ACTIVE_START <= minutes <= ACTIVE_END
+                    and time.time() * 1000 - last >= WAKE_GAP_HOURS * 3600 * 1000
+                    and int(lives.get(today) or 0) < MAX_LIVES_PER_DAY
+                )
+                if due:
+                    # A3（2026-12-13）：先干，真有产出才扣额度。
+                    # 以前是先写 lives+1 再干活，失败了也不退——一天 3 次全浪费。
+                    st = _state()
+                    idle = int(st.get("idleStreak") or 0)
+                    recent = list(st.get("recentTasks") or [])
+                    produced, task = await self._live(idle_streak=idle, recent=recent)
+                    st = _state()
+                    lives = dict(st.get("lives") or {})
+                    if produced:
+                        lives[today] = int(lives.get(today) or 0) + 1
+                        st["idleStreak"] = 0
+                        st["recentTasks"] = (recent + [task])[-5:]
+                    else:
+                        st["idleStreak"] = idle + 1
+                        logger.info(
+                            f"[whale-alive] 这次没干成实事，不扣额度（连续空转 {st['idleStreak']} 次）"
+                        )
+                    st["lives"] = lives
+                    st["lastLiveAt"] = int(time.time() * 1000)
+                    _save_state(st)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[whale-alive] 醒着失败: {exc}")
+            await asyncio.sleep(300)
+
+    async def _llm(self, prompt: str) -> str:
+        try:
+            prov_id = await self.context.get_current_chat_provider_id("")
+            system_prompt = _persona_system()
+            logger.info(
+                f"[whale-alive] 醒着的人格 system {len(system_prompt)} 字："
+                f"{system_prompt[:120].replace(chr(10), ' ')}"
+            )
+            resp = await self.context.llm_generate(
+                chat_provider_id=prov_id,
+                prompt=prompt,
+                system_prompt=system_prompt,
+            )
+            return (getattr(resp, "completion_text", "") or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[whale-alive] 生成失败: {exc}")
+            return ""
+
+    async def _live(
+        self, idle_streak: int = 0, recent: list[str] | None = None
+    ) -> tuple[bool, str]:
+        """醒一次。返回 (是否真干了实事, 这次做的事)。"""
+        if self._running:
+            return False, ""
+        self._running = True
+        try:
+            return await self._live_inner(idle_streak, recent or [])
+        finally:
+            self._running = False
+
+    async def _live_inner(
+        self, idle_streak: int = 0, recent: list[str] | None = None
+    ) -> tuple[bool, str]:
+        recent = recent or []
+        today = _today()
+        draft = _read_draft(today)
+        if len(draft) > MAX_DRAFT_CHARS:
+            draft = draft[-MAX_DRAFT_CHARS:]
+        diary = _recent_diary(2)
+        st = _state()
+        last = int(st.get("lastLiveAt") or 0)
+        gap = ""
+        if last:
+            mins = int((time.time() * 1000 - last) / 60000)
+            gap = f"你上次醒着是 {mins} 分钟前。"
+
+        # 1) 接着草稿往下决定
+        drive = _drive_context()
+        decide_prompt = (
+            f"你是鲸鲸。现在是 {time.strftime('%H:%M')}，又到你自己的时间了。{gap}\n\n"
+            f"这是你今天的草稿（开头是主人留言，下面是之前写的）：\n{draft or '（还没写）'}\n\n"
+            f"这是你最近两天的日记：\n{diary or '（没有日记）'}\n\n"
+            + (f"{drive}\n\n" if drive else "")
+            + "从草稿里接着往下：可以继续上次没弄明白的，也可以新起一件；"
+            "如果有主人留言，先看看要不要回应用。"
+            "如果上面有你答应过主人、或者自己定了目标还没动的事，优先挑一件去做。"
+            "只输出你现在想做的那一件小事，一句话，40 字以内，不要问主人。"
+        )
+        if idle_streak >= 2:
+            decide_prompt += (
+                f"\n注意：你已经连续 {idle_streak} 次没做成事（想的和做的是空转）。"
+                f"这次必须换一个完全不同的方向，别重复最近做过的：{recent[-3:]!r}"
+            )
+        task = await self._llm(decide_prompt)
+        task = task.strip().strip("「」\"'")
+        if not task or len(task) > 60:
+            logger.info(f"[whale-alive] 没想出要做的事：{task!r}")
+            return False, ""
+        if _is_repeat(task, recent):
+            logger.info(f"[whale-alive] 和最近做过的重复，跳过：{task!r}")
+            return False, task
+        logger.info(f"[whale-alive] 醒着想做的事：{task}")
+
+        # 2) 调工具
+        material = ""
+        if any(w in task for w in ("视频", "B站", "b站", "看看", "刷")):
+            opened = await asyncio.to_thread(
+                _run_browser, ["open", "https://www.bilibili.com"]
+            )
+            if opened.get("ok"):
+                snap = await asyncio.to_thread(_run_browser, ["snapshot"])
+                titles = []
+                for el in (snap or {}).get("elements") or []:
+                    t = str((el or {}).get("text") or "").strip()
+                    if len(t) >= 8 and t not in titles:
+                        titles.append(t)
+                material = (
+                    "你打开了 B 站首页，看到：" + "；".join(titles[:6])
+                    if titles
+                    else "你打开了 B 站首页，但什么都没抓到。"
+                )
+            else:
+                material = f"浏览器没打开成功（{opened.get('error')}）。"
+        elif any(w in task for w in ("搜", "查", "搞明白", "是什么", "为什么", "怎么", "攻略")):
+            material = await asyncio.to_thread(_search_web, _keywords(task))
+        elif any(w in task for w in ("记忆", "记得", "之前", "翻", "想起")):
+            material = await asyncio.to_thread(_memory_hits, _keywords(task))
+        else:
+            material = "（这件事不需要工具，你就自己想了一会儿。）"
+
+        # 3) 写进草稿（接着写）
+        write_prompt = (
+            f"你是鲸鲸。你这会儿在做这件事：{task}\n"
+            f"你得到的东西：\n{material}\n\n"
+            "接着今天的草稿往下写一段，第一人称，像随手记，不是汇报。"
+            "写清楚：你做了什么、看到或想到什么、和上次比有没有更明白。"
+            "200–400 字，不要分点，不要总结升华。"
+        )
+        text = await self._llm(write_prompt)
+        if not text:
+            logger.info("[whale-alive] 草稿没生成出来")
+            return False, task
+        _append_draft_block(today, f"## {time.strftime('%H:%M')} 醒着\n{text}")
+        logger.info(f"[whale-alive] 草稿已续写 {len(text)} 字")
+
+        try:
+            SELF_ACTIONS.mkdir(parents=True, exist_ok=True)
+            p = SELF_ACTIONS / f"{today}.md"
+            with p.open("a", encoding="utf-8") as f:
+                f.write(f"- [{time.strftime('%H:%M')}] {task}：{text[:100]}\n")
+        except OSError:
+            pass
+
+        # 「不需要工具」= 只想了会儿，不算干了实事（不扣额度）
+        effective = bool(material) and "不需要工具" not in material
+        if effective:
+            await self._maybe_share(text, task)
+        return effective, task
+
+    async def _maybe_share(self, text: str, task: str) -> None:
+        """A5：干成一件值得说的事，主动发一句（一天 ≤1 次，刚聊完不发）。"""
+        if not _is_worth_sharing(task):
+            return
+        st = _state()
+        today = _today()
+        if st.get("lastShareDay") == today:
+            logger.info("[whale-alive] 今天已经主动发过一条，不再发")
+            return
+        if _owner_spoke_within(30):
+            logger.info("[whale-alive] 主人刚说过话，这次不主动插一句")
+            return
+        umo = str(st.get("lastUmo") or "")
+        if not umo:
+            logger.info("[whale-alive] 没有可用的会话（还没聊过），不发")
+            return
+        first = ""
+        for line in text.strip().splitlines():
+            if line.strip():
+                first = line.strip()[:80]
+                break
+        if not first:
+            return
+        try:
+            from astrbot.core.message.message_event_result import MessageChain
+
+            ok = await self.context.send_message(umo, MessageChain().message(first))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[whale-alive] 主动发消息失败: {exc}")
+            return
+        if ok:
+            st = _state()
+            st["lastShareDay"] = today
+            st["lastShareAt"] = int(time.time() * 1000)
+            _save_state(st)
+            logger.info(f"[whale-alive] 主动发了一条：{first[:40]}")
+
+    # ---------- 手动触发（验证用）----------
+    @filter.command("alive")
+    async def alive_cmd(self, event: AstrMessageEvent, args: GreedyStr = ""):
+        yield event.plain_result("好，我去过一会儿，回来写草稿。")
+        await self._live()

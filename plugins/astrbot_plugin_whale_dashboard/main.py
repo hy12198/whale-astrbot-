@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from astrbot.api import logger, star
 from astrbot.api.event import AstrMessageEvent, filter
 
 OUT = Path(r"D:\DeepSeekHarness\memory\today.md")
+ASTRBOT_DB = Path(r"D:\whale-astrbot\AstrBot\data\data_v4.db")
 SELF = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_self\data\persona-self\self.json"
 )
@@ -140,6 +142,26 @@ class Main(star.Star):
             lines.append("## 她怎么看你的")
             lines.append(views)
             lines.append("")
+
+        # 今天烧的 token（成本监控）
+        try:
+            con = sqlite3.connect(ASTRBOT_DB)
+            rows = con.execute(
+                "SELECT token_input_other, token_input_cached, token_output "
+                "FROM chat_request_stats WHERE date(created_at)=date('now','localtime')"
+            ).fetchall()
+            con.close()
+            if rows:
+                inp = sum(int(r[0] or 0) for r in rows)
+                cached = sum(int(r[1] or 0) for r in rows)
+                out = sum(int(r[2] or 0) for r in rows)
+                lines.append("## 今天烧的 token")
+                lines.append(
+                    f"- 请求 {len(rows)} 次 | 输入 {inp:,}（缓存命中 {cached:,}）| 输出 {out:,}"
+                )
+                lines.append("")
+        except Exception:  # noqa: BLE001
+            pass
 
         return "\n".join(lines)
 

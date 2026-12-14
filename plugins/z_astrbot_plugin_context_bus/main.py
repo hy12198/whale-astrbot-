@@ -22,6 +22,9 @@ MAX_CHARS = 14000
 # 这些块对微信/WebChat 对话没用，直接整块删掉
 DROP_BLOCKS = (
     "<genui_instructions>",
+    # 2026-12-13 任务书 C1：3382 字的 Word/PDF/Excel/Skill 技能说明。
+    # 她在微信里聊天，一辈子用不上；这堆字比所有记忆块加起来还多。
+    "<skills_instructions>",
     "<html-genui>",
 )
 MEMORY_HEADS = (
@@ -32,6 +35,13 @@ MEMORY_HEADS = (
     "【最近看的",
     "【梗百科",
     "【你刚刷到的",
+    # 2026-12-13：这几个新块以前不在名单里，超预算时不会被优先压缩
+    "【B站值班记忆",
+    "【自己想做的事",
+    "【草稿",
+    "【心愿",
+    "【今天烧的",
+    "【今天的事",
 )
 KEEP_HEADS = (
     "<safety_instructions>",
@@ -42,6 +52,9 @@ KEEP_HEADS = (
     "【表情包】",
     "【硬性要求】",
 )
+
+# 句末标点：截断只落在这些字符之后，不切在句子中间
+_SENTENCE_END = "。！？…!?；;\n"
 
 
 def _dedupe(paras: list[str]) -> tuple[list[str], int]:
@@ -59,22 +72,53 @@ def _dedupe(paras: list[str]) -> tuple[list[str], int]:
     return out, removed
 
 
+def _is_memory(p: str) -> bool:
+    return any(p.startswith(h) or h in p[:40] for h in MEMORY_HEADS)
+
+
+def _cut_at_boundary(text: str, keep: int, lookback: int = 160) -> str:
+    """保留前 keep 字，但截断点落在句子/段落边界上。
+
+    以前是 `p[:len(p)-cut]`——任意字符位置，模型拿到的是半句话
+    （「你今天下班……」），读起来像被掐断，还容易答偏。
+    """
+    if keep >= len(text):
+        return text
+    if keep <= 0:
+        return ""
+    head = text[:keep]
+    floor = max(0, keep - lookback)
+    for i in range(len(head) - 1, floor - 1, -1):
+        if head[i] in _SENTENCE_END:
+            return head[: i + 1].rstrip()
+    nl = head.rfind("\n")
+    if nl > 0:
+        return head[:nl].rstrip()
+    return head
+
+
 def _trim_memory(paras: list[str], budget: int) -> list[str]:
-    """超预算时，从记忆类段落开始按比例截短。"""
+    """超预算时压缩记忆类段落：先整段丢，再按句子边界截短。"""
     total = sum(len(p) for p in paras)
     if total <= budget:
         return paras
     excess = total - budget
     out = list(paras)
-    # 从后往前删记忆类段落（越靠后优先级越低）
+    # 从后往前处理（越靠后优先级越低）
     for i in range(len(out) - 1, -1, -1):
         if excess <= 0:
             break
         p = out[i]
-        if any(p.startswith(h) or h in p[:40] for h in MEMORY_HEADS):
-            cut = min(len(p), excess + 120)
-            out[i] = p[: max(0, len(p) - cut)] + "\n…（记忆过长，已截断）"
-            excess -= cut
+        if not _is_memory(p):
+            continue
+        # 整段丢掉的代价比切一半小：留出 200 字容差
+        if len(p) <= excess + 200:
+            out[i] = ""
+            excess -= len(p)
+            continue
+        keep = len(p) - excess - 40  # 留出提示行的空间
+        out[i] = _cut_at_boundary(p, keep) + "\n…（记忆过长，已截断）"
+        excess = 0
     return out
 
 

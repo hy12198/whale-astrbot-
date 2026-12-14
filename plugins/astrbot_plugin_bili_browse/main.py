@@ -4,8 +4,8 @@
 打开首页 → 收视频 → 记下来 → 聊天时能自然带一句。
 
 复用旧家资产（只读）：
-  D:\\whale-girl\\runtime\\node.exe
-  D:\\whale-girl\\data\\cli-anything\\browser-cli.js
+  D:\\whale-astrbot\\runtime\\node.exe
+  D:\\whale-astrbot\\runtime\\cli-anything\\browser-cli.js
 """
 
 from __future__ import annotations

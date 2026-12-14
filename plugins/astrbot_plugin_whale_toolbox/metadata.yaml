@@ -1,0 +1,12 @@
+name: astrbot_plugin_whale_toolbox
+author: local
+version: "0.1.0"
+desc: |
+  她自己造工具：make_tool 写代码 → 静态检查 → 自测 → 登记 → 以后 use_tool 直接用。
+  跑在子进程 + 审计钩子沙箱里，超时 30s、禁内网、禁敏感文件。
+display_name: 她的工具箱
+short_desc: 造工具 / 用工具 / 禁坏工具
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

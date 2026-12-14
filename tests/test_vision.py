@@ -64,19 +64,22 @@ class VisionTest(unittest.TestCase):
         h.api_vision()
         self.assertEqual(h.sent[0]["text"], "")
 
-    def test_no_key_returns_empty(self):
+    def test_no_provider_returns_hint(self):
+        """没有能看图的模型时，要明说「我看不了」，不能装作识别过。"""
         h = FakeHandler({"image": "abc", "mime": "image/png"})
-        with patch.object(relay, "_vision_key", return_value=""):
+        with patch.object(relay, "_vision_resolve", return_value=("", "", "")):
             h.api_vision()
-        self.assertEqual(h.sent[0]["text"], "")
+        self.assertIn("没有能看图的模型", h.sent[0]["text"])
+        self.assertEqual(h.sent[0].get("reason"), "no_vision_provider")
 
     def test_success_returns_text(self):
         resp = MagicMock()
+        resp.status_code = 200
         resp.json.return_value = {
             "choices": [{"message": {"content": "一只橘猫趴在键盘上"}}]
         }
         h = FakeHandler({"image": "abc", "mime": "image/png", "prompt": "看图"})
-        with patch.object(relay, "_vision_key", return_value="sk-x"), patch.object(
+        with patch.object(relay, "_vision_resolve", return_value=("https://x/v1", "vm", "sk-x")), patch.object(
             relay.requests, "post", return_value=resp
         ):
             h.api_vision()
@@ -85,8 +88,55 @@ class VisionTest(unittest.TestCase):
     def test_api_error_returns_empty(self):
         """接口报错也不能崩，返回空串让桥接当没识别出来。"""
         h = FakeHandler({"image": "abc"})
-        with patch.object(relay, "_vision_key", return_value="sk-x"), patch.object(
+        with patch.object(relay, "_vision_resolve", return_value=("https://x/v1", "vm", "sk-x")), patch.object(
             relay.requests, "post", side_effect=RuntimeError("网络炸了")
+        ):
+            h.api_vision()
+        self.assertEqual(h.sent[0]["text"], "")
+
+    def test_response_without_choices_does_not_raise(self):
+        """审计 P0-3：视觉服务返回错误结构时，不能 KeyError 吞掉原因。"""
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"error": {"message": "model not found"}}
+        h = FakeHandler({"image": "abc", "mime": "image/png"})
+        with patch.object(relay, "_vision_resolve", return_value=("https://x/v1", "vm", "sk-x")), patch.object(
+            relay.requests, "post", return_value=resp
+        ):
+            h.api_vision()  # 不抛异常
+        self.assertEqual(h.sent[0]["text"], "")
+
+    def test_http_500_returns_empty(self):
+        resp = MagicMock()
+        resp.status_code = 500
+        resp.text = '{"error":"boom"'
+        resp.json.side_effect = ValueError("not json")
+        h = FakeHandler({"image": "abc"})
+        with patch.object(relay, "_vision_resolve", return_value=("https://x/v1", "vm", "sk-x")), patch.object(
+            relay.requests, "post", return_value=resp
+        ):
+            h.api_vision()
+        self.assertEqual(h.sent[0]["text"], "")
+
+    def test_non_json_response_returns_empty(self):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = "<html>502 Bad Gateway</html>"
+        resp.json.side_effect = ValueError("not json")
+        h = FakeHandler({"image": "abc"})
+        with patch.object(relay, "_vision_resolve", return_value=("https://x/v1", "vm", "sk-x")), patch.object(
+            relay.requests, "post", return_value=resp
+        ):
+            h.api_vision()
+        self.assertEqual(h.sent[0]["text"], "")
+
+    def test_empty_content_returns_empty(self):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"choices": [{"message": {"content": None}}]}
+        h = FakeHandler({"image": "abc"})
+        with patch.object(relay, "_vision_resolve", return_value=("https://x/v1", "vm", "sk-x")), patch.object(
+            relay.requests, "post", return_value=resp
         ):
             h.api_vision()
         self.assertEqual(h.sent[0]["text"], "")
@@ -97,12 +147,20 @@ class VisionKeyTest(unittest.TestCase):
         """从 AstrBot 配置里挑支持 image 的 provider 的 key。"""
         cfg = {
             "provider": [
-                {"provider_source_id": "text-only", "modalities": ["text"]},
-                {"provider_source_id": "vision-one", "modalities": ["text", "image"]},
+                {"provider_source_id": "text-only", "modalities": ["text"], "model": "t"},
+                {
+                    "provider_source_id": "vision-one",
+                    "modalities": ["text", "image"],
+                    "model": "vl-1",
+                },
             ],
             "provider_sources": [
-                {"id": "text-only", "key": ["sk-text"]},
-                {"id": "vision-one", "key": ["sk-vision"]},
+                {"id": "text-only", "key": ["sk-text"], "api_base": "https://t/v1"},
+                {
+                    "id": "vision-one",
+                    "key": ["sk-vision"],
+                    "api_base": "https://vl.example/v1",
+                },
             ],
         }
         import json
@@ -113,8 +171,11 @@ class VisionKeyTest(unittest.TestCase):
         ) as f:
             json.dump(cfg, f)
             path = f.name
-        with patch.object(relay, "ASTRBOT_CFG", path):
-            self.assertEqual(relay._vision_key(), "sk-vision")
+        with patch.object(relay, "ASTRBOT_CFG", Path(path)):
+            base, model, key = relay._vision_resolve()
+        self.assertEqual(key, "sk-vision")
+        self.assertEqual(model, "vl-1")
+        self.assertEqual(base, "https://vl.example/v1")
 
 
 if __name__ == "__main__":

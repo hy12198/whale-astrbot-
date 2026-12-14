@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -27,9 +28,13 @@ from astrbot.core.star.filter.command import GreedyStr
 DATA_DIR = Path(__file__).parent / "data"
 WANTS_FILE = DATA_DIR / "wants.json"
 DIARY_ARCHIVE = Path(r"D:\DeepSeekHarness\memory\日记")
+DIARY_DB = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_diary\data\memory.db"
+)
 
-NODE = r"D:\whale-girl\runtime\node.exe"
-BROWSER_CLI = r"D:\whale-girl\data\cli-anything\browser-cli.js"
+# 运行时走新家（旧家退役中，别再指回去）
+NODE = r"D:\whale-astrbot\runtime\node.exe"
+BROWSER_CLI = r"D:\whale-astrbot\runtime\cli-anything\browser-cli.js"
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124 Safari/537.36"
@@ -147,6 +152,13 @@ class Main(star.Star):
     @filter.command("wants")
     async def wants_cmd(self, event: AstrMessageEvent, args: GreedyStr = ""):
         arg = str(args or "").strip()
+        if arg == "seed":
+            item = await self._generate_wish()
+            if item:
+                yield event.plain_result(f"自己长出一个心愿：{item.get('text')}")
+            else:
+                yield event.plain_result("这次没长出来（最近没有日记素材，或者生成的不合适）。")
+            return
         if arg == "do":
             before = len([i for i in (self.data.get("items") or []) if i.get("status") == "want"])
             await self._do_one()
@@ -223,7 +235,8 @@ class Main(star.Star):
         logger.info(f"[whale-wants] 记下心愿：{text}")
         return f"记下了：{text}"
 
-    # ---------- 定时：每天 15:00 去做一件 ----------    @filter.on_astrbot_loaded()
+    # ---------- 定时：每天 15:00 去做一件 ----------
+    @filter.on_astrbot_loaded()
     async def start_loop(self, *args, **kwargs) -> None:
         if self._task is None:
             self._task = asyncio.create_task(self._loop())
@@ -234,9 +247,11 @@ class Main(star.Star):
             try:
                 now = time.localtime()
                 today = time.strftime("%Y-%m-%d")
-                # 记录“今天做过没有”，不靠分钟窗口——否则 15:00 和 15:05 会各跑一次
-                if now.tm_hour == DO_HOUR and self._last_day != today:
-                    self._last_day = today
+                # 「今天做过没有」写进 wants.json（以前放内存 _last_day，
+                # AstrBot 每次重启都会在 15 点重跑一次）
+                if now.tm_hour == DO_HOUR and self.data.get("lastDoDay") != today:
+                    self.data["lastDoDay"] = today
+                    _save(self.data)
                     await self._do_one()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[whale-wants] 自主执行失败: {exc}")
@@ -251,9 +266,72 @@ class Main(star.Star):
         finally:
             self._running = False
 
+    async def _generate_wish(self) -> dict | None:
+        """心愿单空了，就从最近两天的日记里长出一件「想搞明白/想试试」的小事。"""
+        material = ""
+        try:
+            con = sqlite3.connect(DIARY_DB)
+            rows = con.execute(
+                "SELECT day, text FROM diary_entries ORDER BY day DESC LIMIT 2"
+            ).fetchall()
+            con.close()
+            material = "\n".join(f"- {d}：{str(t)[:180]}" for d, t in rows)
+        except Exception:  # noqa: BLE001
+            pass
+        if not material:
+            try:
+                for p in sorted(
+                    DIARY_ARCHIVE.glob("self-actions/*.md"), reverse=True
+                )[:2]:
+                    material += p.read_text(encoding="utf-8", errors="replace")[:300]
+            except Exception:  # noqa: BLE001
+                pass
+        if not material:
+            return None
+        prompt = (
+            "你就是鲸鲸。下面是最近两天的日记。\n"
+            f"{material}\n\n"
+            "从里面挑一件你还没弄明白、或还想试试的小事，写成一句 40 字以内的"
+            "「我想搞明白…」或「我想试试…」。要求：具体、能在网上查一查或看视频就能做；"
+            "不要写抽象目标。只输出这一句，不要解释。"
+        )
+        try:
+            prov_id = await self.context.get_current_chat_provider_id("")
+            resp = await self.context.llm_generate(
+                chat_provider_id=prov_id, prompt=prompt
+            )
+            text = (getattr(resp, "completion_text", "") or "").strip().strip("「」\"'")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[whale-wants] 生心愿失败: {exc}")
+            return None
+        if len(text) < 6 or len(text) > 60:
+            return None
+        items = self.data.setdefault("items", [])
+        if any(i.get("text") == text for i in items):
+            return None
+        item = {
+            "id": f"w_{int(time.time())}",
+            "text": text[:80],
+            "status": "want",
+            "createdAt": int(time.time() * 1000),
+            "result": "",
+            "selfSeeded": True,
+        }
+        items.append(item)
+        _save(self.data)
+        logger.info(f"[whale-wants] 自己长出一个心愿：{text}")
+        return item
+
     async def _do_one_inner(self) -> None:
         items = self.data.get("items") or []
-        todo = [i for i in items if i.get("status") in ("want", "thought")]
+        # 只挑「真能去做」的 want；thought 是「想了但现有工具做不了」，
+        # 反复重想没有意义，别再占位。
+        todo = [i for i in items if i.get("status") == "want"]
+        if not todo:
+            # 心愿单空了就自己长一个——不然「自主」只能等主人说「我想…」，永远停摆
+            seeded = await self._generate_wish()
+            if seeded:
+                todo = [seeded]
         if not todo:
             return
         item = todo[0]

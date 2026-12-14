@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import re
+import sqlite3
 import time
 from pathlib import Path
 
@@ -22,10 +23,27 @@ from astrbot.api.provider import ProviderRequest
 
 ARCHIVE = Path(r"D:\DeepSeekHarness\memory")
 BUDGET = 1600
+# 分段预算（任务书 C2）：以前固定段先把预算吃满，检索段只剩几十字被整块丢弃，
+# 于是「我一周喝几次咖啡」和「测试」注入的内容一模一样。现在检索命中优先。
+SEARCH_BUDGET = 600  # 检索命中保底
+CARD_BUDGET = 300  # 记忆卡
+SELF_DIARY_BUDGET = 400  # 她自己写的日记（只取 1 篇）
+RECENT_BUDGET = 300  # 最近日记
+BILI_BUDGET = 200  # B站日报
 RECENT_DAYS = 2
 SEARCH_DAYS = 60
 BILI_DAYS = 1
 DIARY_DAYS = 2
+
+INTRO = (
+    "下面是你自己经历过的事，不是别人给的资料，是你在微信里真实说过、听过、记下的。"
+    "回答主人时直接用这些经历，语气自然；只有真的没有记录时才说不记得，别编。"
+)
+
+# P4-2 实体表（scripts/build_entities.py 建在 memory.db 里）
+ENTITY_DB = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_diary\data\memory.db"
+)
 
 # 记忆重排方式：
 #   "rule" = 纯规则（0 额外 AI 请求，快、确定）
@@ -82,6 +100,44 @@ def score_text(text: str, query_grams: set[str]) -> float:
     return len(query_grams & tg) / len(query_grams)
 
 
+def _entity_block(query: str, limit: int = 3) -> str:
+    """P4-2：query 点到已知实体时，把它的别名和关系带出来。
+
+    「大肥鱼是谁」这类题，检索命中往往不如实体表直接。
+    表由 `scripts/build_entities.py` 建（幂等，可重跑）；表不在就安静跳过。
+    """
+    if not query or not ENTITY_DB.exists():
+        return ""
+    try:
+        con = sqlite3.connect(f"file:{ENTITY_DB}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        rows = con.execute("SELECT * FROM entities").fetchall()
+        hits = [
+            r for r in rows
+            if query in str(r["name"]) or any(
+                alias and alias in query for alias in str(r["aliases"] or "").split(",")
+            )
+        ][:limit]
+        if not hits:
+            con.close()
+            return ""
+        out = ["【你认识的（实体）】"]
+        for h in hits:
+            rels = con.execute(
+                "SELECT dst, kind FROM relations WHERE src=? LIMIT 5", (h["name"],)
+            ).fetchall()
+            rel_txt = "、".join(f"{r['dst']}" for r in rels)
+            out.append(
+                f"- {h['name']}（又叫 {h['aliases']}）：提过 {h['mentions']} 次，"
+                f"最后一次 {h['last_seen']}"
+                + (f"；和 {rel_txt} 一起出现" if rel_txt else "")
+            )
+        con.close()
+        return "\n".join(out)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 class Main(star.Star):
     def __init__(self, context: star.Context) -> None:
         self.context = context
@@ -111,7 +167,9 @@ class Main(star.Star):
             hit_bonus = min(overlap / 5.0, 1.0)
             # 太长的记忆可能把重点截掉
             length_penalty = 1.0 if len(text) <= 100 else 0.95
-            final = (score * 0.7 + hit_bonus * 0.3) * length_penalty
+            # 2026-12-13：关键词语权重从 0.3 提到 0.45。三要素分（情绪/重要性）
+            # 会把「下星期要转夜班」这种平淡但关键的句子压下去，导致答不出排班。
+            final = (score * 0.55 + hit_bonus * 0.45) * length_penalty
             scored.append((final, text))
         scored.sort(key=lambda x: x[0], reverse=True)
 
@@ -432,20 +490,25 @@ class Main(star.Star):
         # 2 关键词检索（回答具体问题的关键）
         # 3 最近日记（上下文兜底）
         # 4 B站日报
-        sections: list[tuple[int, str]] = []
+        # 各段文本先各自算好，最后按分段预算分配（任务书 C2）
+        # 优先级：检索命中 → 记忆卡 → 自写日记 → 最近日记 → B站
+        card_text = ""
+        self_diary_text = ""
+        search_text = ""
+        recent_text = ""
+        bili_text = ""
 
         card = self._read(ARCHIVE / "记忆卡.md")
         if card:
-            sections.append((1, "【长期档案·记忆卡】\n" + card.strip()[:500]))
+            card_text = "【长期档案·记忆卡】\n" + card.strip()
 
         # 她自己写的日记（与微信日记并列，是她给自己讲的故事）
-        for path in self._days("日记", ".md")[:DIARY_DAYS]:
+        # 只取 1 篇：以前 2 篇 ×500 字把 1600 预算吃干，检索段被挤到 0。
+        for path in self._days("日记", ".md")[:1]:
             text = self._read(path)
             if text:
-                body = text.strip()
-                if len(body) > 500:
-                    body = body[:500] + "…"
-                sections.append((1, f"【{path.stem} 你自己写的日记】\n{body}"))
+                self_diary_text = f"【{path.stem} 你自己写的日记】\n{text.strip()}"
+                break
 
         # 三要素检索：relevance（2-gram）+ importance（规则打分）+ recency（遗忘曲线）
         qgrams = grams(query)
@@ -484,16 +547,19 @@ class Main(star.Star):
                     f"用时={time.time() - _t0:.3f}s"
                 )
                 lines = [f"- {h[1][:140]}" for h in picked]
-                sections.append((2, "【相关旧事（三要素+重排）】\n" + "\n".join(lines)))
+                search_text = "【相关旧事（三要素+重排）】\n" + "\n".join(lines)
+
+        # P4-2：query 点到已知实体时，把它的关系一并带出来（「大肥鱼是谁」这种题）
+        ent_text = _entity_block(query)
+        if ent_text:
+            search_text = (search_text + "\n\n" + ent_text) if search_text else ent_text
 
         # 最近 N 天日记
         for path in self._days("微信日记", ".md")[:RECENT_DAYS]:
             text = self._read(path)
             if text:
-                body = text.strip()
-                if len(body) > 700:
-                    body = body[:700] + "…"
-                sections.append((3, f"【{path.stem} 日记】\n{body}"))
+                part = f"【{path.stem} 日记】\n{text.strip()}"
+                recent_text = part if not recent_text else recent_text + "\n\n" + part
 
         # B站日报：只取标题
         for path in self._days("B站日报", ".md")[:BILI_DAYS]:
@@ -501,24 +567,33 @@ class Main(star.Star):
             titles = re.findall(r"\*\*标题\*\*：(.*)", text)
             if titles:
                 picked = [t.strip()[:50] for t in titles[:5]]
-                sections.append(
-                    (4, f"【{path.stem} 刷到的】\n" + "；".join(picked))
-                )
+                bili_text = f"【{path.stem} 刷到的】\n" + "；".join(picked)
 
-        sections.sort(key=lambda x: x[0])
-        out: list[str] = [
-            "下面是你自己经历过的事，不是别人给的资料，是你在微信里真实说过、听过、记下的。"
-            "回答主人时直接用这些经历，语气自然；只有真的没有记录时才说不记得，别编。"
-        ]
-        used = 0
-        for _, text in sections:
-            if used + len(text) > BUDGET:
-                remain = BUDGET - used
-                if remain > 80:
-                    out.append(text[:remain] + "…")
-                break
-            out.append(text)
-            used += len(text)
+        # ---------- 拼装：分段预算，检索命中优先 ----------
+        out: list[str] = [INTRO]
+        used = len(INTRO) + 2  # 预留第一个 "\n\n"
+        for name, text, cap in (
+            ("检索命中", search_text, SEARCH_BUDGET),
+            ("记忆卡", card_text, CARD_BUDGET),
+            ("自写日记", self_diary_text, SELF_DIARY_BUDGET),
+            ("最近日记", recent_text, RECENT_BUDGET),
+            ("B站日报", bili_text, BILI_BUDGET),
+        ):
+            if not text:
+                continue
+            room = BUDGET - used - 2  # 扣掉 "\n\n" 分隔符
+            if room <= 0:
+                logger.info(f"[xingxi] 丢弃 {name}：预算已满 {used}/{BUDGET}")
+                continue
+            piece = text[: min(cap, room)]
+            if len(piece) < 80:
+                logger.info(f"[xingxi] 丢弃 {name}：只剩 {room} 字 < 80 阈值")
+                continue
+            if len(piece) < len(text):
+                piece = piece.rstrip() + "…"
+            out.append(piece)
+            used += len(piece) + 2
+        logger.info(f"[xingxi] 分段预算 {used}/{BUDGET}，检索段 {len(search_text)} 字")
         return "\n\n".join(out)
 
     @filter.command("xingxi")

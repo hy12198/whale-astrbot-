@@ -32,6 +32,14 @@ COPY_DIRS = [
     (Path(r"D:\DeepSeekHarness\memory"), "xingxi"),
 ]
 
+# 2026-12-13（任务书 D6）：以前备份不含 AstrBot 配置和各插件 data，
+# 换机器 / 恢复演练时插件状态全丢。注意 `backup/` 已在 .gitignore 里，
+# 这份 cmd_config.json 里带 key，不会被提交。
+SINGLE_FILES = [
+    (ROOT / "AstrBot" / "data" / "cmd_config.json", "cmd_config.json"),
+]
+PLUGIN_DATA_ROOT = ROOT / "AstrBot" / "data" / "plugins"
+
 
 def backup_sqlite(src: Path, dst: Path) -> bool:
     if not src.exists():
@@ -72,6 +80,35 @@ def main() -> None:
             print(f"  OK {name}/")
         except OSError as exc:
             print(f"  ERR {name}/: {exc}")
+
+    # AstrBot 配置 + 各插件 data（D6）
+    for src, name in SINGLE_FILES:
+        if not src.is_file():
+            continue
+        try:
+            dst = target / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            ok += 1
+            print(f"  OK {name}")
+        except OSError as exc:
+            print(f"  ERR {name}: {exc}")
+
+    if PLUGIN_DATA_ROOT.is_dir():
+        for plugin_dir in sorted(PLUGIN_DATA_ROOT.iterdir()):
+            data_dir = plugin_dir / "data"
+            if not data_dir.is_dir():
+                continue
+            try:
+                shutil.copytree(
+                    data_dir,
+                    target / "plugins" / plugin_dir.name,
+                    dirs_exist_ok=True,
+                    symlinks=False,
+                )
+                ok += 1
+            except OSError as exc:
+                print(f"  ERR plugins/{plugin_dir.name}: {exc}")
 
     # 清理旧备份
     keep = {time.strftime("%Y%m%d", time.localtime(time.time() - i * 86400)) for i in range(KEEP_DAYS)}

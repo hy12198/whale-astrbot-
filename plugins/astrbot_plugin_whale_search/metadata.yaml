@@ -1,0 +1,12 @@
+name: astrbot_plugin_whale_search
+author: local
+version: "0.1.0"
+desc: |
+  鲸鲸的搜索工具：免浏览器抓 Bing 结果 + 读网页正文。
+  她有 web_search / web_read 两个工具，遇到不懂的先搜、搜完读正文。
+display_name: 鲸鲸搜索
+short_desc: 会自己上网查资料了
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

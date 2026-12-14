@@ -1,0 +1,12 @@
+name: astrbot_plugin_whale_alive
+author: local
+version: "0.1.0"
+desc: |
+  鲸鲸的「醒着时间」（轻档）：每天一次自由时间。
+  读草稿和日记 → 她自己决定想做什么 → 插件替她调工具 → 她把过程写进草稿。
+  依据抖音《如何让你的AI变成人 第十一期：真正的主动响应》。
+display_name: 鲸鲸醒着时间
+short_desc: 给她一段自己的时间
+support_platforms:
+  - webchat
+astrbot_version: ">=4.22.0"

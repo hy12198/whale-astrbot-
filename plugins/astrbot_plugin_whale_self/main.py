@@ -34,8 +34,12 @@ DIARY_DB = Path(
 EMOTION_STATE = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_emotion\data\emotion-state.json"
 )
-OLD_SELF = Path(r"D:\whale-girl\data\persona-self\self.json")
 CARE_POLICY_FILE = Path(r"D:\whale-astrbot\care_policy.json")
+
+# B1/B2（2026-12-13 任务书）：她提的修改先落 pending，主人 approve 才生效。
+PATCH_PENDING = DATA_DIR / "patches" / "pending"
+PATCH_APPLIED = DATA_DIR / "patches" / "applied"
+KEEP_APPLIED = 30
 
 
 def _parse_window(raw: str):
@@ -91,46 +95,20 @@ def _write(path: Path, data) -> None:
 
 
 def _default_self() -> dict:
+    """首次运行的基础自我模型。
+
+    2026-12-13：原来这里会从旧家 `D:\\whale-girl\\data\\persona-self\\self.json`
+    迁 items。新家 self.json 早就有了（08:29），迁移分支实际从不触发，
+    只留下一根指向旧家的硬编码。旧家已退役，直接删。
+    """
     now = int(time.time() * 1000)
-    items: list[dict] = []
-    # 首次运行：从旧家 self.json 迁 items
-    old = _read(OLD_SELF, {})
-    if isinstance(old, dict):
-        for key in ("style", "preferences", "opinions", "openQuestions"):
-            raw = old.get(key)
-            texts: list[str] = []
-            if isinstance(raw, dict):
-                # 旧家 style 是 {tone, habits:[...]}
-                if key == "style":
-                    texts += [str(x) for x in (raw.get("habits") or [])]
-                else:
-                    texts += [str(v) for v in raw.values() if isinstance(v, str)]
-            elif isinstance(raw, list):
-                for item in raw:
-                    if isinstance(item, str):
-                        texts.append(item)
-                    elif isinstance(item, dict):
-                        texts.append(
-                            str(item.get("text") or item.get("value") or "")
-                        )
-            for text in texts:
-                text = text.strip()
-                if text:
-                    items.append(
-                        {
-                            "id": f"mig_{len(items):02d}",
-                            "key": key,
-                            "text": text[:MAX_TEXT],
-                            "since": now,
-                        }
-                    )
     return {
         "version": 1,
         "updatedAt": now,
         "lastReflectAt": 0,
         "traits": dict(INITIAL_TRAITS),
         "traitChangedAt": {},
-        "items": items[:MAX_ITEMS],
+        "items": [],
         "goals": [],
         "changes": [],
     }
@@ -149,6 +127,54 @@ def _trait_word(name: str, v: float) -> str:
     if v >= 0.4:
         return f"有点{name}"
     return f"偶尔有点{name}"
+
+
+def _is_master(event) -> bool:
+    """工具/命令是不是主人发的（patch 通道只对主人开）。"""
+    try:
+        return str(event.get_sender_id() or "") == "wxid_c5jpthmgpy6222"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _patch_id() -> str:
+    return "p_" + time.strftime("%Y%m%d_%H%M%S")
+
+
+def _write_patch(patch: dict) -> Path:
+    PATCH_PENDING.mkdir(parents=True, exist_ok=True)
+    path = PATCH_PENDING / f"{patch['id']}.json"
+    _write(path, patch)
+    return path
+
+
+def _list_patches() -> list[dict]:
+    if not PATCH_PENDING.exists():
+        return []
+    out: list[dict] = []
+    for f in sorted(PATCH_PENDING.glob("*.json")):
+        d = _read(f, None)
+        if isinstance(d, dict) and d.get("id"):
+            out.append(d)
+    return out
+
+
+def _find_patch(pid: str) -> dict | None:
+    for p in _list_patches():
+        if p.get("id") == pid:
+            return p
+    return None
+
+
+def _prune_applied(keep: int = KEEP_APPLIED) -> None:
+    if not PATCH_APPLIED.exists():
+        return
+    files = sorted(PATCH_APPLIED.glob("*.json"))
+    for f in files[:-keep]:
+        try:
+            f.unlink()
+        except OSError:
+            pass
 
 
 class Main(star.Star):
@@ -242,7 +268,13 @@ class Main(star.Star):
         goals = self.self_data.get("goals") or []
         if goals:
             lines.append("【你想成为的样子】")
-            lines += [f"- {g.get('text')}" for g in goals[:5]]
+            for g in goals[:5]:
+                p = g.get("progress")
+                if isinstance(p, (int, float)):
+                    pct = int(max(0.0, min(1.0, float(p))) * 100)
+                    lines.append(f"- {g.get('text')}（进展 {pct}%）")
+                else:
+                    lines.append(f"- {g.get('text')}")
         else:
             lines.append(
                 "【目标】你还没有给自己定过长期目标。\n"
@@ -341,8 +373,11 @@ class Main(star.Star):
             "maxPerDay 最多 3，时段不能覆盖 00:00-07:00。\n\n"
             "最多输出一条变化，严格 JSON：\n"
             '{"action":"add|update|remove","key":"preferences|opinions|style|openQuestions|traits|care|goal",'
-            '"text":"不超过80字","traitName":"仅traits时填","traitDelta":0.1}\n'
-            "没有值得改的就输出 {}。"
+            '"text":"不超过80字","traitName":"仅traits时填","traitDelta":0.1,'
+            '"goalsProgress":[{"text":"目标原文","progress":60}]}\n'
+            "goalsProgress 是给上面「你想成为的样子」里每个目标估的进展（0-100），"
+            "可以单独给、不影响上面那条变化；没有目标就省略。\n"
+            "都没有就输出 {}。"
         )
         try:
             umo = ""
@@ -362,6 +397,29 @@ class Main(star.Star):
         except json.JSONDecodeError:
             return
         ok, note = self._apply_change(change)
+        # 目标进展：单独处理，不依赖上面那条变化成不成功
+        gp = change.get("goalsProgress")
+        if isinstance(gp, list):
+            goals = self.self_data.get("goals") or []
+            moved = 0
+            for item in gp:
+                if not isinstance(item, dict):
+                    continue
+                t = str(item.get("text") or "").strip()
+                try:
+                    p = float(item.get("progress"))
+                except (TypeError, ValueError):
+                    continue
+                for g in goals:
+                    if str(g.get("text") or "").strip() == t:
+                        g["progress"] = max(0.0, min(1.0, p / 100.0))
+                        g["lastMovedAt"] = int(time.time() * 1000)
+                        moved += 1
+                        break
+            if moved:
+                _write(SELF_FILE, self.self_data)
+                self._log(f"{reason}: 目标进展更新 {moved} 条")
+                logger.info(f"[whale-self] 目标进展更新 {moved} 条")
         if ok:
             # 只有定时/高情绪触发的自省才更新 lastReflectAt；
             # 手动 /self reflect 不该占掉 48 小时窗口，否则定时自省会被跳过。
@@ -406,7 +464,14 @@ class Main(star.Star):
                 return False, "已经有这个目标了"
             if len(goals) >= 5:
                 return False, "目标最多 5 个"
-            goals.append({"text": text, "since": int(time.time() * 1000)})
+            goals.append(
+            {
+                "text": text,
+                "since": int(time.time() * 1000),
+                "progress": 0.0,
+                "lastMovedAt": int(time.time() * 1000),
+            }
+        )
             self._save()
             return True, f"给自己定了个目标：{text}"
 
@@ -518,11 +583,159 @@ class Main(star.Star):
         )
         return note if ok else f"没定成：{note}"
 
-    @filter.command("self")
-    async def self_cmd(
-        self, event: AstrMessageEvent, args: str = "", extra: str = ""
+    async def _patch_cmd(self, event: AstrMessageEvent, arg: str):
+        """B1/B2：/self patch list|show|apply|reject|rollback。"""
+        parts = arg.split()
+        sub = parts[1] if len(parts) > 1 else "list"
+        pid = parts[2] if len(parts) > 2 else ""
+        logger.info(f"[whale-self] patch cmd arg={arg!r} parts={parts!r}")
+
+        if sub == "list":
+            patches = _list_patches()
+            if not patches:
+                yield event.plain_result("没有待审的修改。")
+                return
+            lines = [
+                f"{p['id']}：{str(p.get('after'))[:40]}（{p.get('reason') or '没写理由'}）"
+                for p in patches
+            ]
+            yield event.plain_result("\n".join(lines))
+            return
+
+        if sub == "show":
+            p = _find_patch(pid)
+            if not p:
+                yield event.plain_result(f"没有 {pid}。")
+                return
+            yield event.plain_result(
+                f"{p['id']}\ntarget={p.get('target')}\n"
+                f"改后：{p.get('after')}\n理由：{p.get('reason') or '（没写）'}"
+            )
+            return
+
+        if sub == "apply":
+            p = _find_patch(pid)
+            logger.info(f"[whale-self] apply pid={pid!r} found={bool(p)}")
+            if not p:
+                yield event.plain_result(f"没有 {pid}。")
+                return
+            ok, note = self._apply_change(
+                {"action": "add", "key": "style", "text": p.get("after", "")}
+            )
+            logger.info(f"[whale-self] apply result ok={ok} note={note!r}")
+            if not ok:
+                yield event.plain_result(f"没生效：{note}")
+                return
+            PATCH_APPLIED.mkdir(parents=True, exist_ok=True)
+            _write(
+                PATCH_APPLIED / f"{p['id']}.json",
+                {
+                    **p,
+                    "status": "applied",
+                    "appliedAt": int(time.time() * 1000),
+                    "afterItem": p.get("after"),
+                },
+            )
+            try:
+                (PATCH_PENDING / f"{p['id']}.json").unlink(missing_ok=True)
+            except OSError:
+                pass
+            _prune_applied()
+            yield event.plain_result(
+                f"{p['id']} 已生效：「{p.get('after')}」。下一轮说话会跟着变。"
+                f"不满意用 /self patch rollback {p['id']}"
+            )
+            return
+
+        if sub in ("reject", "rollback"):
+            if sub == "reject":
+                p = _find_patch(pid)
+                if not p:
+                    yield event.plain_result(f"没有 {pid}。")
+                    return
+                try:
+                    (PATCH_PENDING / f"{p['id']}.json").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                yield event.plain_result(f"{pid} 已拒绝。")
+                return
+
+            f = PATCH_APPLIED / f"{pid}.json"
+            d = _read(f, None)
+            if not isinstance(d, dict):
+                yield event.plain_result(f"没有 {pid} 的生效记录。")
+                return
+            items = self.self_data.get("items") or []
+            target = str(d.get("afterItem") or "")
+            before = len(items)
+            items[:] = [it for it in items if str(it.get("text")) != target]
+            if len(items) == before:
+                yield event.plain_result("这条已经不在 items 里了。")
+                return
+            self._save()
+            d["status"] = "reverted"
+            d["revertedAt"] = int(time.time() * 1000)
+            _write(f, d)
+            yield event.plain_result(f"{pid} 已回退。")
+            return
+
+        yield event.plain_result(
+            "用法：/self patch list | show <id> | apply <id> | reject <id> | rollback <id>"
+        )
+
+    @filter.llm_tool(name="propose_patch")
+    async def propose_patch(
+        self,
+        event: AstrMessageEvent,
+        after: str,
+        reason: str = "",
+        target: str = "self.items",
     ):
-        arg = f"{args} {extra}".strip()
+        """提一条对你自己人设的修改建议（要主人批准才生效，别直接改）。
+
+        Args:
+            after(string): 改完之后的那句话（60 字以内）
+            reason(string): 为什么想这么改
+            target(string): 改哪里，目前只支持 self.items（你自己攒的偏好/说话习惯）
+        """
+        if not _is_master(event):
+            return "这个工具只对主人开放。"
+        if str(target) != "self.items":
+            return "现在只能提 self.items 的修改（人设正文要主人手动保存）。"
+        text = str(after or "").strip()[:MAX_TEXT]
+        if not text:
+            return "改后的内容不能为空。"
+        if _check_redline(text):
+            return "这句碰到红线（名字/身份/主人/安全/边界），不能改。"
+        patch = {
+            "id": _patch_id(),
+            "target": "self.items",
+            "after": text,
+            "reason": str(reason or "")[:200],
+            "createdAt": int(time.time() * 1000),
+            "status": "pending",
+        }
+        _write_patch(patch)
+        return (
+            f"已记成待审 {patch['id']}：「{text}」。"
+            f"等主人 /self patch apply {patch['id']} 才会生效——之前的改动就是这样落不了地。"
+        )
+
+    @filter.command("self")
+    async def self_cmd(self, event: AstrMessageEvent, args: GreedyStr = ""):
+        # 实测 GreedyStr 只拿到第一个词（`/self patch apply p_xxx` → "patch"），
+        # 所以直接从原始消息里切，别依赖框架的参数解析。
+        raw = str(getattr(event, "message_str", "") or "").strip()
+        words = raw.split()
+        if words and words[0].lstrip("/").startswith("self"):
+            arg = " ".join(words[1:]).strip()
+        else:
+            arg = str(args or "").strip()
+        logger.info(f"[whale-self] self cmd raw={raw!r} arg={arg!r}")
+        if arg.startswith("patch"):
+            async for r in self._patch_cmd(event, arg):
+                yield r
+            return
         if arg == "reflect":
             yield event.plain_result("开始自省，等一下…")
             await self._reflect("手动触发")

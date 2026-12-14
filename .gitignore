@@ -10,6 +10,7 @@ state/
 # 密钥与凭证（绝不进仓库）
 .token
 .api-key
+.glm-key
 *.key
 *.pem
 
@@ -28,6 +29,19 @@ plugins/*/data/
 *.log
 *.tmp
 *.tmp-*
+
+# 运行时状态文件（运行时会不停变，进仓库只会天天脏 git status）
+bridge-heartbeat.json
+reminders.json
+care_policy.json
+circle.json
+ALERT.txt
+logs/
+
+# 会话通读产物（一次性分析，不进仓库）
+_timeline/
+_timeline2/
+_douyin/
 *.corrupt-*
 
 # 调试 / 测试产物（不进仓库）

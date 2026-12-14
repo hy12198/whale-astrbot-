@@ -4,6 +4,7 @@
 连续 2 次检测失败会写 ALERT.txt 并弹一个桌面提示。
 """
 
+import json
 import sqlite3
 import subprocess
 import time
@@ -46,17 +47,41 @@ def port_up(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+BRIDGE_HB = Path(r"D:\whale-astrbot\bridge-heartbeat.json")
+
+
 def bridge_up() -> bool:
+    """桥接是否真的在收发：优先看 relay 记下的心跳（含 listener）。
+
+    以前用 `tasklist` 找 python.exe——relay、monitor 自己都叫 python.exe，
+    桥接死了也会判 True（假绿灯）。心跳里 listener 才是"监听线程还活着"。
+    """
+    try:
+        data = json.loads(BRIDGE_HB.read_text(encoding="utf-8"))
+        age = time.time() - int(data.get("at") or 0) / 1000
+        if age < 120:
+            return data.get("listener") is not False
+    except (OSError, ValueError):
+        pass
+    # 心跳缺失/过期才回落进程名，且必须是命令行里带 wechatauto_bridge 的
     try:
         out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq python.exe", "/FO", "CSV"],
+            [
+                "wmic",
+                "process",
+                "where",
+                "name='python.exe'",
+                "get",
+                "CommandLine",
+                "/format:csv",
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
         ).stdout
-        return "python.exe" in out
+        return "wechatauto_bridge" in out
     except Exception:  # noqa: BLE001
         return False
 
@@ -97,11 +122,25 @@ def failure_stats() -> tuple[int, int]:
                     continue
                 if "收到 [" in line:
                     recv += 1
-                elif "转述失败" in line:
+                elif "转述失败" in line and "（连接类" not in line and "（内容类" not in line:
+                    # 只算最终失败；"（连接类 n/4）"是重试中间态，别让失败率虚高
                     fail += 1
     except OSError:
         return -1, -1
     return recv, fail
+
+
+def down_units(relay_ok: bool, astrbot_ok: bool, bridge_ok: bool) -> list[str]:
+    """哪些服务不在（D5：以前只看 relay/astrbot，bridge 挂了不告警）。"""
+    return [
+        name
+        for name, ok in (
+            ("relay", relay_ok),
+            ("astrbot", astrbot_ok),
+            ("bridge", bridge_ok),
+        )
+        if not ok
+    ]
 
 
 def main() -> None:
@@ -125,11 +164,10 @@ def main() -> None:
             pass
 
         # 告警：连续 2 次（10 分钟）有服务不在就报
-        if not (r and a):
+        if not (r and a and b):
             _fail_streak += 1
             if _fail_streak >= 2:
-                down = [n for n, ok in (("relay", r), ("astrbot", a)) if not ok]
-                raise_alert("服务不在：" + "、".join(down))
+                raise_alert("服务不在：" + "、".join(down_units(r, a, b)))
                 _fail_streak = 0  # 报过就重置，避免每 5 分钟刷一次
         else:
             _fail_streak = 0
