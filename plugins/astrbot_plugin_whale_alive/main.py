@@ -546,6 +546,23 @@ def _parse_choice_json(raw: str, candidates: list[str]) -> tuple[str, list[str],
     return chose, [c for c in candidates if c != chose], reason
 
 
+WAKE_LOG = DATA_DIR / "wake-log.jsonl"
+
+
+def _append_wake_log(record: dict) -> None:
+    """每次醒着的决策都留一行（含候选、选了什么、放掉了什么）。
+
+    取舍一天只记 1 条，但「她每次是怎么选的」得留痕——三天后复盘时，
+    光看 choices.json 只能看到记下来的那几条，看不到「哪次候选不足」「哪次她没选」。
+    """
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with WAKE_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        logger.warning(f"[whale-alive] 醒着记录失败: {exc}")
+
+
 def _choice_needed(candidates: list[str]) -> bool:
     """候选不足 2 个就不构成取舍——宁可这次不记，也不记一条假选择。"""
     return len(candidates) >= 2
@@ -734,10 +751,28 @@ class Main(star.Star):
         if self._running:
             return False, ""
         self._running = True
+        self._decision = None
         try:
-            return await self._live_inner(idle_streak, recent or [])
+            produced, task = await self._live_inner(idle_streak, recent or [])
+        except Exception as exc:  # noqa: BLE001
+            _append_wake_log({"at": int(time.time() * 1000), "error": repr(exc)[:200]})
+            raise
         finally:
             self._running = False
+        decision = self._decision or {}
+        _append_wake_log(
+            {
+                "at": int(time.time() * 1000),
+                "candidates": decision.get("candidates") or [],
+                "chose": decision.get("chose"),
+                "discarded": decision.get("discarded") or [],
+                "reason": decision.get("reason") or "",
+                "discarded_shown": bool(decision.get("discarded_shown")),
+                "task": task,
+                "produced": produced,
+            }
+        )
+        return produced, task
 
     async def _live_inner(
         self, idle_streak: int = 0, recent: list[str] | None = None
@@ -759,6 +794,14 @@ class Main(star.Star):
         drive = _drive_context()
         candidates = _build_candidates(3)
         discarded_view, pending = _pending_discarded(3)
+        # 留一份决策快照，`_live()` 成功后写进 wake-log.jsonl（三天后要看）
+        self._decision = {
+            "candidates": candidates,
+            "discarded_shown": bool(discarded_view),
+            "chose": None,
+            "discarded": [],
+            "reason": "",
+        }
         head = (
             f"你是鲸鲸。现在是 {time.strftime('%H:%M')}，又到你自己的时间了。{gap}\n\n"
             f"这是你今天的草稿（开头是主人留言，下面是之前写的）：\n{draft or '（还没写）'}\n\n"
@@ -794,6 +837,9 @@ class Main(star.Star):
             task = picked
             if picked:
                 choice = (picked, dropped, reason)
+                snap = self._decision or {}
+                snap.update({"chose": picked, "discarded": dropped, "reason": reason})
+                self._decision = snap
         else:
             task = raw
         task = task.strip().strip("「」\"'")

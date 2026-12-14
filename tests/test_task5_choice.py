@@ -282,6 +282,63 @@ class TestChatLine:
         assert alive._choice_line_for_chat(3) == ""
 
 
+class TestWakeLog:
+    def test_appends_one_line_per_wake(self, tmp_env, monkeypatch):
+        log = tmp_env / "wake-log.jsonl"
+        monkeypatch.setattr(alive, "WAKE_LOG", log)
+        monkeypatch.setattr(alive, "DATA_DIR", tmp_env)
+        alive._append_wake_log(
+            {"at": 1, "candidates": ["a 件", "b 件"], "chose": "a 件", "produced": True}
+        )
+        alive._append_wake_log({"at": 2, "candidates": [], "chose": None})
+        lines = log.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 2
+        assert json.loads(lines[0])["chose"] == "a 件"
+        assert json.loads(lines[1])["candidates"] == []
+
+
+def _load_review():
+    import importlib.util
+
+    path = ROOT / "scripts" / "review_choices.py"
+    spec = importlib.util.spec_from_file_location("review_choices_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestReviewScript:
+    def test_summarize_counts_repeats_and_pickups(self):
+        import time
+
+        review = _load_review()
+        now = int(time.time() * 1000)
+        day = 86400000
+        choices = [
+            {"at": now - 2 * day, "chose": "A 件", "discarded": ["X 件", "Y 件"]},
+            {"at": now - day, "chose": "B 件", "discarded": ["X 件"], "pickedUp": now},
+        ]
+        wakes = [
+            {"at": now - 2 * day, "candidates": ["A 件"]},
+            {"at": now - day, "candidates": ["A 件", "B 件"], "discarded_shown": True},
+        ]
+        info = review.summarize(choices, wakes)
+        assert info["choice_count"] == 2
+        assert info["dropped_counts"][0] == ("X 件", 2)
+        assert info["picked_up"][0]["chose"] == "B 件"
+        assert len(info["short_candidates"]) == 1
+        assert len(info["shown_discarded"]) == 1
+        text = review.render(info)
+        assert "被放掉 2 次" in text
+        assert "捡回过" in text
+
+    def test_empty_input_is_safe(self):
+        review = _load_review()
+        info = review.summarize([], [])
+        text = review.render(info)
+        assert "一条都没记" in text
+
+
 class TestEvolveSide:
     def test_command_first_arg_is_chosen(self, tmp_env):
         inst = evolve.Main.__new__(evolve.Main)
