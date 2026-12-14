@@ -20,6 +20,7 @@ import json
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -548,6 +549,28 @@ def _parse_choice_json(raw: str, candidates: list[str]) -> tuple[str, list[str],
 
 WAKE_LOG = DATA_DIR / "wake-log.jsonl"
 
+# 2026-12-14 踩到的坑：AstrBot 的 `/api/v1/plugins/<id>/reload` 只换消息钩子，
+# **不会重新跑 `on_astrbot_loaded`**，所以主循环还是旧代码在跑——13:10 那次自动醒来
+# 用的就是 01:15 那份（日志行号 559/478 是旧行号，wake-log 也没写）。
+# 结论：**改了 whale_alive 必须重启 AstrBot**，reload 不够。
+# 下面这个归属守卫只是防止两个循环同时跑（重启/双载时更安全）。
+_OWNER_MODULE = "__whale_alive_loop_owner__"
+
+
+def _claim_loop_owner(owner) -> None:
+    import types as _types
+
+    mod = sys.modules.get(_OWNER_MODULE)
+    if mod is None:
+        mod = _types.ModuleType(_OWNER_MODULE)
+        sys.modules[_OWNER_MODULE] = mod
+    mod.owner = owner
+
+
+def _loop_owner():
+    mod = sys.modules.get(_OWNER_MODULE)
+    return getattr(mod, "owner", None) if mod else None
+
 
 def _append_wake_log(record: dict) -> None:
     """每次醒着的决策都留一行（含候选、选了什么、放掉了什么）。
@@ -684,11 +707,15 @@ class Main(star.Star):
     @filter.on_astrbot_loaded()
     async def start_loop(self, *args, **kwargs) -> None:
         if self._task is None:
+            _claim_loop_owner(self)
             self._task = asyncio.create_task(self._loop())
             logger.info("[whale-alive] 草稿纸主循环已启动")
 
     async def _loop(self) -> None:
         while True:
+            if _loop_owner() is not self:
+                logger.info("[whale-alive] 有更新的实例接管了，旧循环退出")
+                return
             try:
                 now = time.localtime()
                 minutes = now.tm_hour * 60 + now.tm_min
