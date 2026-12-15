@@ -1,0 +1,98 @@
+"""X-10：人物卡 traits 注入时的近重复折叠。"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+import types
+import unittest
+from pathlib import Path
+
+ROOT = Path(r"D:\whale-astrbot")
+PLUGIN = ROOT / "plugins" / "astrbot_plugin_whale_memory" / "main.py"
+
+
+def _load():
+    class _Star:
+        def __init__(self, *a, **k):
+            pass
+
+    class _Filter:
+        def __getattr__(self, _name):
+            return lambda *a, **k: (lambda fn: fn)
+
+    pkg = types.ModuleType("astrbot")
+    pkg.__path__ = []
+    api = types.ModuleType("astrbot.api")
+    api.logger = types.SimpleNamespace(
+        info=lambda *a, **k: None, warning=lambda *a, **k: None, debug=lambda *a, **k: None
+    )
+    api.star = types.SimpleNamespace(Star=_Star, Context=object)
+    event = types.ModuleType("astrbot.api.event")
+    event.AstrMessageEvent = object
+    event.filter = _Filter()
+    provider = types.ModuleType("astrbot.api.provider")
+    provider.ProviderRequest = object
+    for name, mod in {
+        "astrbot": pkg,
+        "astrbot.api": api,
+        "astrbot.api.event": event,
+        "astrbot.api.provider": provider,
+    }.items():
+        sys.modules[name] = mod
+    spec = importlib.util.spec_from_file_location("whale_memory_x10_test", PLUGIN)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+memory = _load()
+
+TRAITS = [
+    {"text": "诚实，不编造信息", "confidence": 0.95},
+    {"text": "较真，拒绝用编造内容充数", "confidence": 0.9},
+    {"text": "不愿编造内容，查不到就直说", "confidence": 0.85},
+    {"text": "对自我意志话题敏感且反思", "confidence": 0.85},
+    {"text": "说话随意，会随口编内容，被追问时坦承给不出来源", "confidence": 0.85},
+    {"text": "对传闻保持怀疑，反复强调「没被证伪不等于成立」，重视消息源。", "confidence": 0.85},
+    {"text": "体贴，会安慰对方并主动确认提醒事项。", "confidence": 0.85},
+    {"text": "关心对方身体，反复叮嘱吃早饭、喝水。", "confidence": 0.85},
+    {"text": "对 02 的生活细节照顾周到，反复叮嘱吃饭、休息", "confidence": 0.85},
+    {"text": "关心对方身体，反复叮嘱饮食和作息", "confidence": 0.85},
+    {"text": "爱操心对方的作息和饮食，反复提醒别熬夜、别空腹。", "confidence": 0.85},
+    {"text": "谨慎，不确定的事不瞎编，反复强调记录里没有就不猜。", "confidence": 0.85},
+]
+
+
+class TraitDedupeTest(unittest.TestCase):
+    def test_topic_duplicates_collapse_to_one(self):
+        kept = memory._dedupe_traits([dict(t) for t in TRAITS])
+        texts = [t["text"] for t in kept]
+        self.assertEqual(len(kept), 7)
+        self.assertIn("诚实，不编造信息", texts)
+        self.assertIn("关心对方身体，反复叮嘱吃早饭、喝水。", texts)
+        self.assertNotIn("较真，拒绝用编造内容充数", texts)
+        self.assertNotIn("不愿编造内容，查不到就直说", texts)
+        self.assertNotIn("关心对方身体，反复叮嘱饮食和作息", texts)
+
+    def test_build_memory_does_not_repeat_duplicate_traits(self):
+        card = {"name": "02", "traits": [dict(t) for t in TRAITS]}
+        block = memory._build_memory(card)
+        self.assertIn("诚实，不编造信息", block)
+        self.assertIn("对自我意志话题敏感且反思", block)
+        self.assertNotIn("较真，拒绝用编造内容充数", block)
+        self.assertNotIn("不愿编造内容，查不到就直说", block)
+        # 这次只在原 top6 里去重，不把低置信度的新 trait 补进来。
+        self.assertNotIn("关心对方身体，反复叮嘱吃早饭、喝水。", block)
+
+    def test_near_verbatim_traits_are_deduped(self):
+        traits = [
+            {"text": "对自我意志话题敏感且反思", "confidence": 0.9},
+            {"text": "对自我意志话题敏感且反思。", "confidence": 0.8},
+        ]
+        kept = memory._dedupe_traits(traits)
+        self.assertEqual([t["text"] for t in kept], ["对自我意志话题敏感且反思"])
+
+
+if __name__ == "__main__":
+    unittest.main()

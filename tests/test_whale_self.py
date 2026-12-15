@@ -157,6 +157,34 @@ class PatchChannelTest(unittest.TestCase):
         self.assertEqual(len(list(selfmod.PATCH_APPLIED.glob("*.json"))), 30)
 
 
+class StyleDedupeTest(unittest.TestCase):
+    STYLES = [
+        "发现帮你分析担心时，可能更像在显得会理。以后先接住情绪，再拆问题，语气收一点，别冲。",
+        "说话收着点：先接住情绪，再拆问题；判断别讲太满，给修正留余地。凶不是聪明。",
+        "回答前先想三秒；先接住情绪再拆问题，判断别讲满，语气收一点，别冲。",
+        "说话前先停一下，让冲到嘴边的话缓一缓；先接住情绪再拆问题，判断别讲满。",
+        "主人在喜欢时可以多发表情包",
+    ]
+
+    def test_style_dedupe_keeps_latest_and_distinct(self):
+        out = selfmod._dedupe_style_texts(self.STYLES)
+        self.assertEqual(out, [self.STYLES[3], self.STYLES[4]])
+
+    def test_inject_self_uses_deduped_style(self):
+        main = selfmod.Main.__new__(selfmod.Main)
+        main.self_data = {
+            "traits": {},
+            "items": [{"key": "style", "text": t} for t in self.STYLES],
+            "goals": [],
+            "changes": [],
+        }
+        req = types.SimpleNamespace(system_prompt="", prompt="")
+        asyncio_run(main.inject_self(types.SimpleNamespace(), req))
+        self.assertIn("说话前先停一下", req.system_prompt)
+        self.assertIn("主人在喜欢时可以多发表情包", req.system_prompt)
+        self.assertNotIn("发现帮你分析担心时", req.system_prompt)
+
+
 def asyncio_run(coro):
     import asyncio
 

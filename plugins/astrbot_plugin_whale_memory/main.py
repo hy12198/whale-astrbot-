@@ -9,6 +9,7 @@ Phase 1 最小版：
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -54,6 +55,67 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+# X-10：人物卡里反复出现的同义 trait 组。只在注入时折叠，不改人物卡。
+# 这些组来自 P2-6 的实际重复：一组「诚实/不编造」，一组「关心/叮嘱」。
+_TRAIT_TOPIC_PATTERNS = (
+    ("编造", re.compile(r"编造")),
+    ("关心", re.compile(r"叮嘱|操心|照顾")),
+)
+
+
+def _normalize_for_dup(text: str) -> str:
+    return re.sub(r"[^\w\u4e00-\u9fff]", "", str(text or ""))
+
+
+def _lcs_len(a: str, b: str) -> int:
+    if not a or not b:
+        return 0
+    best = 0
+    prev = [0] * (len(b) + 1)
+    for i in range(1, len(a) + 1):
+        cur = [0] * (len(b) + 1)
+        for j in range(1, len(b) + 1):
+            if a[i - 1] == b[j - 1]:
+                cur[j] = prev[j - 1] + 1
+                best = max(best, cur[j])
+        prev = cur
+    return best
+
+
+def _trait_topic(text: str) -> str | None:
+    for name, pattern in _TRAIT_TOPIC_PATTERNS:
+        if pattern.search(text or ""):
+            return name
+    return None
+
+
+def _dedupe_traits(traits: list[dict]) -> list[dict]:
+    """按置信度保留每组的一个代表；高相似原文也取一个。
+
+    主题组用语义关键词而不是相似度分数，因为「诚实，不编造信息」与
+    「较真，拒绝用编造内容充数」字面差异很大，但说的是同一件事。
+    """
+    ordered = sorted(traits, key=lambda t: t.get("confidence") or 0, reverse=True)
+    seen_topics: set[str] = set()
+    seen_texts: list[str] = []
+    kept: list[dict] = []
+    for trait in ordered:
+        text = str(trait.get("text") or "").strip()
+        if not text:
+            continue
+        topic = _trait_topic(text)
+        if topic and topic in seen_topics:
+            continue
+        norm = _normalize_for_dup(text)
+        if any(_lcs_len(norm, _normalize_for_dup(s)) >= 8 for s in seen_texts):
+            continue
+        if topic:
+            seen_topics.add(topic)
+        seen_texts.append(text)
+        kept.append(trait)
+    return kept
+
+
 def _build_memory(card: dict) -> str:
     lines: list[str] = []
     name = card.get("name") or card.get("nickname") or card.get("uid")
@@ -62,7 +124,9 @@ def _build_memory(card: dict) -> str:
     traits = [t for t in (card.get("traits") or []) if not t.get("deleted")]
     traits.sort(key=lambda t: t.get("confidence") or 0, reverse=True)
     if traits:
-        picked = [str(t.get("text") or "").strip() for t in traits[:6]]
+        # 先按原规则取 6 条，再折叠其中的近重复；不从后面补入，保持这次只做去重。
+        traits = _dedupe_traits(traits[:6])
+        picked = [str(t.get("text") or "").strip() for t in traits]
         picked = [p for p in picked if p]
         if picked:
             lines.append("性格与习惯：" + "；".join(picked))

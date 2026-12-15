@@ -129,6 +129,43 @@ def _trait_word(name: str, v: float) -> str:
     return f"偶尔有点{name}"
 
 
+def _normalize_for_dup(text: str) -> str:
+    return re.sub(r"[^\w\u4e00-\u9fff]", "", str(text or ""))
+
+
+def _lcs_len(a: str, b: str) -> int:
+    """两个短文本的最长公共子串长度（用于 X-10 的近重复判断）。"""
+    if not a or not b:
+        return 0
+    best = 0
+    prev = [0] * (len(b) + 1)
+    for i in range(1, len(a) + 1):
+        cur = [0] * (len(b) + 1)
+        for j in range(1, len(b) + 1):
+            if a[i - 1] == b[j - 1]:
+                cur[j] = prev[j - 1] + 1
+                best = max(best, cur[j])
+        prev = cur
+    return best
+
+
+def _dedupe_style_texts(texts: list[str], min_shared: int = 8) -> list[str]:
+    """保留同一句习惯的最新版本，旧近重复不注入；不改 self.json。
+
+    以后出现的条目在列表末尾。先倒着看，保留最新；共享一段 >=min_shared
+    字的旧文本视为同一习惯。最长公共子串能抓住「先接住情绪再拆问题」
+    这类换了语序但核心没变的重复，不会把只有两三个常用字相同的条目并掉。
+    """
+    kept: list[str] = []
+    for text in reversed([str(t or "").strip() for t in texts if str(t or "").strip()]):
+        norm = _normalize_for_dup(text)
+        if any(_lcs_len(norm, _normalize_for_dup(k)) >= min_shared for k in kept):
+            continue
+        kept.append(text)
+    kept.reverse()
+    return kept
+
+
 def _is_master(event) -> bool:
     """工具/命令是不是主人发的（patch 通道只对主人开）。"""
     try:
@@ -256,6 +293,8 @@ class Main(star.Star):
             }
             for key, texts in by_key.items():
                 texts = [t for t in texts if t]
+                if key == "style":
+                    texts = _dedupe_style_texts(texts)
                 if texts:
                     lines.append(f"{labels.get(key, key)}：" + "；".join(texts[:8]))
         # 上次自省改完，隔一轮告诉她（由她自己决定说不说）
