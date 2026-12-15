@@ -143,6 +143,33 @@ def parse_when(when: str, now_ms: int | None = None) -> tuple[str, int | None]:
     raise ValueError(f"看不懂「{s}」；可以写：2 小时后 / 20:30 / 明天早上")
 
 
+def _pending_of(data: dict) -> list[dict]:
+    """所有还没触发的闹钟，按时间排序（兼容只有顶层 at 的旧数据）。"""
+    out: list[dict] = []
+    raw = data.get("pending")
+    if isinstance(raw, list):
+        for x in raw:
+            if isinstance(x, dict) and int(x.get("at") or 0) > 0:
+                out.append(
+                    {
+                        "at": int(x["at"]),
+                        "why": str(x.get("why") or ""),
+                        "madeAt": int(x.get("madeAt") or 0),
+                    }
+                )
+    top = int(data.get("at") or 0)
+    if top and not any(int(x["at"]) == top for x in out):
+        out.append(
+            {
+                "at": top,
+                "why": str(data.get("why") or ""),
+                "madeAt": int(data.get("madeAt") or 0),
+            }
+        )
+    out.sort(key=lambda x: x["at"])
+    return out
+
+
 def set_wake(
     when: str, why: str = "", now_ms: int | None = None
 ) -> dict:
@@ -163,6 +190,7 @@ def set_wake(
                 "madeBy": "her",
                 "rest": True,
                 "restSince": now,
+                "pending": [],
             }
         )
         items.append(
@@ -204,14 +232,20 @@ def set_wake(
         at = max_at
         notes.append("最长只能 12 小时")
 
+    # 闹钟排队：新定的不覆盖已经定好的（主人让她 22:16 醒，不能被她 20:52
+    # 顺手定的一只「明天早上」冲掉）。到点只取最早的。
+    pending = _pending_of(data)
+    pending.append({"at": at, "why": reason, "madeAt": now})
+    pending.sort(key=lambda x: x["at"])
     data.update(
         {
-            "at": at,
-            "why": reason,
-            "madeAt": now,
+            "at": pending[0]["at"],
+            "why": pending[0]["why"],
+            "madeAt": pending[0]["madeAt"],
             "madeBy": "her",
             "rest": False,
             "restSince": 0,
+            "pending": pending,
         }
     )
     items.append(
@@ -235,14 +269,21 @@ def set_wake(
 
 
 def consume_alarm(now_ms: int | None = None) -> dict | None:
-    """闹钟到点 → 取走它，记录到点信息；没有待触发的返回 None。"""
+    """闹钟到点 → 取走最早的那只，记录到点信息；没有待触发的返回 None。"""
     now = _now_ms(now_ms)
     data = load()
-    at = int(data.get("at") or 0)
-    if not at:
+    pending = _pending_of(data)
+    if not pending:
         return None
-    info = {"at": at, "why": data.get("why") or ""}
-    data["at"] = 0
+    info = {"at": pending[0]["at"], "why": pending[0].get("why") or ""}
+    pending = pending[1:]
+    data["pending"] = pending
+    if pending:
+        data["at"] = pending[0]["at"]
+        data["why"] = pending[0].get("why") or ""
+        data["madeAt"] = pending[0].get("madeAt") or 0
+    else:
+        data["at"] = 0
     data["lastFiredAt"] = now
     data["lastFiredWhy"] = info["why"]
     save(data)

@@ -250,6 +250,18 @@ class WakeBoundaryTest(T1Base):
         self.assertEqual(res["at"], now + 12 * 3600 * 1000)
         self.assertIn("最长只能 12 小时", res["note"])
 
+    def test_setting_another_alarm_does_not_replace_earlier_one(self):
+        """闹钟排队：后定的不能冲掉已经定好的（22:16 不能被顺手定的明天冲掉）。"""
+        now = _ts(9, 0)
+        wake.set_wake("2 小时后", "先定的", now_ms=now)
+        wake.set_wake("3 小时后", "后定的", now_ms=now + 60_000)
+        data = wake.load()
+        self.assertEqual(data["at"], now + 2 * 3600 * 1000)
+        self.assertEqual(len(data["pending"]), 2)
+        info = wake.consume_alarm(now_ms=now + 2 * 3600 * 1000)
+        self.assertEqual(info["at"], now + 2 * 3600 * 1000)
+        self.assertEqual(wake.load()["at"], now + 60_000 + 3 * 3600 * 1000)
+
     def test_fourth_alarm_today_is_rejected(self):
         """验收 5：已有 3 次她设的闹钟 → 第 4 次被拒。"""
         now = _ts(9, 0)
