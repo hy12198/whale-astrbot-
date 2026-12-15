@@ -231,6 +231,10 @@ class TimelineCompressionTest(T1Base):
         self.assertIn("12:00 你醒着", out)
         self.assertIn("22:00 你睁过一下眼", out)
         self.assertLessEqual(len(out), timeline.DAY_MAX_CHARS)
+        out2 = timeline.compress_day_for_chat(
+            now_ms=_ts(23, 30), since_ms=_ts(22, 0)
+        )
+        self.assertIn("你刚不在的 1 小时 30 分", out2)
 
     def test_blank_gap_is_explicit(self):
         """验收 3：11:00 到 14:00 没记录 → 明确写这段是空的。"""
@@ -387,13 +391,13 @@ class ChatInjectionTest(T1Base):
         first = self._run_once(event)
         second = self._run_once(event)
         third = self._run_once(event)
-        self.assertEqual(first.system_prompt.count("【你刚不在的"), 1)
-        self.assertEqual(second.system_prompt.count("【你刚不在的"), 0)
-        self.assertEqual(third.system_prompt.count("【你刚不在的"), 0)
-        # 一整天视图和最近 6 小时同一回合只注一次
+        # 全天块和最近 6 小时同一回合只注一次；有全天块时不再叠加最近 6 小时块
         self.assertEqual(first.system_prompt.count("的完整时间线"), 1)
         self.assertEqual(second.system_prompt.count("的完整时间线"), 0)
         self.assertEqual(third.system_prompt.count("的完整时间线"), 0)
+        self.assertNotIn("【你刚不在的", first.system_prompt)
+        # 没有今天记录时才走最近 6 小时回退（这里不走到）
+        self.assertEqual(first.system_prompt.count("你刚不在的"), 0)
 
     def test_master_message_is_not_blocked_by_twelve_hour_sleep(self):
         """验收 6：设了 12 小时睡眠，主人来消息仍正常回复（钩子照常注入/记录）。"""
@@ -457,9 +461,17 @@ class PromptGuidanceTest(T1Base):
         )
         diary = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(diary)
-        prompt = diary._diary_prompt("2026-12-15", "今天的事", "", "")
+        prompt = diary._diary_prompt(
+            "2026-12-15",
+            "今天的事",
+            "",
+            "",
+            "18:47 浅醒｜未读 0｜B站首页无新",
+        )
         self.assertIn("我想 <时间> 再醒", prompt)
         self.assertIn("不想定就不定", prompt)
+        self.assertIn("程序记的当天时间线", prompt)
+        self.assertIn("不要复述", prompt)
 
     def test_diary_wish_helper_writes_inbox_and_removes_line(self):
         _stub_astrbot()

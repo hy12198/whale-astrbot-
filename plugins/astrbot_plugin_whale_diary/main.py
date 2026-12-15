@@ -32,6 +32,40 @@ PROMISES_FILE = Path(r"D:\whale-astrbot\pending-promises.json")
 # 素材不在 memory.db 里——在别处：草稿纸（她醒着时自己写的）、B 站首页刷到什么、
 # 心愿（她自己冒出来的「我想…」）、情绪事件、身体节律。
 DRAFT_DIR = Path(r"D:\DeepSeekHarness\memory\草稿")
+# T-1/T-2 的程序时间线：日记生成时当事实核对素材用（不用于聊天注入）
+TIMELINE_DIR = Path(r"D:\DeepSeekHarness\memory\timeline")
+_TODAY_DIARY_WORDS = (
+    "日记",
+    "心情",
+    "情绪",
+    "感觉",
+    "今天过得",
+    "今天怎么过",
+    "今天怎么样",
+    "今天咋样",
+)
+
+
+def _asks_for_today_diary(prompt: str) -> bool:
+    """今天的日记只在被问到时注入；默认给昨天那篇已定稿的。"""
+    low = str(prompt or "")
+    if "昨天" in low and "今天" not in low:
+        return False
+    return any(w in low for w in _TODAY_DIARY_WORDS)
+
+
+def _machine_timeline_text(day: str) -> str:
+    """读 T-1 程序写的当天时间线（只给日记生成核对事实，不写进聊天 prompt）。"""
+    try:
+        raw = (TIMELINE_DIR / f"{day}.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = [
+        ln.strip()
+        for ln in raw.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    return "\n".join(lines)[:1500]
 BILI_STATE = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_bili_browse\data\state.json"
 )
@@ -467,7 +501,13 @@ def build_timeline(day: str, con: sqlite3.Connection, draft_text: str = "") -> t
     return timeline, came
 
 
-def _diary_prompt(day: str, timeline: str, came: str, prev_tail: str) -> str:
+def _diary_prompt(
+    day: str,
+    timeline: str,
+    came: str,
+    prev_tail: str,
+    machine_timeline: str = "",
+) -> str:
     """「她的一天」的写法（提示词层，不是代码层的事）。"""
     parts = [
         f"你要写 {day} 这一天的日记。这份日记不发给人看，只留给你自己翻。",
@@ -476,6 +516,12 @@ def _diary_prompt(day: str, timeline: str, came: str, prev_tail: str) -> str:
         "【你这一天实际发生的事（按时间）】",
         timeline or "（今天几乎什么都没发生：没醒过、没刷过、也没写过东西。）",
     ]
+    if machine_timeline:
+        parts += [
+            "",
+            "【程序记的当天时间线（事实，只用来核对；不要复述成第二份时间表）】",
+            machine_timeline,
+        ]
     if came:
         parts += ["", "【今天有人来过】", came]
     else:
@@ -490,6 +536,8 @@ def _diary_prompt(day: str, timeline: str, came: str, prev_tail: str) -> str:
         "- 有人来过就写一句；今天没人来，就一个人过完这一天，别为了有内容硬拉谁进来。",
         "- 写你停下来的那一瞬、改主意的那一下、还没想明白的那半句。",
         "- 别复述素材里的原句，也别复述聊天内容。",
+        "- 上面的程序时间线只用来核对事实（几点醒/没醒、空白、未读几条）；"
+        "写日记时不要复述它，不要写成时间表，写这些事对你意味着什么。",
         "- 不总结、不升华、不列点、不写「今天学到了」，也别写「希望明天」。",
         "- 300 字左右，可以更短；允许只写一件小事。",
         "",
@@ -630,7 +678,8 @@ class Main(star.Star):
         if not timeline and not came:
             logger.info(f"[whale-diary] {today} 没有任何素材，不硬写")
             return ""
-        prompt = _diary_prompt(today, timeline, came, prev_tail)
+        machine_timeline = _machine_timeline_text(today)
+        prompt = _diary_prompt(today, timeline, came, prev_tail, machine_timeline)
         try:
             umo = ""
             prov_id = await self.context.get_current_chat_provider_id(umo)
@@ -1016,14 +1065,35 @@ class Main(star.Star):
         if mood:
             blocks.append("【昨天没散的那点情绪】\n" + mood)
 
-        row = self.con.execute(
-            "SELECT text FROM diary_entries WHERE day=?", (today,)
-        ).fetchone()
-        if row and row[0]:
-            text = row[0].strip()
-            if len(text) > 420:
-                text = text[:420] + "…"
-            blocks.append("【你今天写的日记】\n" + text)
+        # T-3：默认给昨天那篇（已定稿）；今天的日记只在被问到“日记/心情/今天过得…”时注入
+        try:
+            yesterday = time.strftime(
+                "%Y-%m-%d", time.localtime(time.time() - 86400)
+            )
+        except (ValueError, OverflowError):
+            yesterday = ""
+        if yesterday:
+            row = self.con.execute(
+                "SELECT text FROM diary_entries WHERE day=?", (yesterday,)
+            ).fetchone()
+            if row and row[0]:
+                text = row[0].strip()
+                if len(text) > 420:
+                    text = text[:420] + "…"
+                blocks.append(
+                    "【你昨天的日记（你的主观叙事，不是时间表）】\n" + text
+                )
+        if _asks_for_today_diary(str(req.prompt or "")):
+            row = self.con.execute(
+                "SELECT text FROM diary_entries WHERE day=?", (today,)
+            ).fetchone()
+            if row and row[0]:
+                text = row[0].strip()
+                if len(text) > 420:
+                    text = text[:420] + "…"
+                blocks.append(
+                    "【你今天写的日记（你的感受和意义，不是时间表）】\n" + text
+                )
 
         rows = self.con.execute(
             "SELECT total, user_msg FROM memory_units WHERE day=? AND total>=6 ORDER BY total DESC LIMIT 5",

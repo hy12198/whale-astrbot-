@@ -216,6 +216,9 @@ class TestInjectDiarySurvivesBadMood:
         con.execute(
             f"INSERT INTO diary_entries VALUES ('{today}', '今天的日记正文', 1)"
         )
+        con.execute(
+            f"INSERT INTO diary_entries VALUES ('{yesterday}', '昨天的日记正文', 1)"
+        )
         con.commit()
 
         mood.write_text(
@@ -230,7 +233,50 @@ class TestInjectDiarySurvivesBadMood:
 
         asyncio.run(inst.inject_diary(event, req))
 
-        assert "【你今天写的日记】" in req.system_prompt
+        assert "【你昨天的日记" in req.system_prompt
+        assert "【你今天写的日记" not in req.system_prompt
         assert "【你心里有数的几件事】" in req.system_prompt
         assert "【昨天没散的那点情绪】" in req.system_prompt
         assert "强度 0.0" in req.system_prompt
+
+
+class TestDiaryInjectionSplit:
+    """T-3：今天日记只在被问到时注入；默认给昨天已定稿的。"""
+
+    def test_yesterday_question_does_not_trigger_today(self):
+        assert diary._asks_for_today_diary("你昨天的日记写了啥") is False
+        assert diary._asks_for_today_diary("你今天日记里写了啥") is True
+        assert diary._asks_for_today_diary("你今天都干了啥") is False
+
+    def test_today_diary_injected_when_asked(self, mood):
+        import asyncio
+        import sqlite3
+        import time as _time
+        import types
+
+        con = sqlite3.connect(":memory:")
+        con.execute(
+            "CREATE TABLE memory_units (id TEXT PRIMARY KEY, at INTEGER, session TEXT,"
+            " day TEXT, user_msg TEXT, reply TEXT, faces TEXT, salience TEXT,"
+            " total REAL, source TEXT)"
+        )
+        con.execute(
+            "CREATE TABLE diary_entries (day TEXT PRIMARY KEY, text TEXT,"
+            " written_at INTEGER)"
+        )
+        today = _time.strftime("%Y-%m-%d")
+        yesterday = _time.strftime("%Y-%m-%d", _time.localtime(_time.time() - 86400))
+        con.execute(
+            f"INSERT INTO diary_entries VALUES ('{today}', '今天的日记正文', 1)"
+        )
+        con.execute(
+            f"INSERT INTO diary_entries VALUES ('{yesterday}', '昨天的日记正文', 1)"
+        )
+        con.commit()
+        inst = diary.Main.__new__(diary.Main)
+        inst.con = con
+        req = types.SimpleNamespace(prompt="你今天日记里写了啥", system_prompt="")
+        event = types.SimpleNamespace()
+        asyncio.run(inst.inject_diary(event, req))
+        assert "【你昨天的日记" in req.system_prompt
+        assert "【你今天写的日记" in req.system_prompt

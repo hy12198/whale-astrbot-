@@ -270,7 +270,9 @@ def _is_idle_light(e: dict) -> bool:
 
 
 def compress_day_for_chat(
-    now_ms: int | None = None, max_chars: int = DAY_MAX_CHARS
+    now_ms: int | None = None,
+    max_chars: int = DAY_MAX_CHARS,
+    since_ms: int | None = None,
 ) -> str:
     """今天 00:00 到现在的时间线：不按 6 小时截，重复的「无新」浅醒只留时间点。"""
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
@@ -320,8 +322,17 @@ def compress_day_for_chat(
             )
         )
 
-    header = f"【今天 {day} 的完整时间线（程序记的，空白就是没记录）】"
-    footer = "（上面是今天的全部记录；可以直接引用，不要编没记录的时段。）"
+    since_text = ""
+    if since_ms:
+        since = min(max(int(since_ms), start), now_ms)
+        since_text = f"你刚不在的 {_duration_text(now_ms - since)}；"
+    header = (
+        f"【今天 {day} 的完整时间线（{since_text}程序记的事实，空白就是没记录）】"
+    )
+    footer = (
+        "（上面是今天的事实记录：醒没醒、未读几条以它为准；"
+        "感受和意义看日记，不要编没记录的时段。）"
+    )
     budget = max_chars - len(header) - len(footer) - 2
     if budget <= 0:
         return (header + "\n" + footer)[:max_chars]
