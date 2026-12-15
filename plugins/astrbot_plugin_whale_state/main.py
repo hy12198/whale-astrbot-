@@ -1,10 +1,12 @@
-"""鲸鲸状态插件（只读）：把旧家四个零散状态注入 system。
+"""鲸鲸状态插件（只读）：把旧家三个零散状态注入 system。
 
-来源（全部只读旧家）：
-  data/persona-self/self.json                    自我模型（style/preferences/opinions）
+来源（只读旧家）：
   data/plugins/desire.data/state.json            最近想问但没问出口的话
   data/plugins/comment-feedback.data/state.json  评论反馈
   data/plugins/bili-duty-bridge.data/state.json  最近看的视频
+
+自我模型（traits/style/items/goals）只由 astrbot_plugin_whale_self 负责：
+旧 state/self.json 兜底已于 2026-12-16（X-7）移除，避免将来文件恢复时重复。
 
 不做自省、不写回（自省是定时任务，后续单独做）。
 """
@@ -19,8 +21,6 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 
 STATE = Path(r"D:\whale-astrbot\state")
-# 自我模型由 astrbot_plugin_whale_self 负责；这里只在旧档存在时兜底
-SELF_FILE = STATE / "self.json"
 DESIRE_FILE = STATE / "desire.json"
 COMMENT_FILE = STATE / "comment-feedback.json"
 BILI_FILE = STATE / "bili-duty.json"
@@ -41,49 +41,12 @@ def _clip(text: str, n: int) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
-def _lines(items, key: str = "text") -> list[str]:
-    out = []
-    # 旧家的 style 是 {tone, habits:[...]}，直接迭代会拿到键名而不是内容
-    if isinstance(items, dict):
-        for v in items.values():
-            if isinstance(v, list):
-                out.extend(_lines(v, key))
-            elif isinstance(v, str) and v.strip():
-                out.append(v.strip())
-        return out
-    for item in items or []:
-        if isinstance(item, str):
-            out.append(item)
-        elif isinstance(item, dict):
-            v = item.get(key) or item.get("value") or ""
-            if v:
-                out.append(str(v))
-    return out
-
-
 class Main(star.Star):
     def __init__(self, context: star.Context) -> None:
         self.context = context
 
     def _block(self) -> str:
         parts: list[str] = []
-
-        self_state = _read(SELF_FILE)
-        if self_state:
-            style = _lines(self_state.get("style"))
-            prefs = _lines(self_state.get("preferences"))
-            opinions = _lines(self_state.get("opinions"))
-            questions = _lines(self_state.get("openQuestions"))
-            if style or prefs or opinions or questions:
-                parts.append("【你自己长出来的部分】（不是人设卡，是你自己攒的）")
-                if style:
-                    parts.append("表达习惯：" + "；".join(_clip(x, 40) for x in style[:4]))
-                if prefs:
-                    parts.append("偏好：" + "；".join(_clip(x, 40) for x in prefs[:5]))
-                if opinions:
-                    parts.append("看法：" + "；".join(_clip(x, 40) for x in opinions[:4]))
-                if questions:
-                    parts.append("还没想明白：" + "；".join(_clip(x, 40) for x in questions[:3]))
 
         desire = _read(DESIRE_FILE)
         last_text = str(desire.get("lastText") or "").strip()
