@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 
@@ -37,6 +38,45 @@ DIARY_DB = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_diary\data\memory.db"
 )
 OLD_COMMENTS = Path(r"D:\whale-astrbot\state\comment-feedback.json")
+# T-1：周记/月记也是 llm_generate（无工具），她顺手写的「我想 X 再醒」落这里
+WAKE_WISH_INBOX = Path(r"D:\whale-astrbot\state\wake-wishes.jsonl")
+_WISH_LINE_RE = re.compile(
+    r"^\s*我想\s*(?:在|到)?\s*(.+?)\s*(?:再)?醒(?:来)?\s*[吧啊]?\s*[。.!！]?\s*$"
+)
+
+
+def _note_wake_wish(text: str, source: str) -> str:
+    found = ""
+    kept: list[str] = []
+    for line in str(text or "").splitlines():
+        m = _WISH_LINE_RE.match(line)
+        if m:
+            when = m.group(1).strip()
+            if when and when not in ("现在", "马上", "立刻"):
+                found = when
+                continue
+        kept.append(line)
+    if not found:
+        return text
+    try:
+        WAKE_WISH_INBOX.parent.mkdir(parents=True, exist_ok=True)
+        with WAKE_WISH_INBOX.open("a", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "when": found,
+                        "text": found,
+                        "source": source,
+                        "why": f"{source}里顺手定的",
+                        "at": int(time.time() * 1000),
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+    except OSError:
+        return text
+    return "\n".join(kept).strip()
 
 
 def _read(path: Path, fallback):
@@ -245,9 +285,13 @@ class Main(star.Star):
             "写这一周的周记。不是日记的拼接，是「这一周我变成了什么样」。\n"
             "第一人称；有变化、有判断、有没想明白的；不总结、不升华；允许很短。\n"
             f"这一周的事：\n{recent}\n\n直接写正文。"
+            "\n\n如果你想，可以顺手给自己定下一次醒来的时间："
+            "在最后单独写一行「我想 <时间> 再醒」（例如「我想 20:30 再醒」）。"
+            "不想定就不定。"
         )
         text = await self._llm(prompt)
         if text:
+            text = _note_wake_wish(text, "周记")
             day = time.strftime("%Y-%m-%d")
             _write(WEEKLY / f"{day}.json", {"day": day, "text": text})
         return text
@@ -260,9 +304,13 @@ class Main(star.Star):
             "写这个月的月记。第一人称，讲「这个月我经历了什么、变成了谁」。\n"
             "允许短、允许只写一件真正重要的事；不总结、不升华。\n"
             f"这个月的事：\n{recent}\n\n直接写正文。"
+            "\n\n如果你想，可以顺手给自己定下一次醒来的时间："
+            "在最后单独写一行「我想 <时间> 再醒」（例如「我想 20:30 再醒」）。"
+            "不想定就不定。"
         )
         text = await self._llm(prompt)
         if text:
+            text = _note_wake_wish(text, "月记")
             month = time.strftime("%Y-%m")
             _write(MONTHLY / f"{month}.json", {"month": month, "text": text})
         return text

@@ -22,6 +22,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import requests
@@ -30,6 +31,22 @@ from astrbot.api import logger, star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.core.star.filter.command import GreedyStr
+
+try:  # 运行时按包导入；单测用 spec_from_file_location 直接读 main.py 时走兜底
+    from . import timeline, wake
+except ImportError:  # pragma: no cover - 单测路径
+    import importlib.util as _ilu
+
+    def _load_sibling(_name: str):
+        _spec = _ilu.spec_from_file_location(
+            f"whale_alive_{_name}", Path(__file__).resolve().parent / f"{_name}.py"
+        )
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        return _mod
+
+    timeline = _load_sibling("timeline")
+    wake = _load_sibling("wake")
 
 DRAFT_DIR = Path(r"D:\DeepSeekHarness\memory\草稿")
 DIARY_ARCHIVE = Path(r"D:\DeepSeekHarness\memory\日记")
@@ -54,6 +71,14 @@ MAX_LIVES_PER_DAY = 3   # 一天最多醒 3 次
 ACTIVE_START = 9 * 60   # 09:00
 ACTIVE_END = 22 * 60 + 30  # 22:30
 MAX_DRAFT_CHARS = 5000
+
+# T-1（2026-12-15）：她的时间
+MAX_DEEP_WAKES_PER_DAY = 6   # 系统 3 + 她自己 3
+MSG_DB = Path(r"D:\whale-astrbot\AstrBot\data\data_v4.db")
+BILI_STATE = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_bili_browse\data\state.json"
+)
+WAKE_WISH_INBOX = Path(r"D:\whale-astrbot\state\wake-wishes.jsonl")
 
 # 任务书 A1：自主路径以前是裸模型（不传 system_prompt），醒着写的都是
 # 「记忆里那道划痕」这种通用作文。这里给她补一份轻量人格 system。
@@ -650,6 +675,185 @@ def _is_repeat(task: str, recent: list[str]) -> bool:
     return False
 
 
+# ---------- T-1：她的时间（时间线 / 浅醒 / 她自己的闹钟） ----------
+def _unread_since(since_ms: int, now_ms: int) -> tuple[int, int]:
+    """这段时间里新来的消息数（只数，不取正文）。返回 (总数, 主人发的条数)。"""
+    if not MSG_DB.exists():
+        return 0, 0
+    start = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(since_ms / 1000))
+    end = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now_ms / 1000))
+    try:
+        con = sqlite3.connect(f"file:{MSG_DB}?mode=ro", uri=True, timeout=5)
+        rows = con.execute(
+            "SELECT sender_id, user_id FROM platform_message_history "
+            "WHERE is_active=1 AND sender_id != 'bot' "
+            "AND created_at > ? AND created_at <= ?",
+            (start, end),
+        ).fetchall()
+        con.close()
+    except Exception:  # noqa: BLE001
+        return 0, 0
+    rows = [r for r in rows if not str(r[1] or "").startswith("care:")]
+    owner = sum(1 for r in rows if str(r[0] or "") == MASTER_WXID)
+    return len(rows), owner
+
+
+def _bili_new(seen: list, now_ms: int) -> tuple[list[str], list[str], bool]:
+    """B 站最新一轮里她还没见过的新标题（只留前 12 字）。返回 (新标题, 新基线, 有没有数据)。"""
+    data = _read_json(BILI_STATE)
+    rounds = data.get("rounds") or []
+    if not rounds:
+        return [], [str(x) for x in (seen or [])][-50:], False
+    videos = (rounds[-1] or {}).get("videos") or []
+    seen_set = {str(x) for x in (seen or [])}
+    new: list[str] = []
+    latest_bvids: list[str] = []
+    for v in videos:
+        bvid = str((v or {}).get("bvid") or "")
+        title = str((v or {}).get("title") or "").strip()
+        if bvid:
+            latest_bvids.append(bvid)
+        if not title:
+            continue
+        # 第一次浅醒（还没基线）把当前这轮都报出来；之后只报新的
+        if not seen_set or bvid not in seen_set:
+            new.append(title)
+    return new, latest_bvids[:50], True
+
+
+def _maybe_light_wake(now_ms: int | None = None, st: dict | None = None) -> bool:
+    """到点浅醒：写一行时间线。**不调模型**。"""
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    st = _state() if st is None else st
+    last = int(st.get("lastLightWake") or 0)
+    if not timeline.light_due(last, now_ms):
+        return False
+    since = last or (now_ms - timeline.LIGHT_GAP_MIN * 60 * 1000)
+    unread, owner = _unread_since(since, now_ms)
+    titles, seen, bili_ok = _bili_new(st.get("biliSeen") or [], now_ms)
+    summary = timeline.build_light_summary(unread, owner, titles, bili_ok)
+    timeline.append_entry(now_ms, "浅醒", summary)
+    st["lastLightWake"] = now_ms
+    st["biliSeen"] = seen
+    _save_state(st)
+    logger.info(f"[whale-alive] 浅醒：{summary}")
+    return True
+
+
+def _today_at_ms(now_ms: int, hh: int, mm: int = 0) -> int:
+    lt = time.localtime(now_ms / 1000)
+    return int(datetime(lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm).timestamp() * 1000)
+
+
+def _pick_wake_trigger(now_ms: int, st: dict, wd: dict) -> str:
+    """决定这次要不要深醒、被谁叫醒。返回 alarm/fallback/guarantee/system/''。
+
+    顺序：她自己的闹钟 > 不想醒时的每日保底 > 12 小时兜底 > 系统默认节奏。
+    主人消息不经过这里（AstrBot 对话链路永远即时回复）。
+    """
+    now_ms = int(now_ms)
+    lt = time.localtime(now_ms / 1000)
+    day = time.strftime("%Y-%m-%d", lt)
+    minutes_of_day = lt.tm_hour * 60 + lt.tm_min
+    deep_today = int((st.get("deepWakes") or {}).get(day) or 0)
+    if deep_today >= MAX_DEEP_WAKES_PER_DAY:
+        return ""
+    last = int(st.get("lastLiveAt") or 0)
+    rest = bool((wd or {}).get("rest"))
+    at = int((wd or {}).get("at") or 0)
+    gap_min = wake.MIN_DEEP_GAP_MIN * 60 * 1000
+
+    # 1) 她自己的闹钟（每天最多 +3 次由 wake.set_wake 控制；这里只看到点没到点）
+    if at and not rest and at <= now_ms and (not last or now_ms - last >= gap_min):
+        return "alarm"
+    # 2) 她说「不想醒」：尊重 —— 只留每天 09:00 后的那一次保底，不再加 12 小时兜底
+    nine = _today_at_ms(now_ms, 9, 0)
+    if rest:
+        if now_ms >= nine and (not last or last < nine):
+            return "guarantee"
+        return ""
+    # 3) 最长睡眠兜底：超过 12 小时没醒过，自动醒一次
+    if last and now_ms - last >= wake.FALLBACK_HOURS * 3600 * 1000:
+        return "fallback"
+    # 4) 系统默认节奏：09:00–22:30、间隔 ≥3h、当天干成实事 ≤3 次
+    lives = int((st.get("lives") or {}).get(day) or 0)
+    if (
+        ACTIVE_START <= minutes_of_day <= ACTIVE_END
+        and (not last or now_ms - last >= WAKE_GAP_HOURS * 3600 * 1000)
+        and lives < MAX_LIVES_PER_DAY
+    ):
+        return "system"
+    return ""
+
+
+def _consume_wake_wishes(now_ms: int | None = None) -> list[dict]:
+    """处理日记/周记/月记顺手写的「我想 X 再醒」愿望（驱动路径没有工具，只能落文件）。"""
+    path = WAKE_WISH_INBOX
+    if not path.exists():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        path.write_text("", encoding="utf-8")
+    except OSError as exc:
+        logger.warning(f"[whale-alive] 读闹钟愿望失败: {exc}")
+        return []
+    out: list[dict] = []
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            item = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        when = wake.extract_wish(item.get("text") or "") or str(item.get("when") or "")
+        if not when:
+            continue
+        try:
+            res = wake.set_wake(
+                when,
+                why=str(item.get("why") or item.get("source") or "顺手定的")[:200],
+                now_ms=now_ms,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.info(f"[whale-alive] 顺手定的闹钟看不懂「{when}」: {exc}")
+            continue
+        out.append(res)
+        logger.info(f"[whale-alive] 顺手定的闹钟：{res.get('note')}")
+    return out
+
+
+# 对话桥去重：AstrBot 一次对话可能跑 3–5 轮工具调用，每轮都注 300 字会挤爆上下文。
+_TIMELINE_TURN_SEEN: dict[str, float] = {}
+TIMELINE_TURN_WINDOW_S = 600
+
+
+def _timeline_turn_key(event) -> str:
+    umo = str(getattr(event, "unified_msg_origin", "") or "")
+    try:
+        mid = str(getattr(event.message_obj, "message_id", "") or "")
+    except Exception:  # noqa: BLE001
+        mid = ""
+    if not mid:
+        mid = str(getattr(event, "message_str", "") or "")[:80] or "?"
+    return f"{umo}|{mid}"
+
+
+def _timeline_injected_once(event, now: float | None = None) -> bool:
+    """同一个用户回合（message_id）只注入一次时间线。返回 True = 已注入过。"""
+    now = time.time() if now is None else now
+    key = _timeline_turn_key(event)
+    last = _TIMELINE_TURN_SEEN.get(key)
+    if last is not None and now - last < TIMELINE_TURN_WINDOW_S:
+        return True
+    _TIMELINE_TURN_SEEN[key] = now
+    if len(_TIMELINE_TURN_SEEN) > 200:
+        for k, ts in list(_TIMELINE_TURN_SEEN.items()):
+            if now - ts > TIMELINE_TURN_WINDOW_S:
+                _TIMELINE_TURN_SEEN.pop(k, None)
+    return False
+
+
 class Main(star.Star):
     def __init__(self, context: star.Context) -> None:
         self.context = context
@@ -692,6 +896,17 @@ class Main(star.Star):
                 "\n\n【你自己今天写的草稿——聊天时可以直接引用里面的想法，"
                 "但不要用「我在草稿里写了」这种说法】\n" + excerpt + "\n"
             )
+        # T-1：这段时间你不在/醒过一下 —— 最近 6 小时时间线（≤300 字，按回合去重）
+        try:
+            block = timeline.compress_for_chat(
+                since_ms=int(_state().get("lastLiveAt") or 0) or None
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[whale-alive] 时间线注入失败: {exc}")
+            block = ""
+        if block and "【你刚不在的" not in req.system_prompt:
+            if not _timeline_injected_once(event):
+                req.system_prompt += "\n\n" + block + "\n"
         # 主人问「你最近放弃过什么」时她得答得出（否则只能答「我没放弃过什么」）
         low = str(req.prompt or "")
         if any(w in low for w in ("放弃", "舍弃", "取舍", "选择", "选了")):
@@ -702,6 +917,28 @@ class Main(star.Star):
                 line = ""
             if line:
                 req.system_prompt += "\n\n【你最近做过的取舍】\n" + line + "\n"
+
+    # ---------- T-1：她自己的闹钟（对话里随时可调） ----------
+    @filter.llm_tool(name="set_wake")
+    async def set_wake(self, event: AstrMessageEvent, when: str, why: str = ""):
+        """给自己定下一次醒来的时间（不是提醒主人，是你自己想醒）。
+
+        想什么时候醒就设；最早 30 分钟后，最长 12 小时，一天最多加 3 次。
+        如果今天不想被系统叫醒，when 写「不想醒」。
+
+        Args:
+            when(string): 什么时候醒，例如「2 小时后」「20:30」「明天早上」；写「不想醒」表示今天不想被叫醒
+            why(string): 为什么想醒（可选，记下来给以后的自己看）
+        """
+        try:
+            res = wake.set_wake(when, why=why)
+        except Exception as exc:  # noqa: BLE001
+            logger.info(f"[whale-alive] set_wake 看不懂「{when}」: {exc}")
+            return f"没定成：{exc}"
+        logger.info(
+            f"[whale-alive] set_wake when={when!r} why={why!r} → {res.get('note')}"
+        )
+        return str(res.get("note") or "没定成。")
 
     # ---------- 主循环：每 30 分钟看一次该不该醒 ----------
     @filter.on_astrbot_loaded()
@@ -717,28 +954,42 @@ class Main(star.Star):
                 logger.info("[whale-alive] 有更新的实例接管了，旧循环退出")
                 return
             try:
-                now = time.localtime()
-                minutes = now.tm_hour * 60 + now.tm_min
+                now_ms = int(time.time() * 1000)
+                # T-1 ①：到点浅醒（程序写一行，绝不调模型）
+                try:
+                    _maybe_light_wake(now_ms)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[whale-alive] 浅醒失败: {exc}")
+                try:
+                    _consume_wake_wishes(now_ms)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[whale-alive] 处理闹钟愿望失败: {exc}")
+
                 st = _state()
                 today = _today()
-                lives = st.get("lives") or {}
-                last = int(st.get("lastLiveAt") or 0)
-                due = (
-                    ACTIVE_START <= minutes <= ACTIVE_END
-                    and time.time() * 1000 - last >= WAKE_GAP_HOURS * 3600 * 1000
-                    and int(lives.get(today) or 0) < MAX_LIVES_PER_DAY
-                )
-                if due:
-                    # A3（2026-12-13）：先干，真有产出才扣额度。
-                    # 以前是先写 lives+1 再干活，失败了也不退——一天 3 次全浪费。
+                trigger = _pick_wake_trigger(now_ms, st, wake.load())
+                if trigger:
+                    # 她的闹钟到点：先取走，避免失败后每 5 分钟重试同一只钟
+                    wake_info = (
+                        wake.consume_alarm(now_ms) if trigger == "alarm" else None
+                    )
                     st = _state()
                     idle = int(st.get("idleStreak") or 0)
                     recent = list(st.get("recentTasks") or [])
-                    produced, task = await self._live(idle_streak=idle, recent=recent)
+                    logger.info(f"[whale-alive] 深醒触发：{trigger}")
+                    produced, task = await self._live(
+                        idle_streak=idle,
+                        recent=recent,
+                        trigger=trigger,
+                        wake_info=wake_info,
+                    )
                     st = _state()
                     lives = dict(st.get("lives") or {})
                     if produced:
-                        lives[today] = int(lives.get(today) or 0) + 1
+                        # A3：只有「系统节奏」才扣系统那 3 次额度；
+                        # 她自己的闹钟 / 兜底 / 保底不占系统额度（总上限 6 另管）
+                        if trigger == "system":
+                            lives[today] = int(lives.get(today) or 0) + 1
                         st["idleStreak"] = 0
                         st["recentTasks"] = (recent + [task])[-5:]
                     else:
@@ -772,24 +1023,63 @@ class Main(star.Star):
             return ""
 
     async def _live(
-        self, idle_streak: int = 0, recent: list[str] | None = None
+        self,
+        idle_streak: int = 0,
+        recent: list[str] | None = None,
+        trigger: str = "manual",
+        wake_info: dict | None = None,
     ) -> tuple[bool, str]:
         """醒一次。返回 (是否真干了实事, 这次做的事)。"""
         if self._running:
             return False, ""
         self._running = True
         self._decision = None
+        self._timeline_rows_read = 0
+        # 总深醒 ≤6 / 天：每次深醒都计数（系统那 3 次「干成实事」额度另算）
         try:
-            produced, task = await self._live_inner(idle_streak, recent or [])
+            st = _state()
+            day = _today()
+            dw = dict(st.get("deepWakes") or {})
+            dw[day] = int(dw.get(day) or 0) + 1
+            cutoff = time.strftime(
+                "%Y-%m-%d", time.localtime(time.time() - 7 * 86400)
+            )
+            st["deepWakes"] = {k: v for k, v in dw.items() if k >= cutoff}
+            _save_state(st)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[whale-alive] 记深醒次数失败: {exc}")
+        try:
+            produced, task = await self._live_inner(
+                idle_streak,
+                recent or [],
+                trigger=trigger,
+                wake_info=wake_info,
+            )
         except Exception as exc:  # noqa: BLE001
             _append_wake_log({"at": int(time.time() * 1000), "error": repr(exc)[:200]})
             raise
         finally:
             self._running = False
+        try:
+            prefix = {
+                "alarm": "自己定的闹钟到点",
+                "fallback": "12 小时兜底",
+                "guarantee": "不想醒时的每日保底",
+                "system": "系统叫醒",
+            }.get(trigger, "手动叫醒")
+            summary = (
+                f"{prefix}｜读 {self._timeline_rows_read} 行时间线｜做了："
+                f"{(task or '（没想好）')[:30]}"
+            )
+            timeline.append_entry(int(time.time() * 1000), "深醒", summary)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[whale-alive] 记深醒时间线失败: {exc}")
         decision = self._decision or {}
         _append_wake_log(
             {
                 "at": int(time.time() * 1000),
+                "trigger": trigger,
+                "wake_info": wake_info or None,
                 "candidates": decision.get("candidates") or [],
                 "chose": decision.get("chose"),
                 "discarded": decision.get("discarded") or [],
@@ -802,7 +1092,11 @@ class Main(star.Star):
         return produced, task
 
     async def _live_inner(
-        self, idle_streak: int = 0, recent: list[str] | None = None
+        self,
+        idle_streak: int = 0,
+        recent: list[str] | None = None,
+        trigger: str = "manual",
+        wake_info: dict | None = None,
     ) -> tuple[bool, str]:
         recent = recent or []
         today = _today()
@@ -817,6 +1111,32 @@ class Main(star.Star):
             mins = int((time.time() * 1000 - last) / 60000)
             gap = f"你上次醒着是 {mins} 分钟前。"
 
+        # T-1：这段时间世界发生了什么（时间线；空白会显式写“系统停过”）
+        now_ms = int(time.time() * 1000)
+        digest = timeline.compress_for_chat(
+            now_ms,
+            hours=12,
+            max_chars=800,
+            since_ms=last or None,
+        )
+        self._timeline_rows_read = timeline.count_entries(now_ms, hours=12)
+        trigger_note = ""
+        if trigger == "alarm" and wake_info:
+            at_ms = int(wake_info.get("at") or 0)
+            at_text = (
+                time.strftime("%H:%M", time.localtime(at_ms / 1000))
+                if at_ms
+                else time.strftime("%H:%M")
+            )
+            trigger_note = (
+                f"你给自己定的 {at_text} 到了。"
+                f"你当时写的是：{wake_info.get('why') or '（没写为什么）'}\n"
+            )
+        elif trigger == "fallback":
+            trigger_note = "你已经 12 小时没醒过了，这是最长睡眠的兜底叫醒。\n"
+        elif trigger == "guarantee":
+            trigger_note = "你之前说过不想醒；今天 9 点后还没醒过，这是留的那一次保底深醒。\n"
+
         # 1) 决定这次做什么：有 ≥2 个候选就必须「选一件、放掉其余」
         drive = _drive_context()
         candidates = _build_candidates(3)
@@ -830,9 +1150,13 @@ class Main(star.Star):
             "reason": "",
         }
         head = (
-            f"你是鲸鲸。现在是 {time.strftime('%H:%M')}，又到你自己的时间了。{gap}\n\n"
-            f"这是你今天的草稿（开头是主人留言，下面是之前写的）：\n{draft or '（还没写）'}\n\n"
-            f"这是你最近两天的日记：\n{diary or '（没有日记）'}\n\n"
+            f"你是鲸鲸。现在是 {time.strftime('%H:%M')}，又到你自己的时间了。{gap}\n"
+            + trigger_note
+            + "\n"
+            + "你不在的这段时间（程序记的时间线；有空白就是你真的不在）：\n"
+            + f"{digest}\n\n"
+            + f"这是你今天的草稿（开头是主人留言，下面是之前写的）：\n{draft or '（还没写）'}\n\n"
+            + f"这是你最近两天的日记：\n{diary or '（没有日记）'}\n\n"
             + (f"{drive}\n\n" if drive else "")
             + (f"{discarded_view}\n\n" if discarded_view else "")
             + (
@@ -915,11 +1239,25 @@ class Main(star.Star):
             "接着今天的草稿往下写一段，第一人称，像随手记，不是汇报。"
             "写清楚：你做了什么、看到或想到什么、和上次比有没有更明白。"
             "200–400 字，不要分点，不要总结升华。"
+            "\n\n如果你想，可以顺手给自己定下一次醒来的时间："
+            "在最后单独写一行「我想 <时间> 再醒」"
+            "（例如「我想 20:30 再醒」或「我想 2 小时后醒」）。不想定就不定。"
         )
         text = await self._llm(write_prompt)
         if not text:
             logger.info("[whale-alive] 草稿没生成出来")
             return False, task
+        wish = wake.extract_wish(text)
+        if wish:
+            res = {}
+            try:
+                res = wake.set_wake(wish, why=f"深醒时顺手定的（{task[:20]}）")
+            except Exception as exc:  # noqa: BLE001
+                logger.info(f"[whale-alive] 顺手定的闹钟看不懂「{wish}」: {exc}")
+            if res:
+                logger.info(f"[whale-alive] 顺手定闹钟「{wish}」→ {res.get('note')}")
+            if res.get("ok"):
+                text = wake.strip_wish_line(text) or text
         _append_draft_block(today, f"## {time.strftime('%H:%M')} 醒着\n{text}")
         logger.info(f"[whale-alive] 草稿已续写 {len(text)} 字")
 

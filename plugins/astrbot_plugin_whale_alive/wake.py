@@ -1,0 +1,275 @@
+"""她自己的闹钟（T-1）。
+
+存储：plugins/astrbot_plugin_whale_alive/data/wake.json
+边界全部写死在调度器里，她改不了：
+  - 最早 30 分钟后（设 10 分钟 → 自动改成 30，并告知她）；
+  - 最长 12 小时（设「一周后」→ 截断为 12 小时）；
+  - 最多 +3 次/天（总深醒 ≤6）；
+  - 她说「不想醒」：记下，但每天保留 1 次 09:00 后的保底深醒；
+  - 主人消息永远即时叫醒（这部分在 AstrBot 对话链路里，不经过这里）。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+DATA_DIR = Path(__file__).parent / "data"
+WAKE_FILE = DATA_DIR / "wake.json"
+
+MIN_DELAY_MIN = 30        # 最早 30 分钟后
+MAX_DELAY_HOURS = 12      # 最长 12 小时
+MAX_ALARMS_PER_DAY = 3    # 她自己加的深醒上限
+MIN_DEEP_GAP_MIN = 30     # 两次深醒之间至少 30 分钟
+FALLBACK_HOURS = 12       # 最长睡眠兜底
+REST_GUARANTEE_MIN = 9 * 60  # 说「不想醒」后，保底在 09:00 后
+
+_REST_WORDS = ("不想醒", "不想被叫醒", "别叫我", "别叫醒", "不要叫醒", "先不醒")
+_WISH_RE = re.compile(
+    r"^\s*我想\s*(?:在|到)?\s*(.+?)\s*(?:再)?醒(?:来)?\s*[吧啊]?\s*[。.!！]?\s*$"
+)
+
+
+def _now_ms(now_ms: int | None) -> int:
+    return int(time.time() * 1000) if now_ms is None else int(now_ms)
+
+
+def _day(ms: int) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(ms / 1000))
+
+
+def _hhmm(ms: int) -> str:
+    return time.strftime("%H:%M", time.localtime(ms / 1000))
+
+
+def load() -> dict:
+    try:
+        data = json.loads(WAKE_FILE.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def save(data: dict) -> None:
+    WAKE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    WAKE_FILE.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def _tomorrow_at(now_ms: int, hh: int, mm: int = 0) -> int:
+    dt = datetime.fromtimestamp(now_ms / 1000) + timedelta(days=1)
+    dt = dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    return int(dt.timestamp() * 1000)
+
+
+def _today_at(now_ms: int, hh: int, mm: int = 0) -> int:
+    dt = datetime.fromtimestamp(now_ms / 1000).replace(
+        hour=hh, minute=mm, second=0, microsecond=0
+    )
+    return int(dt.timestamp() * 1000)
+
+
+def _next_clock(now_ms: int, hh: int, mm: int = 0) -> int:
+    target = _today_at(now_ms, hh, mm)
+    if target <= now_ms:
+        target = _tomorrow_at(now_ms, hh, mm)
+    return target
+
+
+def parse_when(when: str, now_ms: int | None = None) -> tuple[str, int | None]:
+    """解析她说的时间：返回 ("rest", None) 或 ("at", 时间戳)。
+
+    支持：「不想醒」「2 小时后」「20 分钟」「20:30」「20点30」「20点半」
+    「明天早上」「今晚」「N 天后」「一周后」。
+    """
+    now = _now_ms(now_ms)
+    s = " ".join(str(when or "").split())
+    if not s:
+        raise ValueError("没说什么时候")
+    if any(w in s for w in _REST_WORDS):
+        return "rest", None
+
+    if "半小时后" in s or "半个小时后" in s:
+        return "at", now + 30 * 60 * 1000
+    m = re.search(r"(\d+)\s*分钟(?:后|之后)?", s)
+    if m:
+        return "at", now + int(m.group(1)) * 60 * 1000
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:个)?小时(?:后|之后)?", s)
+    if m:
+        return "at", now + int(float(m.group(1)) * 60 * 60 * 1000)
+
+    if "明天早上" in s or "明天上午" in s or s in ("明天", "明早"):
+        return "at", _tomorrow_at(now, 9, 0)
+
+    m = re.search(r"(\d+)\s*天(?:后|之后)?", s)
+    if m:
+        return "at", now + int(m.group(1)) * 86_400 * 1000
+    if re.search(r"(?:一|1)\s*(?:周|星期)(?:后|之后)", s):
+        return "at", now + 7 * 86_400 * 1000
+    m = re.search(r"(\d+)\s*(?:周|星期)(?:后|之后)", s)
+    if m:
+        return "at", now + int(m.group(1)) * 7 * 86_400 * 1000
+
+    # 具体钟点：20:30 / 20点30 / 20点半 / 20点
+    m = re.fullmatch(
+        r"(凌晨|早上|上午|中午|下午|傍晚|晚上|今晚)?\s*(\d{1,2})\s*[:：点]\s*(半|\d{1,2})?\s*",
+        s,
+    )
+    if m:
+        hh = int(m.group(2))
+        mm_part = m.group(3) or ""
+        mm = 30 if mm_part == "半" else int(mm_part or 0)
+        prefix = m.group(1) or ""
+        if prefix in ("下午", "傍晚", "晚上", "今晚") and hh < 12:
+            hh += 12
+        elif prefix == "中午" and hh < 11:
+            hh += 12
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return "at", _next_clock(now, hh, mm)
+
+    if s in ("今晚", "晚上"):
+        return "at", _next_clock(now, 20, 0)
+    if s in ("早上", "上午"):
+        return "at", _next_clock(now, 9, 0)
+    if s == "中午":
+        return "at", _next_clock(now, 12, 0)
+    if s == "下午":
+        return "at", _next_clock(now, 15, 0)
+
+    raise ValueError(f"看不懂「{s}」；可以写：2 小时后 / 20:30 / 明天早上")
+
+
+def set_wake(
+    when: str, why: str = "", now_ms: int | None = None
+) -> dict:
+    """设一个自己的闹钟，或记录「不想醒」。边界在这里强制执行。"""
+    now = _now_ms(now_ms)
+    kind, target = parse_when(when, now)
+    day = _day(now)
+    data = load()
+    items = list(data.get("items") or [])
+    reason = str(why or "")[:200]
+
+    if kind == "rest":
+        data.update(
+            {
+                "at": 0,
+                "why": "",
+                "madeAt": now,
+                "madeBy": "her",
+                "rest": True,
+                "restSince": now,
+            }
+        )
+        items.append(
+            {
+                "madeAt": now,
+                "day": day,
+                "madeBy": "her",
+                "kind": "rest",
+                "why": reason,
+            }
+        )
+        data["items"] = items[-50:]
+        save(data)
+        return {
+            "ok": True,
+            "kind": "rest",
+            "note": "记下了，不想醒。我会尊重，但每天至少留一次 9 点后的保底深醒；"
+            "你说话时我照样会醒。想醒的时候再跟我说个时间就行。",
+        }
+
+    used_today = sum(
+        1 for it in items if it.get("kind") == "alarm" and it.get("day") == day
+    )
+    if used_today >= MAX_ALARMS_PER_DAY:
+        return {
+            "ok": False,
+            "kind": "limit",
+            "note": "今天你已经给自己定过 3 次醒了（一天最多加 3 次），这次定不了。",
+        }
+
+    min_at = now + MIN_DELAY_MIN * 60 * 1000
+    max_at = now + MAX_DELAY_HOURS * 3600 * 1000
+    at = int(target or 0)
+    notes: list[str] = []
+    if at < min_at:
+        at = min_at
+        notes.append("最早只能 30 分钟后")
+    if at > max_at:
+        at = max_at
+        notes.append("最长只能 12 小时")
+
+    data.update(
+        {
+            "at": at,
+            "why": reason,
+            "madeAt": now,
+            "madeBy": "her",
+            "rest": False,
+            "restSince": 0,
+        }
+    )
+    items.append(
+        {
+            "at": at,
+            "why": reason,
+            "madeAt": now,
+            "day": day,
+            "madeBy": "her",
+            "kind": "alarm",
+            "requested": int(target or 0),
+            "clamped": notes,
+        }
+    )
+    data["items"] = items[-50:]
+    save(data)
+    note = f"好，{_hhmm(at)} 叫醒你。为什么：{reason or '（没写）'}。"
+    if notes:
+        note += "（" + "，".join(notes) + "）"
+    return {"ok": True, "kind": "alarm", "at": at, "note": note}
+
+
+def consume_alarm(now_ms: int | None = None) -> dict | None:
+    """闹钟到点 → 取走它，记录到点信息；没有待触发的返回 None。"""
+    now = _now_ms(now_ms)
+    data = load()
+    at = int(data.get("at") or 0)
+    if not at:
+        return None
+    info = {"at": at, "why": data.get("why") or ""}
+    data["at"] = 0
+    data["lastFiredAt"] = now
+    data["lastFiredWhy"] = info["why"]
+    save(data)
+    return info
+
+
+def extract_wish(text: str) -> str:
+    """从她写的话里找「我想 20:30 再醒」这一行，返回时间短语。
+
+    驱动路径（深醒/日记/周记）用的是 llm_generate，没有工具调用；
+    所以那边改成让她在末尾单独写一行，由程序解析。找不到返回 ""。
+    """
+    for line in reversed(str(text or "").splitlines()):
+        m = _WISH_RE.match(line)
+        if not m:
+            continue
+        when = m.group(1).strip()
+        if when and when not in ("现在", "马上", "立刻") and len(when) <= 30:
+            return when
+    return ""
+
+
+def strip_wish_line(text: str) -> str:
+    """把「我想 X 再醒」那一行从正文里去掉（草稿里不留指令痕迹）。"""
+    lines = [
+        line
+        for line in str(text or "").splitlines()
+        if not _WISH_RE.match(line)
+    ]
+    return "\n".join(lines).strip()

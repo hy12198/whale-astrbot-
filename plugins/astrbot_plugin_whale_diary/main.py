@@ -51,6 +51,47 @@ MOOD_FILE = DATA_DIR / "diary-mood.json"
 STABLE_FACTS_FILE = Path(
     r"D:\whale-astrbot\plugins\astrbot_plugin_whale_diary\stable-facts.json"
 )
+# T-1：驱动路径（日记/周记/月记）没有工具调用，她写的「我想 X 再醒」落这里，
+# whale_alive 的主循环会取走并按边界校验。
+WAKE_WISH_INBOX = Path(r"D:\whale-astrbot\state\wake-wishes.jsonl")
+_WISH_LINE_RE = re.compile(
+    r"^\s*我想\s*(?:在|到)?\s*(.+?)\s*(?:再)?醒(?:来)?\s*[吧啊]?\s*[。.!！]?\s*$"
+)
+
+
+def _note_wake_wish(text: str, source: str) -> str:
+    """把她顺手写的「我想 X 再醒」交给闹钟，并从正文里去掉这一行。"""
+    found = ""
+    kept: list[str] = []
+    for line in str(text or "").splitlines():
+        m = _WISH_LINE_RE.match(line)
+        if m:
+            when = m.group(1).strip()
+            if when and when not in ("现在", "马上", "立刻"):
+                found = when
+                continue
+        kept.append(line)
+    if not found:
+        return text
+    try:
+        WAKE_WISH_INBOX.parent.mkdir(parents=True, exist_ok=True)
+        with WAKE_WISH_INBOX.open("a", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "when": found,
+                        "text": found,
+                        "source": source,
+                        "why": f"{source}里顺手定的",
+                        "at": int(time.time() * 1000),
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+    except OSError:
+        return text
+    return "\n".join(kept).strip()
 
 EMOTION_WORDS = (
     "开心", "难过", "烦", "气", "委屈", "慌", "怕", "累", "喜欢", "讨厌",
@@ -453,6 +494,10 @@ def _diary_prompt(day: str, timeline: str, came: str, prev_tail: str) -> str:
         "- 300 字左右，可以更短；允许只写一件小事。",
         "",
         "直接写正文，不要标题、不要日期。",
+        "",
+        "如果你想，可以顺手给自己定下一次醒来的时间："
+        "在最后单独写一行「我想 <时间> 再醒」（例如「我想 20:30 再醒」）。"
+        "不想定就不定。",
     ]
     return "\n".join(parts)
 
@@ -598,6 +643,7 @@ class Main(star.Star):
             return ""
         if not text:
             return ""
+        text = _note_wake_wish(text, "日记")
         self.con.execute(
             "INSERT OR REPLACE INTO diary_entries VALUES (?,?,?)",
             (today, text, int(time.time() * 1000)),
