@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 from astrbot.api import star
@@ -26,6 +27,8 @@ COMMENT_FILE = STATE / "comment-feedback.json"
 BILI_FILE = STATE / "bili-duty.json"
 
 BUDGET = 600
+# 这些块写的是「最近」：超过 7 天没有更新的旧家状态不再当成现在注入（X-8）。
+STATE_MAX_AGE_HOURS = 168
 
 
 def _read(path: Path) -> dict:
@@ -41,16 +44,37 @@ def _clip(text: str, n: int) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+def _as_ms(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = int(value)
+        return number if number >= 100_000_000_000 else number * 1000
+    if isinstance(value, str) and value.strip().isdigit():
+        number = int(value.strip())
+        return number if number >= 100_000_000_000 else number * 1000
+    return None
+
+
+def _fresh(value, now_ms: int) -> bool:
+    at = _as_ms(value)
+    if at is None:
+        return False
+    return 0 <= now_ms - at <= STATE_MAX_AGE_HOURS * 3_600_000
+
+
 class Main(star.Star):
     def __init__(self, context: star.Context) -> None:
         self.context = context
 
-    def _block(self) -> str:
+    def _block(self, now_ms: int | None = None) -> str:
         parts: list[str] = []
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
 
         desire = _read(DESIRE_FILE)
         last_text = str(desire.get("lastText") or "").strip()
-        if last_text:
+        if last_text and _fresh(desire.get("lastAskedAt"), now_ms):
             parts.append(f"【最近想问没问出口的】{_clip(last_text, 80)}")
 
         comments = _read(COMMENT_FILE)
@@ -59,31 +83,36 @@ class Main(star.Star):
             records = list(records.values())
         if not isinstance(records, list):
             records = []
+        fresh_records = [
+            rec
+            for rec in records
+            if isinstance(rec, dict)
+            and _fresh(rec.get("lastCheckedAt") or rec.get("createdAt"), now_ms)
+        ]
         recent = []
-        for rec in records[-3:]:
-            if isinstance(rec, dict):
-                title = rec.get("title") or rec.get("bvid") or ""
-                # 旧家真实字段是 preview（评论正文），不是 summary/text
-                summary = (
-                    rec.get("preview")
-                    or rec.get("summary")
-                    or rec.get("text")
-                    or ""
-                )
-                replies = rec.get("replies") or []
-                if not summary and isinstance(replies, list) and replies:
-                    last = replies[-1]
-                    if isinstance(last, dict):
-                        summary = last.get("content") or ""
-                if title or summary:
-                    recent.append(f"{_clip(title, 30)}：{_clip(summary, 50)}")
+        for rec in fresh_records[-3:]:
+            title = rec.get("title") or rec.get("bvid") or ""
+            # 旧家真实字段是 preview（评论正文），不是 summary/text
+            summary = (
+                rec.get("preview")
+                or rec.get("summary")
+                or rec.get("text")
+                or ""
+            )
+            replies = rec.get("replies") or []
+            if not summary and isinstance(replies, list) and replies:
+                last = replies[-1]
+                if isinstance(last, dict):
+                    summary = last.get("content") or ""
+            if title or summary:
+                recent.append(f"{_clip(title, 30)}：{_clip(summary, 50)}")
         if recent:
             parts.append("【你评论过的东西有回音】")
             parts += [f"- {x}" for x in recent]
 
         bili = _read(BILI_FILE)
         video = bili.get("lastVideoData") or {}
-        if isinstance(video, dict):
+        if isinstance(video, dict) and _fresh(bili.get("lastVideoAt"), now_ms):
             title = video.get("title") or ""
             why = video.get("why") or video.get("oneLine") or ""
             if title:

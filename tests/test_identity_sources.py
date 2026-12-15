@@ -1,7 +1,8 @@
-"""X-7：身份/记忆唯一 owner 的回归测试。
+"""X-7/X-8：身份/记忆唯一 owner 与最近状态时效的回归测试。
 
 - 生日只由 whale_diary 的 stable-facts 负责，不再在记忆卡里重复。
 - whale_state 不再产出旧 self 兜底；desire/comment/bili 三块仍保留。
+- whale_state 的「最近」三块超过 7 天不注入（X-8）。
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ import importlib.util
 import json
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -86,25 +88,40 @@ class OwnershipDataTest(unittest.TestCase):
 
 class WhaleStateBlockTest(unittest.TestCase):
     def test_keeps_side_state_but_never_old_self_fallback(self):
+        now = int(time.time() * 1000)
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             desire = root / "desire.json"
             comments = root / "comment-feedback.json"
             bili = root / "bili-duty.json"
             desire.write_text(
-                json.dumps({"lastText": "想问但没问出口的话"}, ensure_ascii=False),
+                json.dumps(
+                    {"lastText": "想问但没问出口的话", "lastAskedAt": now - 3600_000},
+                    ensure_ascii=False,
+                ),
                 encoding="utf-8",
             )
             comments.write_text(
                 json.dumps(
-                    {"records": [{"title": "那条视频", "preview": "评论有回音"}]},
+                    {
+                        "records": [
+                            {
+                                "title": "那条视频",
+                                "preview": "评论有回音",
+                                "lastCheckedAt": now - 3600_000,
+                            }
+                        ]
+                    },
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
             )
             bili.write_text(
                 json.dumps(
-                    {"lastVideoData": {"title": "最近看的视频", "why": "理由"}},
+                    {
+                        "lastVideoData": {"title": "最近看的视频", "why": "理由"},
+                        "lastVideoAt": now - 3600_000,
+                    },
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
@@ -117,6 +134,73 @@ class WhaleStateBlockTest(unittest.TestCase):
             self.assertIn("【你评论过的东西有回音】", block)
             self.assertIn("【最近看的视频】", block)
             self.assertNotIn("【你自己长出来的部分】", block)
+
+
+class WhaleStateFreshnessTest(unittest.TestCase):
+    def _run(self, now, desire_at, comment_at, bili_at):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            desire = root / "desire.json"
+            comments = root / "comment-feedback.json"
+            bili = root / "bili-duty.json"
+            desire.write_text(
+                json.dumps(
+                    {"lastText": "想问的话", "lastAskedAt": desire_at},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            comments.write_text(
+                json.dumps(
+                    {
+                        "records": [
+                            {
+                                "title": "评论消息",
+                                "preview": "有回音",
+                                "lastCheckedAt": comment_at,
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            bili.write_text(
+                json.dumps(
+                    {
+                        "lastVideoData": {"title": "最近看的视频"},
+                        "lastVideoAt": bili_at,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            with patch.object(state_plugin, "DESIRE_FILE", desire), patch.object(
+                state_plugin, "COMMENT_FILE", comments
+            ), patch.object(state_plugin, "BILI_FILE", bili):
+                return state_plugin.Main.__new__(state_plugin.Main)._block(now_ms=now)
+
+    def test_fresh_side_state_is_included(self):
+        now = int(time.time() * 1000)
+        block = self._run(now, now - 3600_000, now - 3600_000, now - 3600_000)
+        self.assertIn("【最近想问没问出口的】", block)
+        self.assertIn("【你评论过的东西有回音】", block)
+        self.assertIn("【最近看的视频】", block)
+
+    def test_stale_side_state_is_omitted(self):
+        now = int(time.time() * 1000)
+        old = now - 10 * 86400 * 1000
+        block = self._run(now, old, old, old)
+        self.assertNotIn("【最近想问没问出口的】", block)
+        self.assertNotIn("【你评论过的东西有回音】", block)
+        self.assertNotIn("【最近看的视频】", block)
+
+    def test_missing_timestamp_is_omitted(self):
+        now = int(time.time() * 1000)
+        block = self._run(now, None, None, None)
+        self.assertNotIn("【最近想问没问出口的】", block)
+        self.assertNotIn("【你评论过的东西有回音】", block)
+        self.assertNotIn("【最近看的视频】", block)
 
 
 if __name__ == "__main__":
