@@ -60,4 +60,8 @@ class Main(star.Star):
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
         req.system_prompt += "\n\n" + "\n".join(BASE) + "\n"
-        req.system_prompt += f"\n【现在这个时段的你】{_tone_now()}\n"
+        req.system_prompt += (
+            f"\n【现在这个时段的你】{_tone_now()}\n"
+            "（以上只是说话习惯的补充，不覆盖基础人设；具体日期/时间以【时间锚点】为准；"
+            "【当前情绪】或【你自己长出来的部分】给了更具体的说法时，以更具体的为准。）\n"
+        )
