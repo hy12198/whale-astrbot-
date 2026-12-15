@@ -24,7 +24,7 @@ SLEEP_START_MIN = 0       # 00:00
 SLEEP_END_MIN = 8 * 60    # 08:00 —— 浅醒不在睡眠窗内写
 RECENT_HOURS = 6          # 对话桥只看最近 6 小时
 INJECT_MAX_CHARS = 300    # 对话桥注入上限
-BLANK_GAP_MIN = 60        # 超过 1 小时没记录 → 显式标空白
+BLANK_GAP_MIN = 60        # 空白达到 1 小时 → 显式标空白（记到分钟，正好 1h 也算）
 TITLE_CHARS = 12          # B 站标题只留前 12 字
 
 _ENTRY_RE = re.compile(r"^-\s+(\d{1,2}):(\d{2})\s+(浅醒|深醒)｜(.*)$")
@@ -204,7 +204,7 @@ def compress_for_chat(
     rows: list[tuple[str, str]] = []  # (kind, text), kind = entry / blank
     prev_ts: int | None = None
     for e in entries:
-        if prev_ts is not None and e["ts"] - prev_ts > BLANK_GAP_MIN * 60 * 1000:
+        if prev_ts is not None and e["ts"] - prev_ts >= BLANK_GAP_MIN * 60 * 1000:
             rows.append(
                 (
                     "blank",
@@ -216,7 +216,7 @@ def compress_for_chat(
 
     if entries:
         last_ts = entries[-1]["ts"]
-        if now_ms - last_ts > BLANK_GAP_MIN * 60 * 1000:
+        if now_ms - last_ts >= BLANK_GAP_MIN * 60 * 1000:
             rows.append(
                 (
                     "blank",

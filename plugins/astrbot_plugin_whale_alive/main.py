@@ -762,6 +762,9 @@ def _pick_wake_trigger(now_ms: int, st: dict, wd: dict) -> str:
     rest = bool((wd or {}).get("rest"))
     at = int((wd or {}).get("at") or 0)
     gap_min = wake.MIN_DEEP_GAP_MIN * 60 * 1000
+    # 最早间隔 30 分钟：两次深醒之间（她自己的闹钟、保底、兜底都算）
+    if last and now_ms - last < gap_min:
+        return ""
 
     # 1) 她自己的闹钟（每天最多 +3 次由 wake.set_wake 控制；这里只看到点没到点）
     if at and not rest and at <= now_ms and (not last or now_ms - last >= gap_min):
@@ -907,6 +910,11 @@ class Main(star.Star):
         if block and "【你刚不在的" not in req.system_prompt:
             if not _timeline_injected_once(event):
                 req.system_prompt += "\n\n" + block + "\n"
+                logger.info(
+                    f"[whale-alive] 对话桥时间线注入 {len(block)} 字"
+                    f"（{'含空白' if '系统停过' in block else '无空白'}）："
+                    f"{block.replace(chr(10), ' ')[:160]}"
+                )
         # 主人问「你最近放弃过什么」时她得答得出（否则只能答「我没放弃过什么」）
         low = str(req.prompt or "")
         if any(w in low for w in ("放弃", "舍弃", "取舍", "选择", "选了")):

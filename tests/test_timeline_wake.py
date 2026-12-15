@@ -209,6 +209,14 @@ class TimelineCompressionTest(T1Base):
         self.assertIn("15:30", out)
         self.assertNotIn("10:00", out)
 
+    def test_exactly_one_hour_gap_is_marked(self):
+        """时间线只记分钟：正好 1 小时的空白也要标出来（停机一小时验收）。"""
+        timeline.append_entry(_ts(11, 0), "浅醒", "未读 0｜B站首页无新")
+        timeline.append_entry(_ts(12, 0), "浅醒", "未读 0｜B站首页无新")
+        out = timeline.compress_for_chat(now_ms=_ts(12, 30), hours=6, max_chars=300)
+        self.assertIn("系统停过", out)
+        self.assertIn("11:00–12:00", out)
+
     def test_blank_gap_is_explicit(self):
         """验收 3：11:00 到 14:00 没记录 → 明确写这段是空的。"""
         timeline.append_entry(_ts(11, 0), "浅醒", "未读 0｜B站首页无新")
@@ -268,6 +276,14 @@ class WakeBoundaryTest(T1Base):
         # 9 点后已经醒过一次 → 不再保底
         woken = {"lastLiveAt": _ts(9, 30), "deepWakes": {"2026-12-15": 1}}
         self.assertEqual(alive._pick_wake_trigger(_ts(10, 0), woken, data), "")
+
+    def test_every_deep_wake_has_thirty_minute_min_gap(self):
+        """两次深醒之间至少 30 分钟——保底深醒也不能在 10 分钟后再叫一次。"""
+        wake.set_wake("不想醒", now_ms=_ts(8, 0))
+        data = wake.load()
+        st = {"lastLiveAt": _ts(8, 50)}
+        self.assertEqual(alive._pick_wake_trigger(_ts(9, 0), st, data), "")
+        self.assertEqual(alive._pick_wake_trigger(_ts(9, 20), st, data), "guarantee")
 
     def test_rest_does_not_get_extra_twelve_hour_fallback(self):
         """说了不想醒，就不能 12 小时兜底再多叫一次——只留 09:00 后那一次保底。"""
