@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
@@ -92,6 +93,51 @@ class TraitDedupeTest(unittest.TestCase):
         ]
         kept = memory._dedupe_traits(traits)
         self.assertEqual([t["text"] for t in kept], ["对自我意志话题敏感且反思"])
+
+
+def _local_ms(year: int, month: int, day: int) -> int:
+    return int(time.mktime((year, month, day, 12, 0, 0, 0, 0, -1)) * 1000)
+
+
+class ObservationTimeTest(unittest.TestCase):
+    def test_relative_preference_gets_recording_date(self):
+        card = {
+            "name": "02",
+            "preferences": [
+                {
+                    "text": "02昨天喝了咖啡，今天不打算熬夜。",
+                    "createdAt": _local_ms(2026, 12, 4),
+                    "lastMentionedAt": _local_ms(2026, 12, 7),
+                },
+                {"text": "喜欢小惊喜", "createdAt": _local_ms(2026, 12, 1)},
+            ],
+        }
+        block = memory._build_memory(card)
+        self.assertIn("02昨天喝了咖啡，今天不打算熬夜。（记于 2026-12-04）", block)
+        self.assertIn("喜欢小惊喜", block)
+        self.assertNotIn("喜欢小惊喜（记于", block)
+
+    def test_recurring_schedule_does_not_get_date_suffix(self):
+        pref = {
+            "text": "02每周一和周四原本要加班到晚上八点。",
+            "createdAt": _local_ms(2026, 12, 4),
+        }
+        self.assertEqual(memory._pref_display_text(pref), pref["text"])
+
+    def test_event_header_does_not_claim_recency(self):
+        card = {
+            "name": "02",
+            "events": [
+                {
+                    "date": "2026-12-07",
+                    "title": "旧事",
+                    "summary": "12-07 的事",
+                }
+            ],
+        }
+        block = memory._build_memory(card)
+        self.assertIn("记得发生过（带日期）：", block)
+        self.assertNotIn("最近发生：", block)
 
 
 if __name__ == "__main__":

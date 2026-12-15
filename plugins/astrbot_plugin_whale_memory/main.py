@@ -116,6 +116,34 @@ def _dedupe_traits(traits: list[dict]) -> list[dict]:
     return kept
 
 
+_RELATIVE_TIME = re.compile(
+    r"昨天|今天|明天|前天|后天|昨晚|今晚|明早|最近|刚才|刚刚|上周|下周|这周|那天|当天"
+)
+
+
+def _as_ms(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = int(value)
+        return number if number >= 100_000_000_000 else number * 1000
+    if isinstance(value, str) and value.strip().isdigit():
+        number = int(value.strip())
+        return number if number >= 100_000_000_000 else number * 1000
+    return None
+
+
+def _pref_display_text(pref: dict) -> str:
+    """带相对时间的偏好记录，标明它是什么时候记下的（X-11）。"""
+    text = str(pref.get("text") or "").strip()
+    if not text or not _RELATIVE_TIME.search(text):
+        return text
+    ms = _as_ms(pref.get("createdAt")) or _as_ms(pref.get("lastMentionedAt"))
+    if ms is None:
+        return text
+    return f"{text}（记于 {time.strftime('%Y-%m-%d', time.localtime(ms / 1000))}）"
+
+
 def _build_memory(card: dict) -> str:
     lines: list[str] = []
     name = card.get("name") or card.get("nickname") or card.get("uid")
@@ -134,7 +162,7 @@ def _build_memory(card: dict) -> str:
     prefs = [p for p in (card.get("preferences") or []) if not p.get("deleted") and not p.get("superseded")]
     prefs.sort(key=lambda p: (p.get("mentions") or 0, p.get("lastMentionedAt") or 0), reverse=True)
     if prefs:
-        picked = [str(p.get("text") or "").strip() for p in prefs[:8]]
+        picked = [_pref_display_text(p) for p in prefs[:8]]
         picked = [p for p in picked if p]
         if picked:
             lines.append("偏好与事实：" + "；".join(picked))
@@ -142,7 +170,7 @@ def _build_memory(card: dict) -> str:
     events = [e for e in (card.get("events") or []) if not e.get("deleted")]
     events.sort(key=lambda e: (e.get("date") or "", e.get("createdAt") or 0), reverse=True)
     if events:
-        lines.append("最近发生：")
+        lines.append("记得发生过（带日期）：")
         for e in events[:5]:
             title = _clip(e.get("title") or "", 30)
             summary = _clip(e.get("summary") or "", 70)
