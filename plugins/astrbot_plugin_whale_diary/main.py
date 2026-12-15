@@ -1039,8 +1039,10 @@ class Main(star.Star):
     async def inject_diary(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
-        """把最近写的日记、高分记忆、按问题翻到的旧事注回 system。
+        """把最近写的日记、高分记忆、稳定事实注回 system。
 
+        旧事检索（跨天找旧事）归 xingxi 的【相关旧事】一个入口（X-4）；
+        本插件不再注入【你翻到的旧事】，避免同一轮两份旧事。
         没有就什么都不加——不硬凑。
         """
         today = time.strftime("%Y-%m-%d")
@@ -1103,7 +1105,8 @@ class Main(star.Star):
             lines = [f"- [{t}] {m[:60]}" for t, m in rows]
             blocks.append("【你心里记着的事】\n" + "\n".join(lines))
 
-        # 按当前问题跨天翻旧事（排除今天已注入的）
+        # X-4：旧事检索归 xingxi（微信日记原文覆盖 memory_units 漏掉的旧事实，
+        # 例如 12-07 DSH 教程；memory_units 当天只有 3 条，没有它）。这里不再注第二份。
         # M-3：问「约过/答应过什么」时，直接把承诺清单摆出来
         qlow = str(req.prompt or "")
         if any(w in qlow for w in ("约", "答应", "承诺", "说好", "讲好", "约定")):
@@ -1131,32 +1134,6 @@ class Main(star.Star):
                 "这里没有的，才是真没有。）"
             )
             logger.info(f"[whale-diary] 注入事实卡 {len(facts)} 条")
-
-        hits = [
-            h for h in self._search(req.prompt or "") if h[2] != today
-        ]
-        logger.info(f"[whale-diary] 翻旧事 query={str(req.prompt)[:30]!r} → {len(hits)} 条")
-        if hits:
-            # 截断放宽到 160 字：答案常常在后半句
-            # （12-06「给鲸鲸定生日…」的「2026年11月15日」在 100 字开外，截 60 就把答案切没了）
-            lines = [
-                f"- [{day} {total}] {(matched or msg)[:300]}"
-                for _at, total, day, msg, matched in hits
-            ]
-            head = "【你翻到的旧事】\n"
-            qlow = str(req.prompt or "")
-            if any(w in qlow for w in ("什么时候", "哪天", "几号", "哪一天", "多久")):
-                # 日期类问题：把候选日期拎出来单独摆一行，别让她在「认错」和报数之间选
-                days = "、".join(sorted({str(h[2]) for h in hits}))
-                head += (
-                    f"（主人问的是时间。下面这些日期里有一个就是答案：{days}。"
-                    "先用一句话说出「X月X号那次」，再补内容。只说「我认」「记着」不算回答。）\n"
-                )
-            head += (
-                "（每条开头的日期就是那天。能从这些里找到答案的，第一句就把答案说出来——"
-                "别先铺垫、别先自省、别说「我记得有这事」；只有真没记录才说不知道。）\n"
-            )
-            blocks.append(head + "\n".join(lines))
 
         if blocks:
             req.system_prompt += "\n\n" + "\n\n".join(blocks) + "\n"

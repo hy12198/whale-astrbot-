@@ -280,3 +280,37 @@ class TestDiaryInjectionSplit:
         asyncio.run(inst.inject_diary(event, req))
         assert "【你昨天的日记" in req.system_prompt
         assert "【你今天写的日记" in req.system_prompt
+
+
+class TestOldSearchOwnership:
+    """X-4：旧事检索归 xingxi；whale_diary 不再注【你翻到的旧事】。"""
+
+    def test_diary_does_not_inject_old_search_block(self):
+        import asyncio
+        import sqlite3
+        import time as _time
+        import types
+
+        con = sqlite3.connect(":memory:")
+        con.execute(
+            "CREATE TABLE memory_units (id TEXT PRIMARY KEY, at INTEGER, session TEXT,"
+            " day TEXT, user_msg TEXT, reply TEXT, faces TEXT, salience TEXT,"
+            " total REAL, source TEXT)"
+        )
+        con.execute(
+            "CREATE TABLE diary_entries (day TEXT PRIMARY KEY, text TEXT,"
+            " written_at INTEGER)"
+        )
+        old_day = _time.strftime("%Y-%m-%d", _time.localtime(_time.time() - 5 * 86400))
+        con.execute(
+            "INSERT INTO memory_units VALUES ('x4', 1000, '', ?,"
+            " '我一周喝几次咖啡？', '一周两瓶', '{}', '{}', 7.0, 'chat')",
+            (old_day,),
+        )
+        con.commit()
+        inst = diary.Main.__new__(diary.Main)
+        inst.con = con
+        req = types.SimpleNamespace(prompt="我一周喝几次咖啡？", system_prompt="")
+        event = types.SimpleNamespace()
+        asyncio.run(inst.inject_diary(event, req))
+        assert "【你翻到的旧事】" not in req.system_prompt
