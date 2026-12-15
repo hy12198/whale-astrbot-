@@ -217,6 +217,21 @@ class TimelineCompressionTest(T1Base):
         self.assertIn("系统停过", out)
         self.assertIn("11:00–12:00", out)
 
+    def test_full_day_block_keeps_early_entries(self):
+        """一整天视图：早上 9 点的记录也要在，不能只给最近 6 小时。"""
+        timeline.append_entry(_ts(9, 0), "浅醒", "未读 0｜B站首页无新")
+        timeline.append_entry(_ts(9, 30), "浅醒", "未读 0｜B站首页无新")
+        timeline.append_entry(_ts(10, 0), "浅醒", "未读 0｜B站首页无新")
+        timeline.append_entry(_ts(12, 0), "深醒", "系统叫醒｜读 2 行时间线｜做了：查东西")
+        timeline.append_entry(_ts(22, 0), "浅醒", "未读 1（主人 1）｜B站首页无新")
+        out = timeline.compress_day_for_chat(now_ms=_ts(23, 30))
+        self.assertIn("今天 2026-12-15 的完整时间线", out)
+        self.assertIn("09:00、09:30、10:00 浅醒（未读 0、B站首页无新）", out)
+        self.assertIn("10:00–12:00 系统停过，这段时间是空的", out)
+        self.assertIn("12:00 你醒着", out)
+        self.assertIn("22:00 你睁过一下眼", out)
+        self.assertLessEqual(len(out), timeline.DAY_MAX_CHARS)
+
     def test_blank_gap_is_explicit(self):
         """验收 3：11:00 到 14:00 没记录 → 明确写这段是空的。"""
         timeline.append_entry(_ts(11, 0), "浅醒", "未读 0｜B站首页无新")
@@ -375,6 +390,10 @@ class ChatInjectionTest(T1Base):
         self.assertEqual(first.system_prompt.count("【你刚不在的"), 1)
         self.assertEqual(second.system_prompt.count("【你刚不在的"), 0)
         self.assertEqual(third.system_prompt.count("【你刚不在的"), 0)
+        # 一整天视图和最近 6 小时同一回合只注一次
+        self.assertEqual(first.system_prompt.count("的完整时间线"), 1)
+        self.assertEqual(second.system_prompt.count("的完整时间线"), 0)
+        self.assertEqual(third.system_prompt.count("的完整时间线"), 0)
 
     def test_master_message_is_not_blocked_by_twelve_hour_sleep(self):
         """验收 6：设了 12 小时睡眠，主人来消息仍正常回复（钩子照常注入/记录）。"""

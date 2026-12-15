@@ -26,6 +26,7 @@ RECENT_HOURS = 6          # 对话桥只看最近 6 小时
 INJECT_MAX_CHARS = 300    # 对话桥注入上限
 BLANK_GAP_MIN = 60        # 空白达到 1 小时 → 显式标空白（记到分钟，正好 1h 也算）
 TITLE_CHARS = 12          # B 站标题只留前 12 字
+DAY_MAX_CHARS = 1500      # 一整天时间线（含重复浅醒按时间合并）的上限
 
 _ENTRY_RE = re.compile(r"^-\s+(\d{1,2}):(\d{2})\s+(浅醒|深醒)｜(.*)$")
 
@@ -240,6 +241,91 @@ def compress_for_chat(
         return (header + "\n" + footer)[:max_chars]
 
     # 最近的优先：从后往前塞；一旦塞不下，更早的全部不要（不挑短的插队）
+    kept: list[str] = []
+    used = 0
+    dropped = 0
+    for _, text in reversed(rows):
+        extra = len(text) + (1 if kept else 0)
+        if used + extra > budget:
+            dropped = len(rows) - len(kept)
+            break
+        kept.insert(0, text)
+        used += extra
+    if dropped:
+        note = f"…更早的 {dropped} 条略"
+        while kept and used + len(note) + 3 > budget:
+            old = kept.pop(0)
+            used -= len(old) + (1 if kept else 0)
+        kept.insert(0, note)
+    body = "\n".join(kept)
+    return f"{header}\n{body}\n{footer}"[:max_chars]
+
+
+def _is_idle_light(e: dict) -> bool:
+    """浅醒且没有任何新东西（这种连续条目在整天视图里合并成一行时间点）。"""
+    return (
+        e.get("kind") == "浅醒"
+        and str(e.get("summary") or "") == "未读 0｜B站首页无新"
+    )
+
+
+def compress_day_for_chat(
+    now_ms: int | None = None, max_chars: int = DAY_MAX_CHARS
+) -> str:
+    """今天 00:00 到现在的时间线：不按 6 小时截，重复的「无新」浅醒只留时间点。"""
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    day = _day(now_ms)
+    start = _ms_of(day, 0, 0)
+    entries = [e for e in parse_day(day) if start <= e["ts"] <= now_ms]
+    if not entries:
+        return ""
+
+    rows: list[tuple[str, str]] = []
+    idle_times: list[str] = []
+
+    def flush_idle() -> None:
+        if idle_times:
+            rows.append(
+                (
+                    "idle",
+                    "· "
+                    + "、".join(idle_times)
+                    + " 浅醒（未读 0、B站首页无新）",
+                )
+            )
+            idle_times.clear()
+
+    prev_ts: int | None = None
+    for e in entries:
+        if prev_ts is not None and e["ts"] - prev_ts >= BLANK_GAP_MIN * 60 * 1000:
+            flush_idle()
+            rows.append(
+                (
+                    "blank",
+                    f"（{_hhmm(prev_ts)}–{e['hhmm']} 系统停过，这段时间是空的）",
+                )
+            )
+        if _is_idle_light(e):
+            idle_times.append(e["hhmm"])
+        else:
+            flush_idle()
+            rows.append(("entry", _render(e)))
+        prev_ts = e["ts"]
+    flush_idle()
+    if now_ms - entries[-1]["ts"] >= BLANK_GAP_MIN * 60 * 1000:
+        rows.append(
+            (
+                "blank",
+                f"（{_hhmm(entries[-1]['ts'])}–{_hhmm(now_ms)} 系统停过，这段时间是空的）",
+            )
+        )
+
+    header = f"【今天 {day} 的完整时间线（程序记的，空白就是没记录）】"
+    footer = "（上面是今天的全部记录；可以直接引用，不要编没记录的时段。）"
+    budget = max_chars - len(header) - len(footer) - 2
+    if budget <= 0:
+        return (header + "\n" + footer)[:max_chars]
+
     kept: list[str] = []
     used = 0
     dropped = 0

@@ -912,7 +912,7 @@ class Main(star.Star):
                 "\n\n【你自己今天写的草稿——聊天时可以直接引用里面的想法，"
                 "但不要用「我在草稿里写了」这种说法】\n" + excerpt + "\n"
             )
-        # T-1：这段时间你不在/醒过一下 —— 最近 6 小时时间线（≤300 字，按回合去重）
+        # T-1：最近 6 小时（≤300 字）+ 今天一整天的时间线；同一回合只注入一次
         try:
             block = timeline.compress_for_chat(
                 since_ms=int(_state().get("lastLiveAt") or 0) or None
@@ -920,13 +920,25 @@ class Main(star.Star):
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[whale-alive] 时间线注入失败: {exc}")
             block = ""
-        if block and "【你刚不在的" not in req.system_prompt:
-            if not _timeline_injected_once(event):
+        try:
+            day_block = timeline.compress_day_for_chat()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[whale-alive] 全天时间线生成失败: {exc}")
+            day_block = ""
+        if (block or day_block) and not _timeline_injected_once(event):
+            if block and "【你刚不在的" not in req.system_prompt:
                 req.system_prompt += "\n\n" + block + "\n"
                 logger.info(
                     f"[whale-alive] 对话桥时间线注入 {len(block)} 字"
                     f"（{'含空白' if '系统停过' in block else '无空白'}）："
                     f"{block.replace(chr(10), ' ')[:160]}"
+                )
+            if day_block and "的完整时间线" not in req.system_prompt:
+                req.system_prompt += "\n\n" + day_block + "\n"
+                logger.info(
+                    f"[whale-alive] 对话桥全天时间线注入 {len(day_block)} 字"
+                    f"（{'含空白' if '系统停过' in day_block else '无空白'}）："
+                    f"{day_block.replace(chr(10), ' ')[:160]}"
                 )
         # 主人问「你最近放弃过什么」时她得答得出（否则只能答「我没放弃过什么」）
         low = str(req.prompt or "")
