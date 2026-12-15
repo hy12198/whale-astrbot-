@@ -338,6 +338,15 @@ class WakeSchedulerTest(T1Base):
         self.assertEqual(alive._pick_wake_trigger(now, st, {}), "system")
 
 
+    def test_loop_sleep_aligns_to_pending_alarm(self):
+        """到点精度：有闹钟时睡到闹钟点，不再固定睡满 300s。"""
+        now = _ts(22, 31)
+        self.assertEqual(alive._sleep_seconds(now, _ts(23, 0)), 300)
+        self.assertEqual(alive._sleep_seconds(_ts(22, 56), _ts(23, 0)), 240)
+        self.assertEqual(alive._sleep_seconds(_ts(23, 1), _ts(23, 0)), 60)
+        self.assertEqual(alive._sleep_seconds(now, 0), 300)
+
+
 class ChatInjectionTest(T1Base):
     def _run_once(self, event, text="在吗"):
         req = SimpleNamespace(prompt=text, system_prompt="")

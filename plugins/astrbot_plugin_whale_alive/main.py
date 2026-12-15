@@ -789,6 +789,19 @@ def _pick_wake_trigger(now_ms: int, st: dict, wd: dict) -> str:
     return ""
 
 
+LOOP_CHECK_SECONDS = 300.0
+
+
+def _sleep_seconds(now_ms: int, at_ms: int, default: float = LOOP_CHECK_SECONDS) -> float:
+    """主循环这次睡多久：平时 300s，有闹钟时在闹钟点醒一下（最多等 5 分钟）。"""
+    at_ms = int(at_ms or 0)
+    if at_ms > now_ms:
+        return max(1.0, min(default, (at_ms - now_ms) / 1000.0))
+    if at_ms:
+        return 60.0  # 到点了但这次没触发（例如还在 30 分钟间隔里），别空转
+    return default
+
+
 def _consume_wake_wishes(now_ms: int | None = None) -> list[dict]:
     """处理日记/周记/月记顺手写的「我想 X 再醒」愿望（驱动路径没有工具，只能落文件）。"""
     path = WAKE_WISH_INBOX
@@ -1010,7 +1023,12 @@ class Main(star.Star):
                     _save_state(st)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[whale-alive] 醒着失败: {exc}")
-            await asyncio.sleep(300)
+            try:
+                at_ms = int(wake.load().get("at") or 0)
+            except Exception as exc:  # noqa: BLE001
+                at_ms = 0
+                logger.debug(f"[whale-alive] 读闹钟失败: {exc}")
+            await asyncio.sleep(_sleep_seconds(int(time.time() * 1000), at_ms))
 
     async def _llm(self, prompt: str) -> str:
         try:
