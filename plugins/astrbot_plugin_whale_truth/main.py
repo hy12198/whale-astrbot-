@@ -4,9 +4,10 @@
 但记忆里没有。这不是撒谎，是**没人告诉她真实状态**，她只能编。
 
 本插件在每次对话前，把「她真的做了什么」注入 system：
-  - 今天刷了几次B站、最近一次刷到什么
-  - 今天的心愿进展
+  - 今天刷了几次B站、最近一次什么时候刷（标题归 bili_browse，不在这里重复）
   - 今天写没写日记
+
+心愿清单归 whale_wants；2026-12-16 X-2 去重，本插件不再重复注心愿。
 
 只注入事实，不加规则——规则交给 fish_tone（那边加「只能说说得出口的事」）。
 """
@@ -24,6 +25,7 @@ from astrbot.api.provider import ProviderRequest
 BILI_STATE = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_bili_browse\data\state.json"
 )
+# X-2：心愿注入归 whale_wants；路径保留给回归测试（构造 want 也不该再出现在本插件）
 WANTS = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_wants\data\wants.json"
 )
@@ -52,19 +54,6 @@ def _ago(ts_ms: int) -> str:
     return f"{int(diff // 86400)} 天前"
 
 
-def _clean_title(title: str) -> str:
-    """B站首页有时把播放量当时长抓进来，这种标题等于没有。"""
-    t = (title or "").strip()
-    if not t:
-        return ""
-    # 形如「26.4万 341 05:12」「739.5万 3942 07:15」：纯数字+单位，没有汉字
-    import re
-
-    if not re.search(r"[\u4e00-\u9fff]", t):
-        return ""
-    return t[:50]
-
-
 class Main(star.Star):
     def __init__(self, context: star.Context) -> None:
         self.context = context
@@ -77,7 +66,7 @@ class Main(star.Star):
         today = time.strftime("%Y-%m-%d")
         lines: list[str] = []
 
-        # ---- B站：今天刷了没有、刷到什么 ----
+        # ---- B站：今天刷了没有（标题归 bili_browse；这里只记次数/时间，防编造） ----
         state = _read_json(BILI_STATE)
         rounds = state.get("rounds") or []
         todays = [
@@ -88,45 +77,14 @@ class Main(star.Star):
         ]
         if todays:
             last = todays[-1]
-            titles = [
-                _clean_title(v.get("title"))
-                for v in (last.get("videos") or [])[:5]
-            ]
-            titles = [t for t in titles if t]
             lines.append(
                 f"【B站：你今天真的刷了 {len(todays)} 次】"
                 f"最近一次 {_ago(int(last.get('at') or 0))}"
-                + (f"，刷到：" + "；".join(titles[:3]) if titles else "")
             )
         else:
             lines.append(
                 "【B站：你今天还没刷过】"
                 "别说是刷首页刷到的——那是编的。你可以说「还没刷」「懒得刷」。"
-            )
-
-        # ---- 心愿：今天有没有进展 ----
-        wants = (_read_json(WANTS).get("items") or [])
-        today_wants = [
-            w
-            for w in wants
-            if time.strftime(
-                "%Y-%m-%d",
-                time.localtime(int(w.get("doneAt") or w.get("createdAt") or 0) / 1000),
-            )
-            == today
-        ]
-        if today_wants:
-            done = [w for w in today_wants if w.get("status") == "done"]
-            if done:
-                lines.append(
-                    "【心愿：今天真的做完了】"
-                    + "；".join(str(w.get("text"))[:30] for w in done[:3])
-                )
-        pending = [w for w in wants if w.get("status") == "want"]
-        if pending:
-            lines.append(
-                "【还没做的心愿】"
-                + "；".join(str(w.get("text"))[:25] for w in pending[:3])
             )
 
         # ---- 日记：今天写没写 ----

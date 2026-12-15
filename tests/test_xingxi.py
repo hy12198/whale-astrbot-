@@ -63,12 +63,53 @@ class BudgetConfigTest(unittest.TestCase):
         """检索段保底必须够放几条旧事；以前剩 45 字直接整块丢弃。"""
         self.assertGreaterEqual(xingxi.SEARCH_BUDGET, 600)
 
-    def test_self_diary_is_small(self):
-        """自写日记不再独占 2 篇 ×500。"""
-        self.assertLessEqual(xingxi.SELF_DIARY_BUDGET, 400)
-
     def test_intro_mentions_experience(self):
         self.assertIn("经历过", xingxi.INTRO)
+
+
+class InjectionSplitTest(unittest.TestCase):
+    """X-2：自写日记/当天微信日记原文/旧 B 站日报都不能再混进 system。"""
+
+    def test_self_diary_and_today_raw_chat_are_not_injected(self):
+        import tempfile
+        import time
+        from unittest.mock import patch
+
+        today = time.strftime("%Y-%m-%d")
+        old = time.strftime("%Y-%m-%d", time.localtime(time.time() - 3 * 86400))
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "微信日记").mkdir()
+            (root / "日记").mkdir()
+            (root / "B站日报").mkdir()
+            (root / "微信日记" / f"{today}.md").write_text(
+                "- **02**：TODAY_SECRET_MARKER 咖啡两瓶\n", encoding="utf-8"
+            )
+            (root / "日记" / f"{today}.md").write_text(
+                "SELF_DIARY_SECRET_MARKER\n", encoding="utf-8"
+            )
+            (root / "微信日记" / f"{old}.md").write_text(
+                "- **02**：OLD_SECRET_MARKER 咖啡两瓶 "
+                + "这是一段足够长的旧事记录，用来让检索段超过八十字的注入门槛。"
+                + "\n",
+                encoding="utf-8",
+            )
+            (root / "B站日报" / f"{old}.md").write_text(
+                "**标题**：OLD_BILI_MARKER\n", encoding="utf-8"
+            )
+            inst = xingxi.Main.__new__(xingxi.Main)
+            inst._cache = {}
+            inst._last_hit = 0.0
+            with patch.object(xingxi, "ARCHIVE", root), patch.object(
+                xingxi, "ENTITY_DB", root / "no-entity.db"
+            ):
+                out = asyncio.run(inst.build("咖啡两瓶"))
+            self.assertNotIn("TODAY_SECRET_MARKER", out)
+            self.assertNotIn("SELF_DIARY_SECRET_MARKER", out)
+            self.assertNotIn("OLD_BILI_MARKER", out)
+            self.assertNotIn("你自己写的日记", out)
+            self.assertNotIn(f"【{today} 日记】", out)
+            self.assertIn("OLD_SECRET_MARKER", out)
 
 
 @unittest.skipUnless(

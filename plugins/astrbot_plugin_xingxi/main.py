@@ -2,11 +2,15 @@
 
 读 D:\\DeepSeekHarness\\memory（只读），每轮按当前问题注入：
   1. 记忆卡.md（全文，短）
-  2. 最近 N 天微信日记（必带）
-  3. 14 天内关键词命中的旧事（2-gram 打分）
-  4. 最近 B站日报（只取标题行）
+  2. 14 天内关键词命中的旧事（2-gram 打分）
+  3. 当天的 B站日报（只取标题行；不是当天就不注）
 
-预算 2500 字，超了按优先级截断。
+2026-12-16（X-2）：不再注入「自写日记」和「最近 N 天微信日记原文」。
+  - 自写日记归 whale_diary 一个入口（它的【你昨天的日记】/【你今天写的日记】）；
+  - 微信日记原文不再当 system 记忆，避免和对话上下文/当前问句重复；
+  - 检索旧事仍然用 微信日记，但排除今天。
+
+预算 1600 字，超了按优先级截断。
 """
 
 from __future__ import annotations
@@ -27,13 +31,9 @@ BUDGET = 1600
 # 于是「我一周喝几次咖啡」和「测试」注入的内容一模一样。现在检索命中优先。
 SEARCH_BUDGET = 600  # 检索命中保底
 CARD_BUDGET = 300  # 记忆卡
-SELF_DIARY_BUDGET = 400  # 她自己写的日记（只取 1 篇）
-RECENT_BUDGET = 300  # 最近日记
-BILI_BUDGET = 200  # B站日报
-RECENT_DAYS = 2
+BILI_BUDGET = 200  # B站日报（只注当天的）
 SEARCH_DAYS = 60
 BILI_DAYS = 1
-DIARY_DAYS = 2
 
 INTRO = (
     "下面是你自己经历过的事，不是别人给的资料，是你在微信里真实说过、听过、记下的。"
@@ -485,37 +485,26 @@ class Main(star.Star):
     async def build(self, query: str) -> str:
         if not ARCHIVE.exists():
             return ""
-        # 优先级越小越先占预算：
-        # 1 记忆卡（身份/主人）
-        # 2 关键词检索（回答具体问题的关键）
-        # 3 最近日记（上下文兜底）
-        # 4 B站日报
         # 各段文本先各自算好，最后按分段预算分配（任务书 C2）
-        # 优先级：检索命中 → 记忆卡 → 自写日记 → 最近日记 → B站
+        # 优先级：检索命中 → 记忆卡 → B站日报（只认当天）
         card_text = ""
-        self_diary_text = ""
         search_text = ""
-        recent_text = ""
         bili_text = ""
 
         card = self._read(ARCHIVE / "记忆卡.md")
         if card:
             card_text = "【长期档案·记忆卡】\n" + card.strip()
 
-        # 她自己写的日记（与微信日记并列，是她给自己讲的故事）
-        # 只取 1 篇：以前 2 篇 ×500 字把 1600 预算吃干，检索段被挤到 0。
-        for path in self._days("日记", ".md")[:1]:
-            text = self._read(path)
-            if text:
-                self_diary_text = f"【{path.stem} 你自己写的日记】\n{text.strip()}"
-                break
-
         # 三要素检索：relevance（2-gram）+ importance（规则打分）+ recency（遗忘曲线）
+        # X-2：排除今天的 微信日记，当前对话由对话上下文负责，不能在 system 里再注一遍。
+        today_ymd = time.strftime("%Y-%m-%d")
         qgrams = grams(query)
         if qgrams:
             hits: list[tuple[float, str]] = []
             today = time.time()
             for path in self._days("微信日记", ".md")[:SEARCH_DAYS]:
+                if path.stem == today_ymd:
+                    continue
                 try:
                     days_ago = max(
                         0.0,
@@ -554,15 +543,10 @@ class Main(star.Star):
         if ent_text:
             search_text = (search_text + "\n\n" + ent_text) if search_text else ent_text
 
-        # 最近 N 天日记
-        for path in self._days("微信日记", ".md")[:RECENT_DAYS]:
-            text = self._read(path)
-            if text:
-                part = f"【{path.stem} 日记】\n{text.strip()}"
-                recent_text = part if not recent_text else recent_text + "\n\n" + part
-
-        # B站日报：只取标题
+        # B站日报：只取标题；不是当天的不注（最新文件停在 12-07 时不能冒充今天）。
         for path in self._days("B站日报", ".md")[:BILI_DAYS]:
+            if path.stem != today_ymd:
+                continue
             text = self._read(path)
             titles = re.findall(r"\*\*标题\*\*：(.*)", text)
             if titles:
@@ -575,8 +559,6 @@ class Main(star.Star):
         for name, text, cap in (
             ("检索命中", search_text, SEARCH_BUDGET),
             ("记忆卡", card_text, CARD_BUDGET),
-            ("自写日记", self_diary_text, SELF_DIARY_BUDGET),
-            ("最近日记", recent_text, RECENT_BUDGET),
             ("B站日报", bili_text, BILI_BUDGET),
         ):
             if not text:
