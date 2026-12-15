@@ -234,6 +234,16 @@ class WakeBoundaryTest(T1Base):
         self.assertEqual(wake.parse_when("2 小时后", now), ("at", now + 2 * 3600 * 1000))
         self.assertEqual(wake.parse_when("20:30", now), ("at", _ts(20, 30)))
 
+    def test_parse_tomorrow_and_tonight_with_clock(self):
+        """她真机写的「明天 08:00」以前解析不了，必须认。"""
+        now = _ts(23, 0)
+        tomorrow8 = _ts(8, 0, "2026-12-16")
+        self.assertEqual(wake.parse_when("明天 08:00", now), ("at", tomorrow8))
+        self.assertEqual(wake.parse_when("明早 8:00", now), ("at", tomorrow8))
+        self.assertEqual(
+            wake.parse_when("今晚 8:30", _ts(19, 0)), ("at", _ts(20, 30))
+        )
+
     def test_ten_minutes_is_clamped_to_thirty_with_notice(self):
         """验收 4：10 分钟后 → 截断为 30 分钟并返回提示。"""
         now = _ts(18, 30)
@@ -452,6 +462,9 @@ class WishTest(T1Base):
     def test_extract_and_strip_wish_line(self):
         text = "今天就这样。\n我想 20:30 再醒\n下次接着看。"
         self.assertEqual(wake.extract_wish(text), "20:30")
+        self.assertEqual(
+            wake.extract_wish("我想 明天 08:00 再醒"), "明天 08:00"
+        )
         stripped = wake.strip_wish_line(text)
         self.assertNotIn("我想 20:30 再醒", stripped)
         self.assertIn("今天就这样。", stripped)

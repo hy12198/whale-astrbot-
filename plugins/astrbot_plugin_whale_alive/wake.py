@@ -84,7 +84,7 @@ def parse_when(when: str, now_ms: int | None = None) -> tuple[str, int | None]:
     """解析她说的时间：返回 ("rest", None) 或 ("at", 时间戳)。
 
     支持：「不想醒」「2 小时后」「20 分钟」「20:30」「20点30」「20点半」
-    「明天早上」「今晚」「N 天后」「一周后」。
+    「明天早上」「今晚」「明天 08:00」「明早8点」「N 天后」「一周后」。
     """
     now = _now_ms(now_ms)
     s = " ".join(str(when or "").split())
@@ -114,21 +114,46 @@ def parse_when(when: str, now_ms: int | None = None) -> tuple[str, int | None]:
     if m:
         return "at", now + int(m.group(1)) * 7 * 86_400 * 1000
 
-    # 具体钟点：20:30 / 20点30 / 20点半 / 20点
+    # 具体钟点：20:30 / 20点30 / 20点半 / 20点；也认「明天 08:00」「明早8点」「今晚8:30」
     m = re.fullmatch(
-        r"(凌晨|早上|上午|中午|下午|傍晚|晚上|今晚)?\s*(\d{1,2})\s*[:：点]\s*(半|\d{1,2})?\s*",
+        r"(今天|今晚|今夜|明天|明早|明日|后天|大后天)?\s*"
+        r"(凌晨|早上|上午|中午|下午|傍晚|晚上)?\s*"
+        r"(\d{1,2})\s*[:：点]\s*(半|\d{1,2})?\s*",
         s,
     )
     if m:
-        hh = int(m.group(2))
-        mm_part = m.group(3) or ""
+        day_word, prefix, hh_s, mm_part = m.groups()
+        hh = int(hh_s)
+        mm_part = mm_part or ""
         mm = 30 if mm_part == "半" else int(mm_part or 0)
-        prefix = m.group(1) or ""
+        prefix = prefix or ""
+        if day_word in ("今晚", "今夜"):
+            prefix = prefix or "晚上"
+        elif day_word == "明早":
+            prefix = prefix or "早上"
         if prefix in ("下午", "傍晚", "晚上", "今晚") and hh < 12:
             hh += 12
         elif prefix == "中午" and hh < 11:
             hh += 12
+        elif prefix == "凌晨" and hh == 12:
+            hh = 0
         if 0 <= hh <= 23 and 0 <= mm <= 59:
+            if day_word:
+                days = {
+                    "今天": 0,
+                    "今晚": 0,
+                    "今夜": 0,
+                    "明天": 1,
+                    "明早": 1,
+                    "明日": 1,
+                    "后天": 2,
+                    "大后天": 3,
+                }[day_word]
+                base = datetime.fromtimestamp(now / 1000).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                target = base + timedelta(days=days, hours=hh, minutes=mm)
+                return "at", int(target.timestamp() * 1000)
             return "at", _next_clock(now, hh, mm)
 
     if s in ("今晚", "晚上"):
@@ -140,7 +165,7 @@ def parse_when(when: str, now_ms: int | None = None) -> tuple[str, int | None]:
     if s == "下午":
         return "at", _next_clock(now, 15, 0)
 
-    raise ValueError(f"看不懂「{s}」；可以写：2 小时后 / 20:30 / 明天早上")
+    raise ValueError(f"看不懂「{s}」；可以写：2 小时后 / 20:30 / 明天 08:00 / 明天早上")
 
 
 def _pending_of(data: dict) -> list[dict]:
