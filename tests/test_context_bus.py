@@ -55,6 +55,26 @@ def load_plugin():
     return mod
 
 
+def load_plugin_fresh():
+    """强制用本文件的桩重新加载，避免别的测试先把 filter 换成 MagicMock。"""
+    saved = {
+        name: mod for name, mod in list(sys.modules.items())
+        if name == "astrbot" or name.startswith("astrbot.")
+    }
+    for name in list(sys.modules):
+        if name == "astrbot" or name.startswith("astrbot."):
+            del sys.modules[name]
+    _stub_astrbot()
+    spec = importlib.util.spec_from_file_location("context_bus_fresh_under_test", PLUGIN)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for name in list(sys.modules):
+        if name == "astrbot" or name.startswith("astrbot."):
+            del sys.modules[name]
+    sys.modules.update(saved)
+    return mod
+
+
 bus = load_plugin()
 
 
@@ -111,12 +131,127 @@ class TrimMemoryTest(unittest.TestCase):
         self.assertEqual(out, paras)
 
     def test_new_memory_heads_are_compressible(self):
-        for head in ("【B站值班记忆】", "【自己想做的事】", "【草稿】"):
+        for head in (
+            "【B站值班记忆】",
+            "【自己想做的事】",
+            "【你自己想做的事】",
+            "【草稿】",
+            # X-5：T-2/T-3 之后的真实块头
+            "【今天 2026-12-16 的完整时间线（程序记的事实，空白就是没记录）】",
+            "【你刚不在的 2 小时 10 分】",
+            "【你昨天的日记（你的主观叙事，不是时间表）】",
+            "【你今天写的日记（你的感受和意义，不是时间表）】",
+            "【你翻到的旧事】",
+            "【你心里记着的事】",
+            "【你心里有数的几件事】",
+            "【你确定记着的事】",
+            "【你答应/跟主人约好的事】",
+            "【你最近放掉的】",
+            "【你最近做过的取舍】",
+            "【你的周记（最近一周）】",
+            "【你的月记（这个月）】",
+            "【今天有人来过】",
+            "【你评论过的东西有回音】",
+            "【最近想问没问出口的】",
+        ):
             self.assertTrue(bus._is_memory(head + "内容"), head)
 
     def test_old_heads_still_compressible(self):
         for head in ("【相关旧事】", "【日记】", "【长期档案】"):
             self.assertTrue(bus._is_memory(head + "内容"), head)
+
+    def test_date_prefixed_memory_pattern(self):
+        for head in ("【2026-12-07 刷到的】", "【2026-12-15 你自己写的日记】"):
+            self.assertTrue(bus._is_memory(head + "内容"), head)
+
+    def test_keep_heads_are_never_trimmed(self):
+        persona = "<persona_instructions>" + "人设。" * 100
+        emotion = "【当前情绪：委屈】" + "情绪。" * 100
+        anchor = "【时间锚点】现在。" * 20
+        memory = "【你昨天的日记（你的主观叙事，不是时间表）】" + "日记。" * 100
+        out = bus._trim_memory([persona, emotion, anchor, memory], 100)
+        self.assertEqual(out[0], persona)
+        self.assertEqual(out[1], emotion)
+        self.assertEqual(out[2], anchor)
+        self.assertNotEqual(out[3], memory)
+
+
+class DedupeTest(unittest.TestCase):
+    def test_same_text_removed(self):
+        p = "【长期档案】" + "同一段记忆。" * 20
+        out, removed = bus._dedupe([p, p])
+        self.assertEqual(out, [p])
+        self.assertEqual(removed, 1)
+
+    def test_same_prefix_but_different_tail_is_not_removed(self):
+        prefix = "这是一段开头特别像的回忆。" * 8
+        a = prefix + "尾巴甲"
+        b = prefix + "尾巴乙"
+        out, removed = bus._dedupe([a, b])
+        self.assertEqual(len(out), 2)
+        self.assertEqual(removed, 0)
+
+    def test_same_body_different_diary_headers_is_removed(self):
+        body = "今天写了同样一段日记。" * 8
+        a = "【你昨天的日记（你的主观叙事，不是时间表）】\n" + body
+        b = "【2026-12-15 你自己写的日记】\n" + body
+        out, removed = bus._dedupe([a, b])
+        self.assertEqual(out, [a])
+        self.assertEqual(removed, 1)
+
+    def test_header_with_inline_value_is_not_collapsed(self):
+        body = "两段正文完全一样。" * 8
+        a = "【当前情绪：开心】\n" + body
+        b = "【当前情绪：难过】\n" + body
+        out, removed = bus._dedupe([a, b])
+        self.assertEqual(len(out), 2)
+        self.assertEqual(removed, 0)
+
+    def test_short_body_is_not_merged_across_headers(self):
+        a = "【甲】\n短"
+        b = "【乙】\n短"
+        out, removed = bus._dedupe([a, b])
+        self.assertEqual(len(out), 2)
+        self.assertEqual(removed, 0)
+
+
+class ArbitrateTest(unittest.TestCase):
+    def setUp(self):
+        self.plugin = load_plugin_fresh()
+
+    def test_arbitrate_dedupes_system_prompt_by_body(self):
+        import asyncio
+        import types
+
+        body = "今天写了同样一段日记。" * 8
+        prompt = (
+            "【你昨天的日记（你的主观叙事，不是时间表）】\n" + body
+            + "\n\n【2026-12-15 你自己写的日记】\n" + body
+        )
+        req = types.SimpleNamespace(system_prompt=prompt)
+        inst = self.plugin.Main(None)
+        asyncio.run(inst.arbitrate(types.SimpleNamespace(), req))
+        self.assertEqual(req.system_prompt.count(body), 1)
+
+    def test_over_budget_trims_new_memory_block_but_keeps_keep_heads(self):
+        import asyncio
+        import types
+        from unittest.mock import patch
+
+        persona = "<persona_instructions>" + "人设。" * 80
+        timeline = (
+            "【今天 2026-12-16 的完整时间线（程序记的事实，空白就是没记录）】\n"
+            + "这是当天的一条时间线记录。" * 50
+        )
+        req = types.SimpleNamespace(system_prompt=persona + "\n\n" + timeline)
+        inst = self.plugin.Main(None)
+        with patch.object(self.plugin, "MAX_CHARS", 300):
+            asyncio.run(inst.arbitrate(types.SimpleNamespace(), req))
+        self.assertIn(persona, req.system_prompt)
+        self.assertTrue(
+            "已截断" in req.system_prompt or "【今天 2026-12-16" not in req.system_prompt
+        )
+        self.assertLess(len(req.system_prompt), len(persona) + len(timeline))
 
 
 if __name__ == "__main__":
