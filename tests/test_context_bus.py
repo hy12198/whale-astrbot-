@@ -215,6 +215,55 @@ class DedupeTest(unittest.TestCase):
         self.assertEqual(removed, 0)
 
 
+class UniqueHeadTest(unittest.TestCase):
+    def test_every_registered_head_collapses_duplicates(self):
+        for head in bus.UNIQUE_HEADS:
+            first = f"{head}\n第一份正文。"
+            second = f"{head}\n第二份正文。"
+            out, removed = bus._dedupe_unique_heads([first, second])
+            self.assertEqual(len(out), 1, head)
+            self.assertEqual(removed, 1, head)
+
+    def test_date_timeline_pattern_collapses(self):
+        first = "【今天 2026-12-16 的完整时间线（程序记的事实，空白就是没记录）】\n甲"
+        second = "【今天 2026-12-16 的完整时间线（程序记的事实，空白就是没记录）】\n乙"
+        out, removed = bus._dedupe_unique_heads([first, second])
+        self.assertEqual(len(out), 1)
+        self.assertEqual(removed, 1)
+
+    def test_unregistered_head_is_not_collapsed(self):
+        first = "【临时提示】\n甲"
+        second = "【临时提示】\n乙"
+        out, removed = bus._dedupe_unique_heads([first, second])
+        self.assertEqual(len(out), 2)
+        self.assertEqual(removed, 0)
+
+    def test_arbitrate_collapses_unique_head_and_logs_budget(self):
+        import asyncio
+        import types
+        from unittest.mock import patch
+
+        plugin = load_plugin_fresh()
+        prompt = "【时间锚点】\n甲\n\n【时间锚点】\n乙"
+        req = types.SimpleNamespace(system_prompt=prompt)
+        inst = plugin.Main(None)
+        inst._last_log = 0.0
+        calls = []
+        with patch.object(
+            plugin.logger,
+            "info",
+            side_effect=lambda *a, **k: calls.append(a[0] if a else ""),
+        ):
+            asyncio.run(inst.arbitrate(types.SimpleNamespace(), req))
+        self.assertEqual(req.system_prompt.count("【时间锚点】"), 1)
+        self.assertTrue(
+            any(
+                "同块头去重 1 段" in call and "预算 14000" in call and "预算内" in call
+                for call in calls
+            )
+        )
+
+
 class ArbitrateTest(unittest.TestCase):
     def setUp(self):
         self.plugin = load_plugin_fresh()
