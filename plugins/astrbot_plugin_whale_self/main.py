@@ -36,7 +36,9 @@ EMOTION_STATE = Path(
 )
 CARE_POLICY_FILE = Path(r"D:\whale-astrbot\care_policy.json")
 
-# B1/B2（2026-12-13 任务书）：她提的修改先落 pending，主人 approve 才生效。
+# B1/B2（2026-12-13 任务书）原本是 pending → 主人 apply。
+# 2026-12-17 主人授权：她提的 self.items 修改直接自动生效；红线/权限/限额仍守。
+# 旧 pending 继续保留，仍可人工 /self patch apply/reject。
 PATCH_PENDING = DATA_DIR / "patches" / "pending"
 PATCH_APPLIED = DATA_DIR / "patches" / "applied"
 KEEP_APPLIED = 30
@@ -622,6 +624,37 @@ class Main(star.Star):
         )
         return note if ok else f"没定成：{note}"
 
+    def _apply_patch_record(self, p: dict, approved_by: str) -> tuple[bool, str]:
+        """Apply one self.items patch and write the audit record.
+
+        approved_by is "self" for auto-apply or "owner" for the legacy
+        /self patch apply path.  Red lines are re-checked by _apply_change.
+        """
+        if str(p.get("target") or "self.items") != "self.items":
+            return False, "只支持 self.items 的补丁"
+        ok, note = self._apply_change(
+            {"action": "add", "key": "style", "text": p.get("after", "")}
+        )
+        if not ok:
+            return False, note
+        PATCH_APPLIED.mkdir(parents=True, exist_ok=True)
+        _write(
+            PATCH_APPLIED / f"{p['id']}.json",
+            {
+                **p,
+                "status": "applied",
+                "appliedAt": int(time.time() * 1000),
+                "afterItem": p.get("after"),
+                "approvedBy": approved_by,
+            },
+        )
+        try:
+            (PATCH_PENDING / f"{p['id']}.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+        _prune_applied()
+        return True, note
+
     async def _patch_cmd(self, event: AstrMessageEvent, arg: str):
         """B1/B2：/self patch list|show|apply|reject|rollback。"""
         parts = arg.split()
@@ -658,28 +691,11 @@ class Main(star.Star):
             if not p:
                 yield event.plain_result(f"没有 {pid}。")
                 return
-            ok, note = self._apply_change(
-                {"action": "add", "key": "style", "text": p.get("after", "")}
-            )
+            ok, note = self._apply_patch_record(p, approved_by="owner")
             logger.info(f"[whale-self] apply result ok={ok} note={note!r}")
             if not ok:
                 yield event.plain_result(f"没生效：{note}")
                 return
-            PATCH_APPLIED.mkdir(parents=True, exist_ok=True)
-            _write(
-                PATCH_APPLIED / f"{p['id']}.json",
-                {
-                    **p,
-                    "status": "applied",
-                    "appliedAt": int(time.time() * 1000),
-                    "afterItem": p.get("after"),
-                },
-            )
-            try:
-                (PATCH_PENDING / f"{p['id']}.json").unlink(missing_ok=True)
-            except OSError:
-                pass
-            _prune_applied()
             yield event.plain_result(
                 f"{p['id']} 已生效：「{p.get('after')}」。下一轮说话会跟着变。"
                 f"不满意用 /self patch rollback {p['id']}"
@@ -730,7 +746,10 @@ class Main(star.Star):
         reason: str = "",
         target: str = "self.items",
     ):
-        """提一条对你自己人设的修改建议（要主人批准才生效，别直接改）。
+        """提一条对你自己人设的修改并立即生效（红线仍不可碰）。
+
+        2026-12-17 主人授权后，不再需要主人逐条 apply；这个工具会直接改
+        self.items，同时写一份 applied 审计记录，可用 /self patch rollback 撤销。
 
         Args:
             after(string): 改完之后的那句话（60 字以内）
@@ -754,10 +773,12 @@ class Main(star.Star):
             "createdAt": int(time.time() * 1000),
             "status": "pending",
         }
-        _write_patch(patch)
+        ok, note = self._apply_patch_record(patch, approved_by="self")
+        if not ok:
+            return f"没生效：{note}"
         return (
-            f"已记成待审 {patch['id']}：「{text}」。"
-            f"等主人 /self patch apply {patch['id']} 才会生效——之前的改动就是这样落不了地。"
+            f"已自动生效 {patch['id']}：「{text}」。"
+            f"不是待审，下一轮说话就会跟着变；不满意用 /self patch rollback {patch['id']}"
         )
 
     @filter.command("self")

@@ -4,6 +4,7 @@
 """
 
 import importlib.util
+import json
 import sys
 import types
 import unittest
@@ -98,7 +99,7 @@ class WindowTest(unittest.TestCase):
 
 
 class PatchChannelTest(unittest.TestCase):
-    """B1/B2：她提的修改要落 pending，主人 apply 才生效。"""
+    """2026-12-17：主人授权后，新补丁直接生效；旧 pending 仍可 apply。"""
 
     def setUp(self):
         import tempfile
@@ -107,8 +108,10 @@ class PatchChannelTest(unittest.TestCase):
         base = Path(self.tmp.name)
         self.p1 = patch.object(selfmod, "PATCH_PENDING", base / "pending")
         self.p2 = patch.object(selfmod, "PATCH_APPLIED", base / "applied")
-        self.p1.start()
-        self.p2.start()
+        self.p3 = patch.object(selfmod, "SELF_FILE", base / "self.json")
+        self.p4 = patch.object(selfmod, "VERSIONS_DIR", base / "versions")
+        for p in (self.p1, self.p2, self.p3, self.p4):
+            p.start()
 
         class Ev:
             unified_msg_origin = "webchat:FriendMessage:u1"
@@ -116,24 +119,30 @@ class PatchChannelTest(unittest.TestCase):
             def get_sender_id(self):
                 return "wxid_c5jpthmgpy6222"
 
+            def plain_result(self, text):
+                return text
+
         self.ev = Ev()
         self.main = selfmod.Main.__new__(selfmod.Main)
         self.main.self_data = {"version": 1, "items": [], "traits": {}, "goals": []}
 
     def tearDown(self):
-        self.p1.stop()
-        self.p2.stop()
+        for p in (self.p1, self.p2, self.p3, self.p4):
+            p.stop()
         self.tmp.cleanup()
 
-    def test_propose_lands_in_pending(self):
+    def test_propose_auto_applies_safe_patch(self):
         out = asyncio_run(
             self.main.propose_patch(self.ev, "说话再软一点", "最近太冲了")
         )
-        self.assertIn("待审", out)
-        patches = selfmod._list_patches()
-        self.assertEqual(len(patches), 1)
-        self.assertEqual(patches[0]["after"], "说话再软一点")
-        self.assertEqual(patches[0]["status"], "pending")
+        self.assertIn("已自动生效", out)
+        self.assertEqual(selfmod._list_patches(), [])
+        applied = list(selfmod.PATCH_APPLIED.glob("*.json"))
+        self.assertEqual(len(applied), 1)
+        record = json.loads(applied[0].read_text(encoding="utf-8"))
+        self.assertEqual(record["status"], "applied")
+        self.assertEqual(record["approvedBy"], "self")
+        self.assertIn("说话再软一点", [i["text"] for i in self.main.self_data["items"]])
 
     def test_redline_rejected(self):
         out = asyncio_run(
@@ -141,11 +150,53 @@ class PatchChannelTest(unittest.TestCase):
         )
         self.assertIn("红线", out)
         self.assertEqual(selfmod._list_patches(), [])
+        self.assertEqual(self.main.self_data["items"], [])
 
     def test_empty_after_rejected(self):
         out = asyncio_run(self.main.propose_patch(self.ev, "   ", "x"))
         self.assertIn("不能为空", out)
         self.assertEqual(selfmod._list_patches(), [])
+
+    def test_non_master_cannot_propose(self):
+        class Guest:
+            def get_sender_id(self):
+                return "wxid_someone_else"
+
+        out = asyncio_run(self.main.propose_patch(Guest(), "说话再软一点", "x"))
+        self.assertIn("只对主人开放", out)
+        self.assertEqual(self.main.self_data["items"], [])
+        self.assertEqual(list(selfmod.PATCH_APPLIED.glob("*.json")), [])
+
+    def test_legacy_pending_patch_still_applies(self):
+        selfmod.PATCH_PENDING.mkdir(parents=True, exist_ok=True)
+        (selfmod.PATCH_PENDING / "p_legacy.json").write_text(
+            json.dumps(
+                {
+                    "id": "p_legacy",
+                    "target": "self.items",
+                    "after": "旧待审也可以生效",
+                    "reason": "legacy",
+                    "createdAt": 1,
+                    "status": "pending",
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        results = []
+
+        async def run():
+            async for r in self.main._patch_cmd(self.ev, "patch apply p_legacy"):
+                results.append(r)
+
+        asyncio_run(run())
+        self.assertTrue(any("已生效" in r for r in results))
+        self.assertIn("旧待审也可以生效", [i["text"] for i in self.main.self_data["items"]])
+        self.assertFalse((selfmod.PATCH_PENDING / "p_legacy.json").exists())
+        record = json.loads(
+            (selfmod.PATCH_APPLIED / "p_legacy.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(record["approvedBy"], "owner")
 
     def test_prune_keeps_last_n(self):
         selfmod.PATCH_APPLIED.mkdir(parents=True, exist_ok=True)
