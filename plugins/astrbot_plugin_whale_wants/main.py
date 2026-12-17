@@ -31,6 +31,10 @@ DIARY_ARCHIVE = Path(r"D:\DeepSeekHarness\memory\日记")
 DIARY_DB = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_diary\data\memory.db"
 )
+TOOLBOX_DIR = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_toolbox\data\toolbox"
+)
+MASTER_WXID = "wxid_c5jpthmgpy6222"
 
 # 运行时走新家（旧家退役中，别再指回去）
 NODE = r"D:\whale-astrbot\runtime\node.exe"
@@ -43,6 +47,62 @@ UA = (
 DO_HOUR = 15
 DO_MIN = 0
 MAX_WANTS = 12
+
+# 结果里出现这些词，说明这次没做成；宁可标 blocked，也不能写成 done。
+# 注意：不要用单独的「没」，否则「没被带跑」这种也会误伤。
+RESULT_FAIL_MARKERS = (
+    "没找到",
+    "没看着",
+    "没看完",
+    "没看成",
+    "没看到",
+    "没练成",
+    "没学会",
+    "没查到",
+    "没搜到",
+    "没拿到",
+    "没做成",
+    "没成功",
+    "没完成",
+    "还没看",
+    "还没弄明白",
+    "没太弄明白",
+    "没弄明白",
+    "没太明白",
+    "没完全",
+)
+
+
+def _is_master(event) -> bool:
+    try:
+        return str(event.get_sender_id() or "") == MASTER_WXID
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _result_looks_failed(text: str) -> bool:
+    return any(w in str(text or "") for w in RESULT_FAIL_MARKERS)
+
+
+def _tool_snapshot() -> dict[str, int]:
+    """Return tool name -> tool.json mtime for tools she has made."""
+    out: dict[str, int] = {}
+    try:
+        if not TOOLBOX_DIR.exists():
+            return out
+        for d in TOOLBOX_DIR.iterdir():
+            if not d.is_dir():
+                continue
+            f = d / "tool.json"
+            if not f.exists():
+                continue
+            try:
+                out[d.name] = f.stat().st_mtime_ns
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return out
 
 
 def _run_browser(args: list[str], timeout: int = 150) -> dict:
@@ -128,20 +188,38 @@ class Main(star.Star):
         self._task = None
         self._running = False
         self._last_day = ""
+        self._last_master_event = None
         logger.info(f"[whale-wants] 心愿 {len(self.data.get('items') or [])} 条")
+
+    def _remember_master(self, event) -> None:
+        """Keep the latest master event so autonomy keeps identity/approval."""
+        if _is_master(event):
+            self._last_master_event = event
 
     # ---------- 注入 ----------
     @filter.on_llm_request()
     async def inject_wants(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
+        self._remember_master(event)
         items = self.data.get("items") or []
-        pending = [i for i in items if i.get("status") in ("want", "thought")]
+        pending = [
+            i for i in items if i.get("status") in ("want", "tool_need", "thought")
+        ]
         done = [i for i in items if i.get("status") == "done"][-2:]
+        labels = {"want": "想做", "tool_need": "缺工具", "thought": "只想过"}
         lines = []
         if pending:
             lines.append("【你自己想做的事】")
-            lines += [f"- {i.get('text')}" for i in pending[:4]]
+            lines += [
+                f"- [{labels.get(str(i.get('status')), '想做')}] {i.get('text')}"
+                for i in pending[:4]
+            ]
+            if any(i.get("status") == "tool_need" for i in pending):
+                lines.append(
+                    "（标了[缺工具]的：先 list_tools 看有没有现成的；没有就 make_tool，"
+                    "不要只停在想一想。）"
+                )
         if done:
             lines.append("【你自己做过的事】")
             lines += [f"- {i.get('text')}（{i.get('result') or '做完了'}）" for i in done]
@@ -151,7 +229,13 @@ class Main(star.Star):
     # ---------- 命令 ----------
     @filter.command("wants")
     async def wants_cmd(self, event: AstrMessageEvent, args: GreedyStr = ""):
-        arg = str(args or "").strip()
+        raw = str(getattr(event, "message_str", "") or "").strip()
+        words = raw.split()
+        if words and words[0].lstrip("/").startswith("wants"):
+            arg = " ".join(words[1:]).strip()
+        else:
+            arg = str(args or "").strip()
+        self._remember_master(event)
         if arg == "seed":
             item = await self._generate_wish()
             if item:
@@ -160,13 +244,71 @@ class Main(star.Star):
                 yield event.plain_result("这次没长出来（最近没有日记素材，或者生成的不合适）。")
             return
         if arg == "do":
-            before = len([i for i in (self.data.get("items") or []) if i.get("status") == "want"])
+            before = len(
+                [
+                    i
+                    for i in (self.data.get("items") or [])
+                    if i.get("status") in ("want", "tool_need")
+                ]
+            )
             await self._do_one()
-            after = len([i for i in (self.data.get("items") or []) if i.get("status") == "want"])
+            after = len(
+                [
+                    i
+                    for i in (self.data.get("items") or [])
+                    if i.get("status") in ("want", "tool_need")
+                ]
+            )
             if after < before:
-                yield event.plain_result("做完了一件，写在今天的「自己做的事」里了。")
+                yield event.plain_result(
+                    "处理了一件（做成了、造了工具，或者明确标成阻塞）。看 /wants。"
+                )
             else:
                 yield event.plain_result("没有可做的心愿，或者这次没生成出来。")
+            return
+        if arg == "tool" or arg.startswith("tool "):
+            if not _is_master(event):
+                yield event.plain_result("这个命令只对主人开放。")
+                return
+            target = arg[4:].strip()
+            items = self.data.setdefault("items", [])
+            item = None
+            if target:
+                item = next((i for i in items if str(i.get("id")) == target), None)
+            else:
+                thoughts = [i for i in items if i.get("status") == "thought"]
+                item = thoughts[-1] if thoughts else None
+            if not item:
+                yield event.plain_result(
+                    "没找到这条心愿。用法：/wants tool w_数字（不带编号则找最近一条 thought）"
+                )
+                return
+            if item.get("status") == "done":
+                yield event.plain_result("这条已经是 done 了，不用再做。")
+                return
+            item["status"] = "tool_need"
+            item["toolNeedAt"] = int(time.time() * 1000)
+            item.pop("blockedReason", None)
+            _save(self.data)
+            await self._do_tool_need(item, event=event)
+            status = str(item.get("status") or "")
+            if status == "done":
+                yield event.plain_result(
+                    f"工具缺口处理完了：{item.get('tool') or '已造工具'}"
+                    f"（{item.get('result') or '已自测'}）"
+                )
+            elif status == "thought":
+                yield event.plain_result(
+                    f"她判断这件事不能工具化，留作想想：{item.get('result') or ''}"
+                )
+            elif status == "blocked":
+                yield event.plain_result(
+                    f"这次没做成，标成 blocked：{item.get('blockedReason') or item.get('result') or ''}"
+                )
+            else:
+                yield event.plain_result(
+                    f"这次没做出来：{item.get('lastError') or '没有拿到结果'}"
+                )
             return
         if arg.startswith("add"):
             text = arg[3:].strip()
