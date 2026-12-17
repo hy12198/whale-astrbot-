@@ -143,6 +143,15 @@ class TestWants:
         put(files["WANTS_FILE"], {"items": [{"text": "没状态"}]})
         assert "没状态" not in alive._drive_context()
 
+    def test_tool_need_is_visible_with_label(self, files):
+        put(files["WANTS_FILE"], {"items": [{
+            "text": "回话前停三秒",
+            "status": "tool_need",
+        }]})
+        out = alive._drive_context()
+        assert "回话前停三秒" in out
+        assert "缺工具" in out
+
     def test_missing_text_does_not_crash(self, files):
         put(files["WANTS_FILE"], {"items": [{"status": "want"}]})
         assert isinstance(alive._drive_context(), str)

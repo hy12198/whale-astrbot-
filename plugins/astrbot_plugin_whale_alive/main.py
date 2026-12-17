@@ -389,12 +389,17 @@ def _drive_context(max_items: int = 5) -> str:
         parts.append("\n".join(lines))
 
     wants = _read_json(WANTS_FILE).get("items") or []
-    pending = [w for w in wants if str(w.get("status") or "") in ("want", "thought")]
+    pending = [
+        w
+        for w in wants
+        if str(w.get("status") or "") in ("want", "thought", "tool_need")
+    ]
     if pending:
-        parts.append(
-            "你想过但还没做的事：\n"
-            + "\n".join(f"- {w.get('text')}" for w in pending[-max_items:])
-        )
+        rows = []
+        for w in pending[-max_items:]:
+            label = "（缺工具）" if str(w.get("status") or "") == "tool_need" else ""
+            rows.append(f"- {w.get('text')}{label}")
+        parts.append("你想过但还没做的事：\n" + "\n".join(rows))
 
     promises = _read_json(PROMISES_FILE).get("items") or []
     opened = [x for x in promises if not x.get("done")]

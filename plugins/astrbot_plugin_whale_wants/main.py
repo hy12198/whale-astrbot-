@@ -105,6 +105,19 @@ def _tool_snapshot() -> dict[str, int]:
     return out
 
 
+def _append_self_action(result: str) -> None:
+    """写进「自己做的事」独立目录；不写 diary 正文文件。"""
+    try:
+        today = time.strftime("%Y-%m-%d")
+        actions_dir = DIARY_ARCHIVE / "self-actions"
+        actions_dir.mkdir(parents=True, exist_ok=True)
+        path = actions_dir / f"{today}.md"
+        with path.open("a", encoding="utf-8") as f:
+            f.write(f"- {result}\n")
+    except OSError as exc:
+        logger.warning(f"[whale-wants] 写日记失败: {exc}")
+
+
 def _run_browser(args: list[str], timeout: int = 150) -> dict:
     try:
         proc = subprocess.run(
@@ -333,11 +346,23 @@ class Main(star.Star):
             return
 
         items = self.data.get("items") or []
-        pending = [i for i in items if i.get("status") in ("want", "thought")]
+        pending = [
+            i for i in items if i.get("status") in ("want", "tool_need", "thought")
+        ]
+        blocked = [i for i in items if i.get("status") == "blocked"]
         done = [i for i in items if i.get("status") == "done"]
-        lines = [f"想做 {len(pending)} 件，做完 {len(done)} 件"]
+        labels = {"want": "想做", "tool_need": "缺工具", "thought": "只想过"}
+        lines = [
+            f"想做 {len(pending)} 件，做完 {len(done)} 件"
+            + (f"，阻塞 {len(blocked)} 件" if blocked else "")
+        ]
         for i in pending[:8]:
-            lines.append(f"- [想做] {i.get('text')}")
+            label = labels.get(str(i.get("status")), "想做")
+            lines.append(f"- [{label}] {i.get('text')}")
+        for i in blocked[:3]:
+            lines.append(
+                f"- [阻塞] {i.get('text')}：{i.get('blockedReason') or i.get('result') or ''}"
+            )
         for i in done[-3:]:
             lines.append(f"- [做完] {i.get('text')}：{i.get('result') or ''}")
         yield event.plain_result("\n".join(lines))
@@ -354,6 +379,7 @@ class Main(star.Star):
         Args:
             text(string): 心愿内容，40 字以内，写具体的事（不是「变强」这种空话）
         """
+        self._remember_master(event)
         text = str(text or "").strip()
         if not text:
             return "没说要记什么"
@@ -464,24 +490,28 @@ class Main(star.Star):
         logger.info(f"[whale-wants] 自己长出一个心愿：{text}")
         return item
 
-    async def _do_one_inner(self) -> None:
-        items = self.data.get("items") or []
-        # 只挑「真能去做」的 want；thought 是「想了但现有工具做不了」，
-        # 反复重想没有意义，别再占位。
-        todo = [i for i in items if i.get("status") == "want"]
-        if not todo:
-            # 心愿单空了就自己长一个——不然「自主」只能等主人说「我想…」，永远停摆
-            seeded = await self._generate_wish()
-            if seeded:
-                todo = [seeded]
-        if not todo:
-            return
-        item = todo[0]
-        text = str(item.get("text") or "")
+    async def _material_for(self, text: str) -> tuple[str, str, bool, str]:
+        """Try a wish with current tools.
 
-        # 先看能不能真去做：视频类走浏览器，搜索类走 Bing
-        material = ""
-        if any(w in text for w in ("视频", "B站", "b站", "看完", "番")):
+        Returns (kind, material, actually_done, why_not).  A missing-tool wish
+        is returned as kind="tool_gap" for the autonomous tool loop, not as a
+        fake done.
+        """
+        has_video = any(w in text for w in ("视频", "B站", "b站", "看完", "番"))
+        has_search = any(
+            w in text for w in ("搜", "查", "搞明白", "梗", "是什么", "为什么")
+        )
+        # If both are present, search first: the old code always opened the
+        # Bilibili homepage and then marked "看完某视频" as done.
+        if has_search:
+            material = await asyncio.to_thread(_search_web, text)
+            ok = (
+                bool(material)
+                and not material.startswith("搜索失败")
+                and material.strip() != "搜到的东西不多。"
+            )
+            return "search", material, ok, "" if ok else "搜索没拿到内容"
+        if has_video:
             opened = await asyncio.to_thread(
                 _run_browser, ["open", "https://www.bilibili.com"]
             )
@@ -491,22 +521,262 @@ class Main(star.Star):
                     + str(opened.get("error") or opened.get("detail") or "未知")[:80]
                     + "）。"
                 )
-            else:
-                snap = await asyncio.to_thread(_run_browser, ["snapshot"])
-                titles = []
-                for el in (snap or {}).get("elements") or []:
-                    t = str((el or {}).get("text") or "").strip()
-                    if len(t) >= 8 and t not in titles:
-                        titles.append(t)
-                material = (
-                    "你打开了 B 站首页，看到：" + "；".join(titles[:6])
-                    if titles
-                    else "你打开了 B 站首页，但什么都没抓到。"
-                )
-        elif any(w in text for w in ("搜", "查", "搞明白", "梗", "是什么", "为什么")):
-            material = await asyncio.to_thread(_search_web, text)
-        else:
-            material = "（这件事没法用现有工具真做，只能想一想）"
+                return "video", material, False, "浏览器没打开成功"
+            snap = await asyncio.to_thread(_run_browser, ["snapshot"])
+            titles = []
+            for el in (snap or {}).get("elements") or []:
+                t = str((el or {}).get("text") or "").strip()
+                if len(t) >= 8 and t not in titles:
+                    titles.append(t)
+            material = (
+                "你打开了 B 站首页，看到：" + "；".join(titles[:6])
+                if titles
+                else "你打开了 B 站首页，但什么都没抓到。"
+            )
+            # Only a wish explicitly about the homepage is satisfied here.
+            # "看完/找到某条视频" 不能因为抓到首页就标 done。
+            ok = ("首页" in text) and bool(titles)
+            return (
+                "video",
+                material,
+                ok,
+                "" if ok else "只打开了 B 站首页，没定位到要看的视频",
+            )
+        return "tool_gap", "（这件事没法用现有工具真做，只能想一想）", False, ""
+
+    def _tool_need_error(self, item: dict, reason: str) -> None:
+        """Record a failed autonomous attempt; do not pretend success."""
+        attempts = int(item.get("attempts") or 0) + 1
+        item["attempts"] = attempts
+        item["lastError"] = str(reason or "未知错误")[:300]
+        item["lastTriedAt"] = int(time.time() * 1000)
+        if attempts >= 3:
+            item["status"] = "blocked"
+            item["blockedReason"] = item["lastError"]
+        _save(self.data)
+
+    async def _do_tool_need(self, item: dict, event=None) -> None:
+        """Let the main agent try to close a missing-tool wish.
+
+        The normal wish runner is a plain llm_generate; it cannot call tools.
+        This uses AstrBot's tool loop with a fresh programmatic event whose
+        source is the last master message, so make_tool still passes its
+        master check.  No new permission path is created.
+        """
+        event = event or self._last_master_event
+        if event is None:
+            item["lastError"] = "还没有主人会话的权限上下文，等主人下次说话"
+            item["lastTriedAt"] = int(time.time() * 1000)
+            _save(self.data)
+            return
+        if not _is_master(event):
+            item["status"] = "blocked"
+            item["blockedReason"] = "当前会话不是主人，不能自动造工具"
+            _save(self.data)
+            return
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        platform = getattr(event, "platform_meta", None) or getattr(
+            event, "platform", None
+        )
+        if not umo or platform is None:
+            self._tool_need_error(item, "缺少会话/平台信息，造不了工具")
+            return
+
+        try:
+            from astrbot.core.agent.tool import ToolSet
+            from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
+            from astrbot.core.platform.message_session import MessageSession
+        except Exception as exc:  # noqa: BLE001
+            self._tool_need_error(item, f"工具循环接口不可用: {exc}")
+            return
+
+        text = str(item.get("text") or "")
+        try:
+            wake = AgentWakeupEvent(
+                context=self.context,
+                session=MessageSession.from_str(umo),
+                platform_meta=platform,
+                prompt=f"自主处理工具缺口：{text}",
+                source="plugin",
+                source_id="astrbot_plugin_whale_wants",
+                source_event=event,
+                role="admin",
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._tool_need_error(item, f"构造自主会话失败: {exc}")
+            return
+
+        names = {"list_tools", "make_tool", "use_tool", "drop_tool"}
+        try:
+            toolset = ToolSet()
+            for tool in self.context.get_llm_tool_manager().get_registered_tools():
+                if getattr(tool, "name", "") in names:
+                    toolset.add_tool(tool)
+        except Exception as exc:  # noqa: BLE001
+            self._tool_need_error(item, f"读取工具箱失败: {exc}")
+            return
+        if toolset.empty():
+            self._tool_need_error(item, "工具箱接口里没有 make_tool/list_tools")
+            return
+
+        try:
+            prov_id = await self.context.get_current_chat_provider_id(umo)
+        except Exception as exc:  # noqa: BLE001
+            self._tool_need_error(item, f"拿不到当前模型: {exc}")
+            return
+
+        before = _tool_snapshot()
+        prior = str(item.get("material") or item.get("lastError") or "")
+        prompt = (
+            f"这是你自己记下、后来卡在工具上的心愿：{text}\n"
+            f"上次没做成的材料：{prior[:300] or '（没有）'}\n\n"
+            "请处理这个工具缺口。先 list_tools 看看有没有现成工具；"
+            "只有确实没有现成工具时才 make_tool。"
+            "如果能造，就把工具造出来、自测并在最后说清工具名和用法；"
+            "如果这件事其实只能想一想、需要主人或现实体验，就不要造工具。"
+        )
+        system_prompt = (
+            "你就是鲸鲸。你在处理自己的心愿，不是主人派的任务；不需要再请示主人，"
+            "主人已经允许你自己造工具。\n"
+            "工具箱只够做小事：Python 参数化函数，30 秒内跑完，不能起子进程，"
+            "不能读系统敏感文件。\n"
+            "如果适合造工具，就 make_tool 并自测；如果实在不适合，不要硬造，"
+            "最后以「不能工具化：」开头说明原因。\n"
+            "不要改别的工具，不要动人格、主人、安全边界。"
+        )
+        try:
+            from astrbot.core.agent.hooks import BaseAgentRunHooks
+
+            class _ToolRecorder(BaseAgentRunHooks):
+                def __init__(self) -> None:
+                    self.calls: list[dict] = []
+
+                async def on_tool_end(
+                    self, run_context, tool, tool_args, tool_result
+                ) -> None:
+                    self.calls.append(
+                        {
+                            "name": str(getattr(tool, "name", "")),
+                            "args": json.dumps(
+                                tool_args or {}, ensure_ascii=False
+                            )[:200],
+                        }
+                    )
+
+            hooks = _ToolRecorder()
+        except Exception:  # noqa: BLE001
+            hooks = None
+
+        try:
+            resp = await self.context.tool_loop_agent(
+                event=wake,
+                chat_provider_id=prov_id,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                tools=toolset,
+                max_steps=8,
+                tool_call_timeout=120,
+                agent_hooks=hooks,
+                stream=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._tool_need_error(item, f"工具循环失败: {exc}")
+            return
+
+        final = (getattr(resp, "completion_text", "") or "").strip()
+        after = _tool_snapshot()
+        created = sorted(set(after) - set(before))
+        changed = sorted(
+            name
+            for name in set(after) & set(before)
+            if after[name] != before[name]
+        )
+        if hooks is not None and hooks.calls:
+            item["toolCalls"] = hooks.calls[:20]
+
+        if created or changed:
+            tool_names = created or changed
+            item["status"] = "done"
+            item["tool"] = (
+                tool_names[0] if len(tool_names) == 1 else ",".join(tool_names)
+            )
+            item["result"] = (
+                final or f"我为这件事造/修了工具：{', '.join(tool_names)}"
+            )[:300]
+            item["doneAt"] = int(time.time() * 1000)
+            item["material"] = str(item.get("material") or "")[:300]
+            item.pop("blockedReason", None)
+            _save(self.data)
+            _append_self_action(
+                f"为心愿「{text[:30]}」造/修了工具 {', '.join(tool_names)}"
+                + (f"：{final[:80]}" if final else "")
+            )
+            logger.info(f"[whale-wants] 工具缺口完成：{text[:30]} -> {tool_names}")
+            return
+
+        if final.startswith("不能工具化") or "不能工具化：" in final[:80]:
+            item["status"] = "thought"
+            item["result"] = final[:300]
+            item["lastTriedAt"] = int(time.time() * 1000)
+            _save(self.data)
+            logger.info(f"[whale-wants] 判定不能工具化：{text[:30]}")
+            return
+
+        item["status"] = "blocked"
+        item["blockedReason"] = (final or "工具没造出来，但模型没有说明原因")[:300]
+        item["result"] = final[:300]
+        item["lastTriedAt"] = int(time.time() * 1000)
+        item["attempts"] = int(item.get("attempts") or 0) + 1
+        _save(self.data)
+        logger.info(f"[whale-wants] 工具缺口没做成，标 blocked：{text[:30]}")
+
+    async def _do_one_inner(self) -> None:
+        items = self.data.get("items") or []
+        tool_todo = [i for i in items if i.get("status") == "tool_need"]
+
+        # Tool gaps can only be built with a master identity.  If we have one,
+        # handle the gap before ordinary wishes; if not, leave it pending and
+        # let ordinary wishes continue instead of blocking the whole list.
+        if tool_todo and self._last_master_event is not None:
+            await self._do_tool_need(tool_todo[0], event=self._last_master_event)
+            return
+
+        todo = [i for i in items if i.get("status") == "want"]
+        if not todo:
+            if tool_todo:
+                logger.info("[whale-wants] 工具缺口等待主人会话，本轮先不处理")
+                return
+            # 心愿单空了就自己长一个——不然「自主」只能等主人说「我想…」，永远停摆
+            seeded = await self._generate_wish()
+            if seeded:
+                todo = [seeded]
+        if not todo:
+            return
+        item = todo[0]
+        text = str(item.get("text") or "")
+
+        kind, material, ok, why_not = await self._material_for(text)
+        if kind == "tool_gap":
+            item["status"] = "tool_need"
+            item["toolNeedAt"] = int(time.time() * 1000)
+            item["material"] = material[:300]
+            item.pop("blockedReason", None)
+            _save(self.data)
+            logger.info(f"[whale-wants] 需要工具，转 tool_need：{text[:30]}")
+            if self._last_master_event is not None:
+                await self._do_tool_need(item, event=self._last_master_event)
+            return
+        if not ok:
+            item["status"] = "blocked"
+            item["blockedReason"] = why_not or "这次没做成"
+            item["result"] = ""
+            item["material"] = material[:300]
+            item["blockedAt"] = int(time.time() * 1000)
+            _save(self.data)
+            logger.info(
+                f"[whale-wants] 没做成，不标 done：{text[:30]} | {why_not}"
+            )
+            return
 
         prompt = (
             f"你之前记下了一件事想做：{text}。\n"
@@ -525,29 +795,24 @@ class Main(star.Star):
             return
         if not result:
             return
-        # 「只能想一想」不算做完：那是空口完成，跟编造没区别。
-        # 真做了才标 done，只想了标 thought，下一轮还能再做。
-        can_really_do = "没法用现有工具真做" not in material
         if len(result) < 15:
             logger.info(f"[whale-wants] 结果太短（{len(result)} 字），不标完成")
             return
-        if can_really_do:
-            item["status"] = "done"
-        else:
-            item["status"] = "thought"
+        # Even when the material came back, the model's own summary may say it
+        # still did not find/understand it.  Do not call that done.
+        if _result_looks_failed(result):
+            item["status"] = "blocked"
+            item["blockedReason"] = "结果里承认没做成/没达到；不标 done"
+            item["result"] = result[:300]
+            item["material"] = material[:300]
+            item["blockedAt"] = int(time.time() * 1000)
+            _save(self.data)
+            logger.info(f"[whale-wants] 结果承认没做成，不标 done：{text[:30]}")
+            return
+        item["status"] = "done"
         item["doneAt"] = int(time.time() * 1000)
         item["result"] = result[:120]
         item["material"] = material[:300]
         _save(self.data)
-        # 写进「自己做的事」独立目录——不能写日记正文文件，
-        # 那个文件由 whale_diary 用 write_text 整文件覆盖。
-        try:
-            today = time.strftime("%Y-%m-%d")
-            actions_dir = DIARY_ARCHIVE / "self-actions"
-            actions_dir.mkdir(parents=True, exist_ok=True)
-            path = actions_dir / f"{today}.md"
-            with path.open("a", encoding="utf-8") as f:
-                f.write(f"- {result}\n")
-        except OSError as exc:
-            logger.warning(f"[whale-wants] 写日记失败: {exc}")
+        _append_self_action(result)
         logger.info(f"[whale-wants] 完成心愿：{text[:30]}")
