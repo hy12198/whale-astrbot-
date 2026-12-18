@@ -879,6 +879,10 @@ class Main(star.Star):
         self.context = context
         self._task = None
         self._running = False
+        # C-18：深醒的自主工具循环需要最近一次主人消息作为权限上下文
+        # （与 whale_wants 的 _last_master_event 同一做法，不新增权限）。
+        self._last_master_event = None
+        self._live_tool_calls: list[dict] = []
         logger.info(f"[whale-alive] 中档已加载（间隔 {WAKE_GAP_HOURS}h / 每天 {MAX_LIVES_PER_DAY} 次），草稿在 {DRAFT_DIR}")
 
     # ---------- 主人的话进草稿 + 草稿回灌对话 ----------
@@ -900,6 +904,9 @@ class Main(star.Star):
             return
         if uid != MASTER_WXID:
             return
+        # C-18：留住主人最近一次消息的事件对象，深醒工具循环沿用它做
+        # 权限/平台上下文（不给自主行动开新权限）。
+        self._last_master_event = event
         text = (req.prompt or "").strip()
         if text and not text.startswith("/"):
             try:
@@ -1080,6 +1087,7 @@ class Main(star.Star):
         self._running = True
         self._decision = None
         self._timeline_rows_read = 0
+        self._live_tool_calls = []
         # 总深醒 ≤7 / 天：每次深醒都计数（系统那 3 次「干成实事」额度另算）
         try:
             st = _state()
@@ -1131,6 +1139,7 @@ class Main(star.Star):
                 "reason": decision.get("reason") or "",
                 "discarded_shown": bool(decision.get("discarded_shown")),
                 "task": task,
+                "toolCalls": list(getattr(self, "_live_tool_calls", []) or []),
                 "produced": produced,
             }
         )
@@ -1182,7 +1191,7 @@ class Main(star.Star):
         elif trigger == "guarantee":
             trigger_note = "你之前说过不想醒；今天 9 点后还没醒过，这是留的那一次保底深醒。\n"
 
-        # 1) 决定这次做什么：有 ≥2 个候选就必须「选一件、放掉其余」
+        # 1) 决定这次做什么：候选只作建议，不再强制三选一（C-18 主人定）
         drive = _drive_context()
         candidates = _build_candidates(3)
         discarded_view, pending = _pending_discarded(3)
@@ -1194,6 +1203,13 @@ class Main(star.Star):
             "discarded": [],
             "reason": "",
         }
+        suggestion_block = ""
+        if candidates:
+            suggestion_block = (
+                "最近挂心的事（只是提醒，不必限于这些，也不要求只做一件）：\n"
+                + "\n".join(f"{i + 1}. {c}" for i, c in enumerate(candidates))
+                + "\n\n"
+            )
         head = (
             f"你是鲸鲸。现在是 {time.strftime('%H:%M')}，又到你自己的时间了。{gap}\n"
             + trigger_note
@@ -1204,21 +1220,12 @@ class Main(star.Star):
             + f"这是你最近两天的日记：\n{diary or '（没有日记）'}\n\n"
             + (f"{drive}\n\n" if drive else "")
             + (f"{discarded_view}\n\n" if discarded_view else "")
-            + (
-                (
-                    "现在这几件事你都想做，但这次只能做一件：\n"
-                    + "\n".join(f"{i + 1}. {c}" for i, c in enumerate(candidates))
-                    + "\n\n选一件，其余的都放掉。只输出 JSON，不要别的字：\n"
-                    + '{"chose": "照抄你选的那一件的原文", "reason": "为什么选它（20 字内）"}'
-                )
-                if _choice_needed(candidates)
-                else (
-                    "从草稿里接着往下：可以继续上次没弄明白的，也可以新起一件；"
-                    "如果有主人留言，先看看要不要回应用。"
-                    "如果上面有你答应过主人、或者自己定了目标还没动的事，优先挑一件去做。"
-                    "只输出你现在想做的那一件小事，一句话，40 字以内，不要问主人。"
-                )
-            )
+            + suggestion_block
+            + "从草稿里接着往下：可以继续上次没弄明白的，也可以新起一件；"
+            "如果有主人留言，先看看要不要回应用。"
+            "这是你自己的时间，想做什么自己决定。"
+            "只输出你现在想做的那一件小事，一句话，40 字以内，不要问主人；"
+            "什么都不想做也可以写「发呆一会儿」。"
         )
         decide_prompt = head
         if idle_streak >= 2:
@@ -1227,55 +1234,40 @@ class Main(star.Star):
                 f"这次必须换一个完全不同的方向，别重复最近做过的：{recent[-3:]!r}"
             )
         raw = await self._llm(decide_prompt)
-        choice: tuple[str, list[str], str] | None = None
-        if _choice_needed(candidates):
-            picked, dropped, reason = _parse_choice_json(raw, candidates)
-            task = picked
-            if picked:
-                choice = (picked, dropped, reason)
-                snap = self._decision or {}
-                snap.update({"chose": picked, "discarded": dropped, "reason": reason})
-                self._decision = snap
-        else:
-            task = raw
-        task = task.strip().strip("「」\"'")
+        task = raw.strip().strip("「」\"'")
         if not task or len(task) > 60:
             logger.info(f"[whale-alive] 没想出要做的事：{task!r}")
             return False, ""
         if raw:
             _mark_reviewed(pending)
+        # 如果她恰好从候选里选了一条，仍记成一次取舍；不强制、不要求放掉其它。
+        choice: tuple[str, list[str], str] | None = None
+        if candidates:
+            for i, c in enumerate(candidates):
+                if task == str(c).strip():
+                    choice = (
+                        task,
+                        [x for j, x in enumerate(candidates) if j != i],
+                        "",
+                    )
+                    snap = self._decision or {}
+                    snap.update(
+                        {"chose": task, "discarded": choice[1], "reason": ""}
+                    )
+                    self._decision = snap
+                    break
         _maybe_record_choice(choice, today)
         if _is_repeat(task, recent):
             logger.info(f"[whale-alive] 和最近做过的重复，跳过：{task!r}")
             return False, task
         logger.info(f"[whale-alive] 醒着想做的事：{task}")
 
-        # 2) 调工具
-        material = ""
-        if any(w in task for w in ("视频", "B站", "b站", "看看", "刷")):
-            opened = await asyncio.to_thread(
-                _run_browser, ["open", "https://www.bilibili.com"]
-            )
-            if opened.get("ok"):
-                snap = await asyncio.to_thread(_run_browser, ["snapshot"])
-                titles = []
-                for el in (snap or {}).get("elements") or []:
-                    t = str((el or {}).get("text") or "").strip()
-                    if len(t) >= 8 and t not in titles:
-                        titles.append(t)
-                material = (
-                    "你打开了 B 站首页，看到：" + "；".join(titles[:6])
-                    if titles
-                    else "你打开了 B 站首页，但什么都没抓到。"
-                )
-            else:
-                material = f"浏览器没打开成功（{opened.get('error')}）。"
-        elif any(w in task for w in ("搜", "查", "搞明白", "是什么", "为什么", "怎么", "攻略")):
-            material = await asyncio.to_thread(_search_web, _keywords(task))
-        elif any(w in task for w in ("记忆", "记得", "之前", "翻", "想起")):
-            material = await asyncio.to_thread(_memory_hits, _keywords(task))
+        # 2) 自由行动：优先用 AstrBot 工具循环；拿不到主人上下文时退回旧路径
+        available, material, calls = await self._run_free_tool_loop(task, trigger)
+        if available:
+            self._live_tool_calls = calls
         else:
-            material = "（这件事不需要工具，你就自己想了一会儿。）"
+            material = await self._legacy_material(task)
 
         # 3) 写进草稿（接着写）
         write_prompt = (
@@ -1306,19 +1298,169 @@ class Main(star.Star):
         _append_draft_block(today, f"## {time.strftime('%H:%M')} 醒着\n{text}")
         logger.info(f"[whale-alive] 草稿已续写 {len(text)} 字")
 
+        tool_names = [
+            str(c.get("name") or "?")
+            for c in (getattr(self, "_live_tool_calls", []) or [])[:6]
+        ]
+        tools_note = ("（工具：" + "、".join(tool_names) + "）") if tool_names else ""
         try:
             SELF_ACTIONS.mkdir(parents=True, exist_ok=True)
             p = SELF_ACTIONS / f"{today}.md"
             with p.open("a", encoding="utf-8") as f:
-                f.write(f"- [{time.strftime('%H:%M')}] {task}：{text[:100]}\n")
+                f.write(
+                    f"- [{time.strftime('%H:%M')}] {task}：{text[:100]}{tools_note}\n"
+                )
         except OSError:
             pass
 
-        # 「不需要工具」= 只想了会儿，不算干了实事（不扣额度）
-        effective = bool(material) and "不需要工具" not in material
+        # 「不需要工具」= 只想了会儿，不算干了实事（不扣额度）。
+        # 工具循环路径：有真实工具调用才算做成了事。
+        if available:
+            effective = bool(self._live_tool_calls)
+        else:
+            effective = bool(material) and "不需要工具" not in material
         # 2026-12-18 主人定：深醒不用自动给主人发消息确认/汇报。
         # 后续是否联系主人，由 C-18 自由行动里她自己决定（目前不再自动 _maybe_share）。
         return effective, task
+
+    async def _run_free_tool_loop(
+        self, task: str, trigger: str = ""
+    ) -> tuple[bool, str, list[dict]]:
+        """C-18：深醒自由行动的通用工具循环。
+
+        返回 (是否已接管, 结果文本, 工具调用记录)。没有主人事件上下文/接口
+        不可用时返回 (False, "", [])，调用方退回旧的关键词路径。
+        """
+        event = getattr(self, "_last_master_event", None)
+        if event is None or getattr(self, "context", None) is None:
+            return False, "", []
+        try:
+            from astrbot.core.agent.tool import ToolSet
+            from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
+            from astrbot.core.platform.message_session import MessageSession
+        except Exception as exc:  # noqa: BLE001
+            logger.info(f"[whale-alive] 深醒工具循环接口不可用：{exc}")
+            return False, "", []
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        platform = getattr(event, "platform_meta", None) or getattr(
+            event, "platform", None
+        )
+        if not umo or platform is None:
+            return False, "", []
+        try:
+            wake_event = AgentWakeupEvent(
+                context=self.context,
+                session=MessageSession.from_str(umo),
+                platform_meta=platform,
+                prompt=f"自主行动：{task}",
+                source="plugin",
+                source_id="astrbot_plugin_whale_alive",
+                source_event=event,
+                role="admin",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.info(f"[whale-alive] 深醒工具循环构造事件失败：{exc}")
+            return False, "", []
+        try:
+            toolset = ToolSet()
+            for tool in self.context.get_llm_tool_manager().get_registered_tools():
+                toolset.add_tool(tool)
+        except Exception as exc:  # noqa: BLE001
+            logger.info(f"[whale-alive] 深醒读取工具集失败：{exc}")
+            return False, "", []
+        if toolset.empty():
+            return False, "", []
+        try:
+            prov_id = await self.context.get_current_chat_provider_id(umo)
+        except Exception as exc:  # noqa: BLE001
+            logger.info(f"[whale-alive] 深醒拿模型失败：{exc}")
+            return False, "", []
+
+        calls: list[dict] = []
+        try:
+            from astrbot.core.agent.hooks import BaseAgentRunHooks
+
+            class _ToolRecorder(BaseAgentRunHooks):
+                async def on_tool_end(
+                    self, run_context, tool, tool_args, tool_result
+                ) -> None:
+                    calls.append(
+                        {
+                            "name": str(getattr(tool, "name", "")),
+                            "args": json.dumps(
+                                tool_args or {}, ensure_ascii=False
+                            )[:200],
+                            "result": str(tool_result or "")[:300],
+                        }
+                    )
+
+            hooks = _ToolRecorder()
+        except Exception:  # noqa: BLE001
+            hooks = None
+        prompt = (
+            f"你刚才决定做：{task}\n"
+            "这是你自己的时间，不是主人派的任务。按自己的意愿去做："
+            "可以用工具，也可以不用；可以多步完成。"
+            "做不到就如实说，别编造结果。最后用几句话说明"
+            "你做了什么、看到或想到什么。"
+        )
+        system_prompt = (
+            "你就是鲸鲸。现在是你自己的时间，想做什么自己决定。\n"
+            "工具的红线、主人门禁、沙箱和现有权限都继续有效，不要绕过。\n"
+            "不要为了向主人确认深醒而发消息；"
+            "深醒本身不自动汇报，主人来消息仍即时回复。"
+        )
+        try:
+            resp = await self.context.tool_loop_agent(
+                event=wake_event,
+                chat_provider_id=prov_id,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                tools=toolset,
+                max_steps=8,
+                tool_call_timeout=120,
+                agent_hooks=hooks,
+                stream=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[whale-alive] 深醒工具循环失败：{exc}")
+            self._live_tool_calls = calls
+            return True, f"（工具循环出错：{exc}）", calls
+        material = str(getattr(resp, "completion_text", "") or "").strip()
+        if not material:
+            material = "（工具循环没有留下文字结果。）"
+        self._live_tool_calls = calls
+        if calls:
+            logger.info(
+                f"[whale-alive] 深醒工具调用 {len(calls)} 次："
+                + "、".join(c.get("name", "?") for c in calls[:8])
+            )
+        return True, material, calls
+
+    async def _legacy_material(self, task: str) -> str:
+        """旧的关键词路径；只在没有主人事件/工具循环接口时兜底。"""
+        if any(w in task for w in ("视频", "B站", "b站", "看看", "刷")):
+            opened = await asyncio.to_thread(
+                _run_browser, ["open", "https://www.bilibili.com"]
+            )
+            if opened.get("ok"):
+                snap = await asyncio.to_thread(_run_browser, ["snapshot"])
+                titles = []
+                for el in (snap or {}).get("elements") or []:
+                    t = str((el or {}).get("text") or "").strip()
+                    if len(t) >= 8 and t not in titles:
+                        titles.append(t)
+                return (
+                    "你打开了 B 站首页，看到：" + "；".join(titles[:6])
+                    if titles
+                    else "你打开了 B 站首页，但什么都没抓到。"
+                )
+            return f"浏览器没打开成功（{opened.get('error')}）。"
+        if any(w in task for w in ("搜", "查", "搞明白", "是什么", "为什么", "怎么", "攻略")):
+            return await asyncio.to_thread(_search_web, _keywords(task))
+        if any(w in task for w in ("记忆", "记得", "之前", "翻", "想起")):
+            return await asyncio.to_thread(_memory_hits, _keywords(task))
+        return "（这件事不需要工具，你就自己想了一会儿。）"
 
     async def _maybe_share(self, text: str, task: str) -> None:
         """A5：干成一件值得说的事，主动发一句（一天 ≤1 次，刚聊完不发）。"""

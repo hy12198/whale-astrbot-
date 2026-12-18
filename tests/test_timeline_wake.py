@@ -463,6 +463,41 @@ class DeepWakePromptTest(T1Base):
         self.assertNotIn("我想 20:30 再醒", draft)
         self.assertFalse(produced)
 
+    def test_free_tool_loop_is_used_and_no_forced_choice(self):
+        """C-18：深醒自由行动走工具循环，候选不再强制三选一。"""
+        prompts: list[str] = []
+
+        async def fake_llm(prompt: str) -> str:
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                return "查一下今天的新闻"
+            return "写完了。\n我想 21:00 再醒"
+
+        calls: list[str] = []
+
+        async def fake_loop(task: str, trigger: str = ""):
+            calls.append(task)
+            return (
+                True,
+                "查到了：今天没有大事。",
+                [{"name": "web_search", "args": "{}", "result": "no news"}],
+            )
+
+        main = alive.Main(None)
+        main._llm = fake_llm
+        main._run_free_tool_loop = fake_loop
+        with patch.object(alive, "_build_candidates", return_value=[]), patch.object(
+            alive, "_drive_context", return_value=""
+        ), patch.object(alive, "_pending_discarded", return_value=("", [])):
+            produced, task = asyncio.run(main._live_inner())
+        self.assertEqual(task, "查一下今天的新闻")
+        self.assertEqual(calls, ["查一下今天的新闻"])
+        self.assertTrue(produced)  # 有真实工具调用
+        self.assertIn("想做什么自己决定", prompts[0])
+        self.assertNotIn("只能做一件", prompts[0])
+        self.assertIn("查到了：今天没有大事", prompts[1])
+        self.assertEqual(main._live_tool_calls[0]["name"], "web_search")
+
 
 class PromptGuidanceTest(T1Base):
     """§3⑤：写日记的 prompt 末尾要有“顺手定闹钟”的入口。"""
