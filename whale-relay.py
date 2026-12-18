@@ -19,6 +19,7 @@ import json
 import os
 import random
 import re
+import sys
 import threading
 import time
 import uuid
@@ -27,6 +28,16 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import requests
+
+# C-16（2026-12-18）：stdout 在 DEVNULL/GBK 环境下无法 print emoji（🐟），
+# 以前 log() 里的 print 直接抛 UnicodeEncodeError，把 webhook 线程打死，
+# 桥接收到 RemoteDisconnected 并重试到过期。先重设输出编码，再兜 print。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
 
 ASTROBOT = "http://127.0.0.1:6185"
 KEY_FILE = r"D:\whale-astrbot\.api-key"
@@ -408,7 +419,11 @@ def _session_lock(session_id: str) -> threading.Lock:
 
 def log(msg: str) -> None:
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
-    print(line, flush=True)
+    # print 只是给前台/诊断用；不能再让 emoji/编码错误打断 webhook 请求（C-16）
+    try:
+        print(line, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
