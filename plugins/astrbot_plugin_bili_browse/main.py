@@ -1,7 +1,7 @@
 """鲸鲸自己刷 B 站（移植自 bili-browse 的简化版）。
 
-旧家版还会读字幕/评论/画面（依赖 read_video.py）；这里先用最小闭环：
-打开首页 → 收视频 → 记下来 → 聊天时能自然带一句。
+C-5：首页浏览仍是最小闭环；另复用旧家 read_video.py（B 站 MCP 引擎）
+提供 `bili_video` 工具，按 BV 号读信息/字幕（有才读）/热评/故事板画面。
 
 复用旧家资产（只读）：
   D:\\whale-astrbot\\runtime\\node.exe
@@ -25,6 +25,12 @@ NODE = r"D:\whale-astrbot\runtime\node.exe"
 BROWSER_CLI = r"D:\whale-astrbot\runtime\cli-anything\browser-cli.js"
 HOME = "https://www.bilibili.com"
 MASTER_WXID = "wxid_c5jpthmgpy6222"
+# C-5：复用旧家仍在跑的 B 站 MCP 引擎（读信息/字幕/热评/故事板画面）。
+VIDEO_PYTHON = r"C:\Users\Administrator\.dsh\bili-duty\.venv\Scripts\python.exe"
+VIDEO_HOME = r"C:\Users\Administrator\.dsh\bili-duty"
+VIDEO_SCRIPT = Path(__file__).parent / "read_video.py"
+SEARCH_SCRIPT = Path(__file__).parent / "search_video.py"
+VIDEO_TIMEOUT = 180
 
 
 def _is_master(event: AstrMessageEvent) -> bool:
@@ -73,6 +79,114 @@ def _collect(snapshot: dict) -> list[dict]:
         if len(text) > len(cur["title"]):
             cur["title"] = text
     return [v for v in by.values() if len(v["title"]) >= 6]
+
+
+def _read_video(bvid: str) -> dict:
+    """调用旧家 read_video.py（MCP 引擎），读一个 BV 的信息/字幕/热评/画面。"""
+    try:
+        proc = subprocess.run(
+            [VIDEO_PYTHON, str(VIDEO_SCRIPT), VIDEO_HOME, str(bvid)],
+            capture_output=True,
+            text=True,
+            timeout=VIDEO_TIMEOUT,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "读取超时"}
+    except OSError as exc:
+        return {"ok": False, "error": f"启动读视频引擎失败：{exc}"}
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    for line in reversed(lines):
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            if not data.get("ok") and not data.get("error"):
+                data["error"] = (proc.stderr or "").strip()[-200:]
+            return data
+    return {
+        "ok": False,
+        "error": f"读视频引擎没有返回 JSON（rc={proc.returncode}）：{(proc.stderr or '')[-200:]}",
+    }
+
+
+def _search_video(keyword: str, num: int = 5) -> dict:
+    """调用旧家 bili_search；返回 {ok, videos:[...]} 或 {ok:False,error}。"""
+    try:
+        proc = subprocess.run(
+            [VIDEO_PYTHON, str(SEARCH_SCRIPT), VIDEO_HOME, str(keyword), str(num)],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "B 站搜索超时"}
+    except OSError as exc:
+        return {"ok": False, "error": f"启动搜索失败：{exc}"}
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    for line in reversed(lines):
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            if not data.get("ok") and not data.get("error"):
+                data["error"] = (proc.stderr or "").strip()[-200:]
+            return data
+    return {"ok": False, "error": f"搜索没有返回 JSON（rc={proc.returncode}）：{(proc.stderr or '')[-200:]}"}
+
+
+def _format_video(data: dict) -> str:
+    info = data.get("info") or {}
+    lines: list[str] = []
+    title = str(info.get("title") or "").strip()
+    author = str(info.get("author") or "").strip()
+    if title:
+        lines.append(f"标题：{title}")
+    if author:
+        lines.append(f"UP 主：{author}")
+    stat = info.get("stat") or {}
+    bits = []
+    for key, label in (("view", "播放"), ("like", "点赞"), ("danmaku", "弹幕"), ("reply", "评论")):
+        if isinstance(stat.get(key), int):
+            bits.append(f"{label} {stat[key]}")
+    if bits:
+        lines.append("数据：" + "；".join(bits))
+    desc = str(info.get("description") or "").strip()
+    if desc:
+        lines.append("简介：" + desc[:800])
+    tags = info.get("tags") or []
+    if tags:
+        lines.append("标签：" + "、".join(str(t) for t in tags[:8]))
+    subtitle = data.get("subtitle") or {}
+    sub_text = str(subtitle.get("text") or "").strip()
+    if sub_text:
+        lines.append("字幕节选：" + sub_text[:1200])
+    else:
+        msg = str(subtitle.get("message") or subtitle.get("error") or "").strip()
+        lines.append("字幕：" + (msg or "没有拿到字幕") + "（没拿到字幕就照实说，不能假装看过）")
+    comments = (data.get("comments") or {}).get("comments") or []
+    if comments:
+        lines.append("热评节选：")
+        for c in comments[:5]:
+            who = str(c.get("user") or "").strip()
+            content = str(c.get("content") or "").strip().replace("\n", " ")
+            likes = c.get("like")
+            if content:
+                lines.append(
+                    f"- {who}（{likes} 赞）：{content[:220]}"
+                    if likes is not None
+                    else f"- {who}：{content[:220]}"
+                )
+    frames = data.get("frames") or {}
+    descs = frames.get("descriptions") or []
+    if descs:
+        lines.append("故事板画面：" + "；".join(str(d) for d in descs[:2]))
+    return "\n".join(lines)[:4000] or "视频读到了，但没有可读字段。"
 
 
 def _load_state() -> dict:
@@ -139,6 +253,70 @@ class Main(star.Star):
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[bili-browse] 自动刷新失败: {exc}")
             await asyncio.sleep(600)
+
+    @filter.llm_tool(name="bili_search")
+    async def bili_search(
+        self, event: AstrMessageEvent, keyword: str, num: str = "5"
+    ):
+        """按关键词搜 B 站视频，返回标题、BV 号、UP 主、播放和时长。
+
+        搜索失败或接口被风控时要如实说失败，不要猜 BV；拿到 BV 后用 bili_video 读正文。
+
+        Args:
+            keyword(string): 搜索关键词，例如「小天才手表」
+            num(string): 返回几条，1–10，默认 5
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        kw = str(keyword or "").strip()
+        if not kw:
+            return "要搜什么关键词？"
+        try:
+            n = min(10, max(1, int(str(num or "5"))))
+        except (TypeError, ValueError):
+            n = 5
+        data = await asyncio.to_thread(_search_video, kw, n)
+        if not data.get("ok") and not data.get("videos"):
+            return f"B 站搜索失败：{data.get('error') or '未知错误'}。可以手动给我 BV 号继续。"
+        videos = data.get("videos") or []
+        if not videos:
+            return "B 站搜索没有返回结果。"
+        lines = [f"B 站搜索「{kw}」找到 {len(videos)} 条："]
+        for i, v in enumerate(videos, 1):
+            bvid = str(v.get("bvid") or "").strip()
+            title = str(v.get("title") or "").strip()
+            author = str(v.get("author") or "").strip()
+            lines.append(
+                f"{i}. {title}（{bvid}）"
+                + (f" UP：{author}" if author else "")
+                + (f"；播放 {v.get('play')}" if v.get("play") is not None else "")
+                + (f"；时长 {v.get('duration')}" if v.get("duration") else "")
+            )
+        return "\n".join(lines)[:4000]
+
+    @filter.llm_tool(name="bili_video")
+    async def bili_video(
+        self, event: AstrMessageEvent, bvid: str = "", url: str = ""
+    ):
+        """按 BV 号或视频链接读 B 站视频：标题、UP、数据、简介、字幕（有才读）、热评、故事板画面。
+
+        没有字幕、视频没有封面帧或读取失败时，会明确告诉你没有，
+        不要在没读到的时候假装看过。只给标题时先用搜索工具找 BV，找不到就如实说。
+
+        Args:
+            bvid(string): BV 号，例如 BV1jpC9zuEPZ
+            url(string): 可选的完整视频链接（含 BV 号时也可）
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        target = str(bvid or url or "").strip()
+        m = re.search(r"BV[0-9A-Za-z]{10}", target)
+        if not m:
+            return "需要 BV 号或完整的视频链接；只有标题的话我拿不到 BV，不能乱猜。"
+        data = await asyncio.to_thread(_read_video, m.group(0))
+        if not data.get("ok"):
+            return f"读视频失败：{data.get('error') or '未知错误'}"
+        return _format_video(data)
 
     @filter.command("bili")
     async def bili(self, event: AstrMessageEvent):

@@ -1,0 +1,117 @@
+"""C-5：B 站视频读取工具的输出与能力口径。"""
+
+import asyncio
+import importlib.util
+import json
+import sys
+import types
+from pathlib import Path
+
+ROOT = Path(r"D:\whale-astrbot")
+PLUGIN = ROOT / "plugins" / "astrbot_plugin_bili_browse" / "main.py"
+
+
+def _stub_astrbot():
+    class _Star:
+        def __init__(self, *a, **k):
+            pass
+
+    class _Filter:
+        def __getattr__(self, _name):
+            return lambda *a, **k: (lambda fn: fn)
+
+    pkg = types.ModuleType("astrbot")
+    pkg.__path__ = []
+    api = types.ModuleType("astrbot.api")
+    api.logger = types.SimpleNamespace(
+        info=lambda *a, **k: None, warning=lambda *a, **k: None, debug=lambda *a, **k: None
+    )
+    api.star = types.SimpleNamespace(Star=_Star, Context=object)
+    event = types.ModuleType("astrbot.api.event")
+    event.AstrMessageEvent = object
+    event.filter = _Filter()
+    provider = types.ModuleType("astrbot.api.provider")
+    provider.ProviderRequest = object
+    for name, mod in {
+        "astrbot": pkg,
+        "astrbot.api": api,
+        "astrbot.api.event": event,
+        "astrbot.api.provider": provider,
+    }.items():
+        sys.modules[name] = mod
+
+
+def _load():
+    _stub_astrbot()
+    spec = importlib.util.spec_from_file_location("bili_video_under_test", PLUGIN)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+bili = _load()
+
+
+class _Event:
+    def get_sender_id(self):
+        return bili.MASTER_WXID
+
+
+def test_format_video_has_supported_fields_and_honest_subtitle():
+    out = bili._format_video({
+        "ok": True,
+        "info": {
+            "title": "测试视频",
+            "author": "某 UP",
+            "stat": {"view": 100, "like": 5, "danmaku": 3, "reply": 2},
+            "description": "简介",
+            "tags": ["标签A"],
+        },
+        "subtitle": {"message": "该视频没有字幕"},
+        "comments": {"comments": [{"user": "甲", "content": "热评", "like": 9}]},
+        "frames": {"descriptions": ["画面里有一张桌子"]},
+    })
+    assert "标题：测试视频" in out
+    assert "UP 主：某 UP" in out
+    assert "播放 100" in out
+    assert "该视频没有字幕" in out
+    assert "不能假装" in out
+    assert "热评" in out
+    assert "画面里有一张桌子" in out
+
+
+def test_bili_video_tool_rejects_missing_bv_and_formats(monkeypatch):
+    main = bili.Main(None)
+    monkeypatch.setattr(bili, "_read_video", lambda bvid: {
+        "ok": True,
+        "bvid": bvid,
+        "info": {"title": "读到了", "author": "UP"},
+        "subtitle": {"text": "字幕正文"},
+    })
+    bad = asyncio.run(main.bili_video(_Event(), bvid="没有 BV"))
+    assert "需要 BV" in bad
+    good = asyncio.run(main.bili_video(_Event(), url="https://www.bilibili.com/video/BV1jpC9zuEPZ/"))
+    assert "标题：读到了" in good
+    assert "字幕节选：字幕正文" in good
+
+
+def test_bili_search_tool_returns_bv_and_handles_error(monkeypatch):
+    main = bili.Main(None)
+    monkeypatch.setattr(bili, "_search_video", lambda keyword, num=5: {
+        "ok": True,
+        "videos": [
+            {"bvid": "BV1jpC9zuEPZ", "title": "小天才手表", "author": "王小七Fire",
+             "play": 100, "duration": "17:10"},
+        ],
+    })
+    out = asyncio.run(main.bili_search(_Event(), "小天才手表", "3"))
+    assert "BV1jpC9zuEPZ" in out
+    assert "小天才手表" in out
+    assert "UP：王小七Fire" in out
+    monkeypatch.setattr(bili, "_search_video", lambda keyword, num=5: {
+        "ok": False, "error": "412 风控",
+    })
+    err = asyncio.run(main.bili_search(_Event(), "小天才手表", "3"))
+    assert "B 站搜索失败" in err
+    assert "412" in err
+    assert "BV" in err
