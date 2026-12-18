@@ -69,6 +69,14 @@ MAX_ITEMS = 40
 MAX_TEXT = 80
 
 REDLINE = ("名字", "别名", "你是小鲸鱼", "身份", "主人", "安全", "边界", "系统")
+# 人设卡正文自改：除红线外开放。名字/别名/称呼/主人关系/安全边界/系统硬性要求
+# 这些词或短语一出现就拒绝（2026-12-18 主人授权）。
+PERSONA_REDLINE_EXTRA = ("小鲸鱼", "Whaley", "鲸鲸", "小鲸娘", "鲸鱼娘", "小鲸", "称呼", "硬性要求")
+
+
+def _persona_redline_hit(text: str) -> bool:
+    s = str(text or "")
+    return _check_redline(s) or any(w in s for w in PERSONA_REDLINE_EXTRA)
 
 # 主人反馈检测（任务 1：反馈闭环）
 FEEDBACK_NEG = (
@@ -720,6 +728,23 @@ class Main(star.Star):
             if not isinstance(d, dict):
                 yield event.plain_result(f"没有 {pid} 的生效记录。")
                 return
+            if str(d.get("kind") or "") == "persona":
+                pm = getattr(self.context, "persona_manager", None)
+                persona_id = str(d.get("personaId") or "")
+                before = d.get("beforePrompt")
+                if pm is None or not persona_id or not isinstance(before, str):
+                    yield event.plain_result(f"{pid} 的人设回退信息不完整。")
+                    return
+                try:
+                    await pm.update_persona(persona_id, system_prompt=before)
+                except Exception as exc:  # noqa: BLE001
+                    yield event.plain_result(f"人设回退失败：{exc}")
+                    return
+                d["status"] = "reverted"
+                d["revertedAt"] = int(time.time() * 1000)
+                _write(f, d)
+                yield event.plain_result(f"{pid} 已回退人设卡。")
+                return
             items = self.self_data.get("items") or []
             target = str(d.get("afterItem") or "")
             before = len(items)
@@ -759,7 +784,7 @@ class Main(star.Star):
         if not _is_master(event):
             return "这个工具只对主人开放。"
         if str(target) != "self.items":
-            return "现在只能提 self.items 的修改（人设正文要主人手动保存）。"
+            return "propose_patch 只支持 self.items；人设卡正文用 propose_persona_patch 改。"
         text = str(after or "").strip()[:MAX_TEXT]
         if not text:
             return "改后的内容不能为空。"
@@ -779,6 +804,109 @@ class Main(star.Star):
         return (
             f"已自动生效 {patch['id']}：「{text}」。"
             f"不是待审，下一轮说话就会跟着变；不满意用 /self patch rollback {patch['id']}"
+        )
+
+    async def _persona_target(self, event: AstrMessageEvent):
+        """当前会话选中的鲸鲸人设卡；拿不到就返回错误文案。"""
+        pm = getattr(self.context, "persona_manager", None)
+        if pm is None:
+            return None, None, "人设管理器不可用"
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        platform_name = ""
+        try:
+            platform_name = str(event.get_platform_name() or "")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            pid, _selected, _ = await pm.resolve_selected_persona(
+                umo=umo, platform_name=platform_name
+            )
+        except Exception as exc:  # noqa: BLE001
+            return None, None, f"解析当前人设失败：{exc}"
+        if not pid or pid in ("default", "_chatui_default_"):
+            return None, None, f"当前会话人设是 {pid!r}，不能自动改"
+        try:
+            persona = await pm.get_persona(pid)
+        except Exception as exc:  # noqa: BLE001
+            return None, None, f"读不到当前人设：{exc}"
+        if not persona:
+            return None, None, "读不到当前人设"
+        return pm, (pid, persona), ""
+
+    @filter.llm_tool(name="propose_persona_patch")
+    async def propose_persona_patch(
+        self,
+        event: AstrMessageEvent,
+        old: str,
+        new: str,
+        reason: str = "",
+    ):
+        """改你自己的人设卡正文：把原句 old 替换成 new，立即生效（红线仍不可碰）。
+
+        2026-12-18 主人授权：人设卡正文除红线外可以自己改。名字/别名/称呼/
+        主人关系/安全边界/系统硬性要求这些红线词涉及的句子不能动。
+        改完写审计记录，可用 /self patch rollback <id> 回退。
+
+        Args:
+            old(string): 要替换的原句/原段（必须和当前人设卡原文一致，且只出现一次）
+            new(string): 替换后的文字（可留空表示删除）
+            reason(string): 为什么想这么改
+        """
+        if not _is_master(event):
+            return "这个工具只对主人开放。"
+        pm, target, err = await self._persona_target(event)
+        if err:
+            return err
+        persona_id, persona = target
+        current = str(getattr(persona, "system_prompt", "") or "")
+        old_text = str(old or "")
+        new_text = str(new or "")
+        if not old_text.strip():
+            return "old 不能为空。"
+        if len(old_text) > 1000 or len(new_text) > 2000:
+            return "一次改的片段太长了（old≤1000 字、new≤2000 字）。"
+        if old_text not in current:
+            return "找不到原句，old 必须和当前人设卡原文完全一致。"
+        if current.count(old_text) != 1:
+            return "原句出现不止一次，请换一段更唯一的文字。"
+        if _persona_redline_hit(old_text):
+            return "这段属于红线（名字/称呼/主人/安全/边界/系统），不能改。"
+        if _persona_redline_hit(new_text):
+            return "改后的文字碰到红线（名字/称呼/主人/安全/边界/系统），不能写进去。"
+        if old_text == new_text:
+            return "没改。"
+        updated = current.replace(old_text, new_text, 1)
+        if len(updated) < 300 or len(updated) > 12000:
+            return "改完后的人设卡长度不合理，没生效。"
+        try:
+            await pm.update_persona(persona_id, system_prompt=updated)
+        except Exception as exc:  # noqa: BLE001
+            return f"没生效：{exc}"
+        patch = {
+            "id": _patch_id(),
+            "kind": "persona",
+            "target": "self.persona",
+            "personaId": persona_id,
+            "old": old_text[:1000],
+            "new": new_text[:2000],
+            "reason": str(reason or "")[:200],
+            "createdAt": int(time.time() * 1000),
+            "status": "applied",
+            "appliedAt": int(time.time() * 1000),
+            "approvedBy": "self",
+            "beforePrompt": current,
+            "afterPrompt": updated,
+        }
+        PATCH_APPLIED.mkdir(parents=True, exist_ok=True)
+        _write(PATCH_APPLIED / f"{patch['id']}.json", patch)
+        _prune_applied()
+        logger.info(
+            f"[whale-self] persona 自改生效 pid={persona_id} id={patch['id']} "
+            f"old={old_text[:30]!r} new={new_text[:30]!r}"
+        )
+        return (
+            f"已自动生效 {patch['id']}：人设卡「{old_text[:24]}…」→"
+            f"「{new_text[:24]}…」。可 /self patch rollback {patch['id']}"
         )
 
     @filter.command("self")

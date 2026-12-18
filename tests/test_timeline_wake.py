@@ -291,48 +291,59 @@ class WakeBoundaryTest(T1Base):
         self.assertEqual(info["at"], now + 2 * 3600 * 1000)
         self.assertEqual(wake.load()["at"], now + 60_000 + 3 * 3600 * 1000)
 
-    def test_fourth_alarm_today_is_rejected(self):
-        """验收 5：已有 3 次她设的闹钟 → 第 4 次被拒。"""
+    def test_seventh_alarm_today_is_rejected(self):
+        """2026-12-18 主人定：自定醒上限 6 次，第 7 次被拒。"""
         now = _ts(9, 0)
-        for i in range(3):
+        for i in range(6):
             res = wake.set_wake("2 小时后", f"第 {i + 1} 次", now_ms=now + i * 1000)
             self.assertTrue(res["ok"], res.get("note"))
         at_before = wake.load()["at"]
-        res = wake.set_wake("1 小时后", "第四次", now_ms=now + 5000)
+        res = wake.set_wake("1 小时后", "第七次", now_ms=now + 7000)
         self.assertFalse(res["ok"])
-        self.assertIn("最多加 3 次", res["note"])
+        self.assertIn("最多加 6 次", res["note"])
         self.assertEqual(wake.load()["at"], at_before)
 
-    def test_rest_is_recorded_and_does_not_break_daily_guarantee(self):
-        """验收 8：不想醒 → 记录，但 09:00 后保底一次深醒仍在。"""
+    def test_rest_silences_system_and_fallback(self):
+        """2026-12-18 主人定：说「不想醒」后彻底静默（无 9 点保底/兜底/系统节奏）。"""
         rest_at = _ts(8, 0)
         res = wake.set_wake("不想醒", "今天想歇着", now_ms=rest_at)
         self.assertTrue(res["ok"])
         data = wake.load()
         self.assertTrue(data["rest"])
         self.assertEqual(data["at"], 0)
+        self.assertIn("系统不会再自动叫醒", res["note"])
 
         self.assertEqual(alive._pick_wake_trigger(_ts(8, 30), {}, data), "")
-        self.assertEqual(alive._pick_wake_trigger(_ts(10, 0), {}, data), "guarantee")
-        # 9 点后已经醒过一次 → 不再保底
-        woken = {"lastLiveAt": _ts(9, 30), "deepWakes": {"2026-12-15": 1}}
-        self.assertEqual(alive._pick_wake_trigger(_ts(10, 0), woken, data), "")
+        self.assertEqual(alive._pick_wake_trigger(_ts(10, 0), {}, data), "")
+        # 12 小时兜底也不触发
+        st = {"lastLiveAt": _ts(2, 0), "deepWakes": {"2026-12-15": 1}}
+        self.assertEqual(alive._pick_wake_trigger(_ts(16, 0), st, data), "")
+
+    def test_rest_still_allows_her_own_alarm(self):
+        """rest 只管系统；她自己定的闹钟仍会叫醒。"""
+        data = wake.load()
+        data.update({"rest": True, "at": _ts(10, 0), "pending": [{"at": _ts(10, 0), "why": "自己定的"}]})
+        wake.save(data)
+        st = {"lastLiveAt": _ts(8, 0), "deepWakes": {"2026-12-15": 1}}
+        self.assertEqual(
+            alive._pick_wake_trigger(_ts(10, 0), st, wake.load()), "alarm"
+        )
 
     def test_every_deep_wake_has_thirty_minute_min_gap(self):
-        """两次深醒之间至少 30 分钟——保底深醒也不能在 10 分钟后再叫一次。"""
-        wake.set_wake("不想醒", now_ms=_ts(8, 0))
-        data = wake.load()
-        st = {"lastLiveAt": _ts(8, 50)}
-        self.assertEqual(alive._pick_wake_trigger(_ts(9, 0), st, data), "")
-        self.assertEqual(alive._pick_wake_trigger(_ts(9, 20), st, data), "guarantee")
+        """两次深醒之间至少 30 分钟（自己的闹钟也受这个间隔约束）。"""
+        data = {"at": _ts(9, 20), "why": "想醒"}
+        st = {"lastLiveAt": _ts(8, 55), "deepWakes": {"2026-12-15": 1}}
+        self.assertEqual(alive._pick_wake_trigger(_ts(9, 20), st, data), "")
+        st2 = {"lastLiveAt": _ts(8, 50), "deepWakes": {"2026-12-15": 1}}
+        self.assertEqual(alive._pick_wake_trigger(_ts(9, 20), st2, data), "alarm")
 
     def test_rest_does_not_get_extra_twelve_hour_fallback(self):
-        """说了不想醒，就不能 12 小时兜底再多叫一次——只留 09:00 后那一次保底。"""
+        """说了不想醒，12 小时兜底也不能再多叫一次。"""
         data = wake.load()
         data["rest"] = True
         wake.save(data)
         st = {"lastLiveAt": _ts(2, 0), "deepWakes": {"2026-12-15": 1}}
-        self.assertEqual(alive._pick_wake_trigger(_ts(16, 0), st, data), "guarantee")
+        self.assertEqual(alive._pick_wake_trigger(_ts(16, 0), st, data), "")
 
 
 class WakeSchedulerTest(T1Base):
@@ -347,14 +358,17 @@ class WakeSchedulerTest(T1Base):
         wd = {"at": _ts(15, 0), "why": "想看看那个视频讲完没有"}
         self.assertEqual(alive._pick_wake_trigger(now, st, wd), "alarm")
 
-    def test_total_deep_wakes_capped_at_six(self):
+    def test_total_deep_wakes_capped_at_seven(self):
+        """2026-12-18 主人定：总深醒上限 7。"""
         now = _ts(15, 5)
         st = {
             "lastLiveAt": _ts(14, 0),
-            "deepWakes": {"2026-12-15": 6},
+            "deepWakes": {"2026-12-15": 7},
         }
         wd = {"at": _ts(15, 0), "why": "x"}
         self.assertEqual(alive._pick_wake_trigger(now, st, wd), "")
+        st["deepWakes"]["2026-12-15"] = 6
+        self.assertEqual(alive._pick_wake_trigger(now, st, wd), "alarm")
 
     def test_twelve_hour_fallback(self):
         now = _ts(15, 0)

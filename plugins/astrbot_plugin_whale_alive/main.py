@@ -73,7 +73,7 @@ ACTIVE_END = 22 * 60 + 30  # 22:30
 MAX_DRAFT_CHARS = 5000
 
 # T-1（2026-12-15）：她的时间
-MAX_DEEP_WAKES_PER_DAY = 6   # 系统 3 + 她自己 3
+MAX_DEEP_WAKES_PER_DAY = 7   # 2026-12-18 主人定：总深醒上限 7（系统 3 + 她自己最多 6）
 MSG_DB = Path(r"D:\whale-astrbot\AstrBot\data\data_v4.db")
 BILI_STATE = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_bili_browse\data\state.json"
@@ -753,8 +753,9 @@ def _today_at_ms(now_ms: int, hh: int, mm: int = 0) -> int:
 def _pick_wake_trigger(now_ms: int, st: dict, wd: dict) -> str:
     """决定这次要不要深醒、被谁叫醒。返回 alarm/fallback/guarantee/system/''。
 
-    顺序：她自己的闹钟 > 不想醒时的每日保底 > 12 小时兜底 > 系统默认节奏。
-    主人消息不经过这里（AstrBot 对话链路永远即时回复）。
+    顺序：她自己的闹钟 > rest 静默 > 12 小时兜底 > 系统默认节奏。
+    rest 期间系统/兜底/保底都不再自动叫醒；主人消息永远能叫醒，
+    她自己定闹钟算「自己想醒来」（且 set_wake 会清除 rest）。
     """
     now_ms = int(now_ms)
     lt = time.localtime(now_ms / 1000)
@@ -767,18 +768,16 @@ def _pick_wake_trigger(now_ms: int, st: dict, wd: dict) -> str:
     rest = bool((wd or {}).get("rest"))
     at = int((wd or {}).get("at") or 0)
     gap_min = wake.MIN_DEEP_GAP_MIN * 60 * 1000
-    # 最早间隔 30 分钟：两次深醒之间（她自己的闹钟、保底、兜底都算）
+    # 最早间隔 30 分钟：两次深醒之间（她自己的闹钟、兜底、系统都算）
     if last and now_ms - last < gap_min:
         return ""
 
-    # 1) 她自己的闹钟（每天最多 +3 次由 wake.set_wake 控制；这里只看到点没到点）
-    if at and not rest and at <= now_ms and (not last or now_ms - last >= gap_min):
+    # 1) 她自己的闹钟（每天最多 +6 次由 wake.set_wake 控制；这里只看到点没到点）
+    # rest 期间也允许：这是她自己决定要醒，不是系统叫。
+    if at and at <= now_ms and (not last or now_ms - last >= gap_min):
         return "alarm"
-    # 2) 她说「不想醒」：尊重 —— 只留每天 09:00 后的那一次保底，不再加 12 小时兜底
-    nine = _today_at_ms(now_ms, 9, 0)
+    # 2) 她说「不想醒」：系统侧彻底静默（无 9 点保底、无 12 小时兜底、无系统节奏）
     if rest:
-        if now_ms >= nine and (not last or last < nine):
-            return "guarantee"
         return ""
     # 3) 最长睡眠兜底：超过 12 小时没醒过，自动醒一次
     if last and now_ms - last >= wake.FALLBACK_HOURS * 3600 * 1000:
@@ -964,7 +963,7 @@ class Main(star.Star):
     async def set_wake(self, event: AstrMessageEvent, when: str, why: str = ""):
         """给自己定下一次醒来的时间（不是提醒主人，是你自己想醒）。
 
-        想什么时候醒就设；最早 30 分钟后，最长 12 小时，一天最多加 3 次。
+        想什么时候醒就设；最早 30 分钟后，最长 12 小时，一天最多加 6 次。
         如果今天不想被系统叫醒，when 写「不想醒」。
 
         Args:
@@ -1028,7 +1027,7 @@ class Main(star.Star):
                     lives = dict(st.get("lives") or {})
                     if produced:
                         # A3：只有「系统节奏」才扣系统那 3 次额度；
-                        # 她自己的闹钟 / 兜底 / 保底不占系统额度（总上限 6 另管）
+                        # 她自己的闹钟 / 兜底不占系统额度（总上限 7 另管）
                         if trigger == "system":
                             lives[today] = int(lives.get(today) or 0) + 1
                         st["idleStreak"] = 0
@@ -1081,7 +1080,7 @@ class Main(star.Star):
         self._running = True
         self._decision = None
         self._timeline_rows_read = 0
-        # 总深醒 ≤6 / 天：每次深醒都计数（系统那 3 次「干成实事」额度另算）
+        # 总深醒 ≤7 / 天：每次深醒都计数（系统那 3 次「干成实事」额度另算）
         try:
             st = _state()
             day = _today()
@@ -1317,8 +1316,8 @@ class Main(star.Star):
 
         # 「不需要工具」= 只想了会儿，不算干了实事（不扣额度）
         effective = bool(material) and "不需要工具" not in material
-        if effective:
-            await self._maybe_share(text, task)
+        # 2026-12-18 主人定：深醒不用自动给主人发消息确认/汇报。
+        # 后续是否联系主人，由 C-18 自由行动里她自己决定（目前不再自动 _maybe_share）。
         return effective, task
 
     async def _maybe_share(self, text: str, task: str) -> None:

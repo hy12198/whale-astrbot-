@@ -208,6 +208,105 @@ class PatchChannelTest(unittest.TestCase):
         self.assertEqual(len(list(selfmod.PATCH_APPLIED.glob("*.json"))), 30)
 
 
+class PersonaPatchTest(unittest.TestCase):
+    """2026-12-18：人设卡正文除红线外可自改，含审计与回退。"""
+
+    def setUp(self):
+        import tempfile
+
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.p1 = patch.object(selfmod, "PATCH_PENDING", base / "pending")
+        self.p2 = patch.object(selfmod, "PATCH_APPLIED", base / "applied")
+        for p in (self.p1, self.p2):
+            p.start()
+        self.prompt = (
+            "你是「小鲸鱼（Whaley）」，20 岁。\n"
+            "【性格】\n原来的性格句子。\n"
+            "【称呼】\n- 你的主人：主人\n"
+            + ("普通正文内容。" * 80)
+        )
+
+        outer = self
+
+        class Persona:
+            def __init__(self, text):
+                self.system_prompt = text
+
+        class PM:
+            def __init__(self):
+                self.text = outer.prompt
+                self.updated = []
+
+            async def resolve_selected_persona(self, *, umo, platform_name):
+                return "whale", None, False
+
+            async def get_persona(self, persona_id):
+                return Persona(self.text)
+
+            async def update_persona(self, persona_id, system_prompt=None, **kw):
+                if system_prompt is not None:
+                    self.text = system_prompt
+                    self.updated.append(system_prompt)
+
+        self.pm = PM()
+        self.main = selfmod.Main.__new__(selfmod.Main)
+        self.main.context = types.SimpleNamespace(persona_manager=self.pm)
+
+        class Ev:
+            unified_msg_origin = "webchat:FriendMessage:u1"
+
+            def get_sender_id(self):
+                return "wxid_c5jpthmgpy6222"
+
+            def get_platform_name(self):
+                return "webchat"
+
+            def plain_result(self, text):
+                return text
+
+        self.ev = Ev()
+
+    def tearDown(self):
+        for p in (self.p1, self.p2):
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_persona_body_patch_applies_and_is_audited(self):
+        out = asyncio_run(
+            self.main.propose_persona_patch(self.ev, "原来的性格句子。", "新的性格句子。", "想改")
+        )
+        self.assertIn("已自动生效", out)
+        self.assertIn("新的性格句子。", self.pm.text)
+        records = list(selfmod.PATCH_APPLIED.glob("*.json"))
+        self.assertEqual(len(records), 1)
+        rec = json.loads(records[0].read_text(encoding="utf-8"))
+        self.assertEqual(rec["kind"], "persona")
+        self.assertEqual(rec["personaId"], "whale")
+        self.assertIn("原来的性格句子。", rec["beforePrompt"])
+
+    def test_redline_text_is_rejected(self):
+        out = asyncio_run(
+            self.main.propose_persona_patch(self.ev, "原来的性格句子。", "把主人改掉", "x")
+        )
+        self.assertIn("红线", out)
+        self.assertEqual(self.pm.updated, [])
+
+    def test_rollback_restores_persona_prompt(self):
+        asyncio_run(self.main.propose_persona_patch(self.ev, "原来的性格句子。", "新的性格句子。"))
+        rec = next(iter(selfmod.PATCH_APPLIED.glob("*.json")))
+        pid = rec.stem
+        results = []
+
+        async def run():
+            async for r in self.main._patch_cmd(self.ev, f"patch rollback {pid}"):
+                results.append(r)
+
+        asyncio_run(run())
+        self.assertIn("已回退", results[0])
+        self.assertEqual(self.pm.text, self.prompt)
+
+
 class StyleDedupeTest(unittest.TestCase):
     STYLES = [
         "发现帮你分析担心时，可能更像在显得会理。以后先接住情绪，再拆问题，语气收一点，别冲。",
