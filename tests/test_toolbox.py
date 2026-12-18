@@ -90,6 +90,16 @@ class SandboxStaticTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn(".api-key", why)
 
+    def test_numeric_10_0_not_rejected(self):
+        """C-10：正常数值 10.0 不能被子串 10. 误杀。"""
+        ok, why = box.check_code("def run(a):\n    return {'x': 10.0, 'n': 10.5}\n")
+        self.assertTrue(ok, why)
+
+    def test_private_10_ip_still_rejected(self):
+        ok, why = box.check_code("def run(a):\n    return '10.0.0.1'\n")
+        self.assertFalse(ok)
+        self.assertIn("内网", why)
+
     def test_requires_run_function(self):
         ok, why = box.check_code("x = 1\n")
         self.assertFalse(ok)

@@ -207,6 +207,16 @@ class FactsTest(unittest.TestCase):
         self.assertTrue(got)
         self.assertIn("晚八点", " ".join(got))
 
+    def test_shift_fact_reflects_2026_12_17_correction(self):
+        got = " ".join(diary._facts_for("今晚几点下班？"))
+        self.assertIn("8 小时", got)
+        self.assertIn("4:45", got)
+        self.assertIn("夜班", got)
+        got2 = " ".join(diary._facts_for("这周和下周什么班？什么时候转白班？"))
+        self.assertIn("夜班", got2)
+        self.assertIn("转白班", got2)
+        self.assertIn("12-21", got2)
+
     def test_nickname_question_hits_nickname_fact(self):
         got = " ".join(diary._facts_for("大肥鱼是谁？"))
         self.assertIn("外号", got)

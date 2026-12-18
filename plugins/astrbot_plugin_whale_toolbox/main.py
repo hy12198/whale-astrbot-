@@ -191,8 +191,14 @@ def check_code(code: str) -> tuple[bool, str]:
         if token in code:
             return False, f"拒绝：code 里出现了 {token}，这条路径不许碰。"
     for hint in PRIVATE_HINTS:
-        if hint in code:
-            return False, f"拒绝：code 里访问了 {hint}（内网/本机），会被沙箱拦。"
+        if hint == "10.":
+            # C-10：不能用子串匹配 `10.`，否则正常的 10.0 数值也被误判成内网；
+            # 只拦完整的 10.x.x.x IPv4 地址。
+            if not re.search(r"(?<![\d.])10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![\d.])", code):
+                continue
+        elif hint not in code:
+            continue
+        return False, f"拒绝：code 里访问了 {hint}（内网/本机），会被沙箱拦。"
     return True, ""
 
 
