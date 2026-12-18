@@ -72,10 +72,13 @@ RUNNER = '''\
 import ipaddress, json, os, socket, sys
 from pathlib import Path
 
-# -I 模式会忽略 PYTHONIOENCODING，中文错误消息会变乱码，这里直接重设
+# -I 模式会忽略 PYTHONIOENCODING，中文错误消息会变乱码，这里直接重设。
+# C-15（2026-12-18）：stdin 也必须重设。父进程用 UTF-8 写 input，子进程 -I
+# 下按系统代码页(GBK)读，中文参数会变成 "灏戣…"。
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
     pass
 
@@ -350,6 +353,9 @@ class Main(star.Star):
         tdir = _tool_dir(name)
         if not (tdir / "logic.py").exists():
             return f"没有叫 {name} 的工具。用 list_tools 看看有哪些。"
+        # 每次调用前刷新 runner：老工具目录里的 _runner.py 可能是旧模板
+        # （例如 C-15 修复前的 stdout-only 重设），不刷新就仍会乱码。
+        _ensure_runner(tdir)
         meta = _read_json(tdir / "meta.json", {})
         if meta.get("disabled"):
             return f"{name} 现在是禁用状态（上次错误：{meta.get('lastError') or '无'}）。要修就 make_tool 重写。"

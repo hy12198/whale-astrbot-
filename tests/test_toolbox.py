@@ -145,6 +145,13 @@ class ToolLifecycleTest(unittest.TestCase):
         hist = list((self.dir / "echo" / "history").glob("*.py"))
         self.assertEqual(len(hist), 1)
 
+    def test_chinese_args_roundtrip(self):
+        """C-15：中文参数经 stdin 进 -I 子进程后不能变乱码。"""
+        self._make(code=GOOD_CODE, example='{"q":"中文测试"}')
+        out = self._use(args='{"q":"收住一句要冲出去的话"}')
+        self.assertIn("收住一句要冲出去的话", out)
+        self.assertNotIn("灏", out)
+
     def test_timeout_returns_error(self):
         # 不经 make_tool（自测会先超时 30s），直接构造一份死循环 logic
         tdir = self.dir / "spin"

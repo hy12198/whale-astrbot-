@@ -63,7 +63,8 @@ def bridge_up() -> bool:
             return data.get("listener") is not False
     except (OSError, ValueError):
         pass
-    # 心跳缺失/过期才回落进程名，且必须是命令行里带 wechatauto_bridge 的
+    # 心跳缺失/过期才回落进程名，且必须认新家桥接（-m bridge / whale-bridge）
+    # 不能用旧家 wechatauto_bridge：两套桥接并存时会误判成「桥接还活着」。
     try:
         out = subprocess.run(
             [
@@ -81,7 +82,7 @@ def bridge_up() -> bool:
             errors="replace",
             timeout=10,
         ).stdout
-        return "wechatauto_bridge" in out
+        return ("-m bridge" in out) or ("whale-bridge" in out)
     except Exception:  # noqa: BLE001
         return False
 

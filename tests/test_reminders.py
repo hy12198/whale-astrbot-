@@ -88,6 +88,23 @@ class ReminderStateTest(unittest.TestCase):
         self.assertEqual(self.items[0]["status"], "failed")
         self.assertIn("超时", self.items[0].get("error", ""))
 
+    def test_sending_timeout_uses_claimed_at_not_created_at(self):
+        """C-3：创建很久的提醒刚被领取，不能马上被判超时。"""
+        old = int(time.time() * 1000) - 10 * 60 * 60 * 1000
+        self._add(status="sending", createdAt=old, at=old,
+                  claimedAt=int(time.time() * 1000) - 30 * 1000)
+        out = relay._due_reminders()
+        self.assertEqual(out["items"], [])
+        self.assertEqual(self.items[0]["status"], "sending")
+        self.assertNotIn("超时", self.items[0].get("error", ""))
+
+    def test_claim_records_claimed_at(self):
+        self._add()
+        out = relay._due_reminders()
+        self.assertEqual(len(out["items"]), 1)
+        self.assertIn("claimedAt", self.items[0])
+        self.assertEqual(self.items[0]["status"], "sending")
+
     def test_ack_ok_marks_done(self):
         self._add(status="sending")
         relay._ack_reminder("r1", True)

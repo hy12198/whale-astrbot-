@@ -248,30 +248,41 @@ def _due_reminders() -> dict:
         due = []
         next_at = 0
         keep = []
+        changed = False
         for it in items:
             status = it.get("status") or "pending"
             at = int(it.get("at") or 0)
-            # sending 卡死回收：桥接拿走 3 分钟还没 ack，多半是发失败没回调
-            if status == "sending" and now - int(it.get("createdAt") or at) > 3 * 60 * 1000:
-                it["status"] = "failed"
-                it["error"] = "sending 超时未回执"
+            if status == "sending":
+                # sending 卡死回收：桥接拿走 3 分钟还没 ack，多半是发失败没回调。
+                # 2026-12-18 C-3：超时起点必须是 claimedAt（领取时刻），不是 createdAt
+                # （创建时刻可能是几小时前）。旧写法会让早先创建的提醒一领取就被判超时。
+                claimed = int(it.get("claimedAt") or it.get("createdAt") or at)
+                if claimed and now - claimed > 3 * 60 * 1000:
+                    it["status"] = "failed"
+                    it["error"] = "发送回执超时（可能已发出，不自动重发）"
+                    changed = True
                 keep.append(it)
                 continue
-            if status in ("pending", "retrying") and at <= now:
-                # 过点不补发：超过 5 分钟才放出来的，标 expired 不发
-                if now - at > 5 * 60 * 1000:
-                    it["status"] = "expired"
+            if status in ("pending", "retrying"):
+                if at <= now:
+                    # 过点不补发：超过 5 分钟才放出来的，标 expired 不发
+                    if now - at > 5 * 60 * 1000:
+                        it["status"] = "expired"
+                        changed = True
+                        keep.append(it)
+                        continue
+                    it["status"] = "sending"
+                    it["claimedAt"] = now
+                    changed = True
                     keep.append(it)
-                    continue
-                it["status"] = "sending"
-                keep.append(it)
-                due.append(it)
-            elif status in ("pending", "retrying") and at > now:
-                keep.append(it)
-                next_at = at if not next_at else min(next_at, at)
-            else:
-                keep.append(it)
-        _save_reminders(keep)
+                    due.append(it)
+                else:
+                    keep.append(it)
+                    next_at = at if not next_at else min(next_at, at)
+                continue
+            keep.append(it)
+        if changed:
+            _save_reminders(keep)
     return {"ok": True, "items": due, "nextDueAt": next_at}
 
 

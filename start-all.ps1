@@ -50,14 +50,26 @@ if (PortUp 8787) {
 }
 
 # 3. 桥接（需要微信已登录；没登录会自己报错退出）
+# 2026-12-18 C-11：桌面启动器与开机自启共用本脚本。以前这里只认旧家
+# wechatauto_bridge，并拉起旧家桥接；watchdog 拉的是新家 -m bridge，于是
+# 两套桥接同时在跑，同一条微信消息被转发两遍。统一只认新家桥接；
+# 若发现旧家桥接残留，先停掉它，不能再多起一份。
 $bridge = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match '-m\s+bridge' -and $_.CommandLine -match 'D:\\whale-bridge' }
+$oldBridge = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -match 'wechatauto_bridge' }
+if ($oldBridge) {
+    foreach ($p in $oldBridge) {
+        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; Log "已停旧家桥接 PID $($p.ProcessId)" } catch { Log "停旧家桥接失败 PID $($p.ProcessId)：$($_.Exception.Message)" }
+    }
+}
 if ($bridge) {
     Log '桥接已在跑，跳过'
 } else {
-    Start-Process -FilePath 'D:\whale-girl\runtime\python\python.exe' `
-        -ArgumentList '-u', 'examples\wechatauto_bridge.py' -WorkingDirectory 'D:\whale-girl' -WindowStyle Hidden
-    Log '桥接已拉起（等它自己连微信）'
+    Start-Process -FilePath 'D:\whale-astrbot\python\python.exe' `
+        -ArgumentList '-m', 'bridge', '--config', 'D:\whale-bridge\config.toml', '--mode', 'full' `
+        -WorkingDirectory 'D:\whale-bridge' -WindowStyle Hidden
+    Log '新家桥接已拉起（等它自己连微信）'
 }
 
 # 4. monitor（72h 压测）
