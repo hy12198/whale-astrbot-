@@ -49,6 +49,8 @@ $env:ELECTRON_RUN_AS_NODE = '1'
 
 ## 兼容性与边界
 
+- `@xmanrui/dsh-im@5.14.1` 的 `createWeixinApi()` 返回 `Object.freeze()` 过的对象。不要用 `Proxy` 改它的属性——`notifyStart` 等只读且不可配置，`get` trap 返回绑定函数会触发 Proxy 不变量错误。本 bundle 改为新建对象复制并绑定官方方法，只替换 `sendText`。如果以后升级 `dsh-im`，先跑 `test/scoped-api.test.mjs`。
+- 如果 `runtime.start()` 失败，本 bundle 会把错误栈写到账号目录的 `start-error.log`；正常启动不会写这个文件。它可能帮助定位上游结构变化，但要注意文件里含 botId 和调用上下文。
 - 本 bundle 针对 `@xmanrui/dsh-im@5.14.1` 的内部模块结构编写；它会直接解析已安装包里的 `lib/index.js`、`plugin-src/host/channels/weixin/index.mjs` 和 `src/channels/weixin/*.mjs`。上游若改动这些内部路径，本 bundle 会在启动时报错，原行又处于禁用状态，因此升级 `dsh-im` 前请先确认本 bundle 仍能启动，或先移除本 bundle。
 - 如果上游版本后来自带持久补发，请移除本 bundle，改用上游能力并重新启用原行。
 - 本地 journal 保存回复正文、目标用户和上下文 token，敏感程度与 dsh-im 自身的账号 `state.json` 相同。

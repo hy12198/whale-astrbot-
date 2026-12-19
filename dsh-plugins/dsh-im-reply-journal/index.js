@@ -52,7 +52,7 @@ function resolveWeixinAccountsDir(config = {}) {
   return path.resolve(config.accountsDir ?? path.join(root, 'accounts'))
 }
 
-function createScopedWeixinApi({ baseApi, manager, journal, bot }) {
+export function createScopedWeixinApi({ baseApi, manager, journal, bot }) {
   if (!baseApi || typeof baseApi.sendText !== 'function') {
     throw new TypeError('Weixin base API is required')
   }
@@ -62,16 +62,32 @@ function createScopedWeixinApi({ baseApi, manager, journal, bot }) {
     }
     return manager.sendInitial({ journal, bot, request })
   }
-  return new Proxy(baseApi, {
-    get(target, property) {
-      if (property === 'sendText') return sendText
-      const value = Reflect.get(target, property, target)
-      return typeof value === 'function' ? value.bind(target) : value
-    },
+  // createWeixinApi returns an Object.freeze()d API. A Proxy cannot replace or
+  // bind its non-configurable properties without violating Proxy invariants
+  // ("'get' on proxy: property 'notifyStart' is a read-only ... data property").
+  // Build a separate object with every other method bound to the original API,
+  // and replace only sendText.
+  const scoped = {}
+  for (const key of Reflect.ownKeys(baseApi)) {
+    if (key === 'sendText') continue
+    const descriptor = Object.getOwnPropertyDescriptor(baseApi, key)
+    if (!descriptor) continue
+    if ('value' in descriptor && typeof descriptor.value === 'function') {
+      descriptor.value = descriptor.value.bind(baseApi)
+    }
+    descriptor.configurable = true
+    Object.defineProperty(scoped, key, descriptor)
+  }
+  Object.defineProperty(scoped, 'sendText', {
+    value: sendText,
+    writable: true,
+    enumerable: true,
+    configurable: true,
   })
+  return scoped
 }
 
-function createJournaledRuntime({ WeixinRuntime, manager, journals, logger }) {
+function createJournaledRuntime({ WeixinRuntime, manager, journals, logger, accountsDir }) {
   return class JournaledWeixinRuntime extends WeixinRuntime {
     constructor(options) {
       const botId = typeof options?.config?.botId === 'string' ? options.config.botId : null
@@ -89,6 +105,36 @@ function createJournaledRuntime({ WeixinRuntime, manager, journals, logger }) {
         bot: { botId, tokenRef },
       })
       super({ ...options, api: scopedApi })
+      this.journalBotId = botId
+    }
+
+    async start(context) {
+      try {
+        return await super.start(context)
+      } catch (error) {
+        try {
+          const dir = path.join(accountsDir, this.journalBotId ?? 'unknown')
+          fs.mkdirSync(dir, { recursive: true })
+          fs.writeFileSync(path.join(dir, 'start-error.log'), JSON.stringify({
+            at: new Date().toISOString(),
+            name: error?.name,
+            code: error?.code,
+            message: error?.message,
+            stack: error?.stack,
+            cause: error?.cause && {
+              name: error.cause.name,
+              code: error.cause.code,
+              message: error.cause.message,
+              stack: error.cause.stack,
+            },
+            context,
+          }, null, 2), 'utf8')
+        } catch (writeError) {
+          logger?.error?.('[whale-dsh-im] unable to save runtime start diagnostics:', writeError)
+        }
+        logger?.error?.('[whale-dsh-im] runtime start failed:', error)
+        throw error
+      }
     }
   }
 }
@@ -116,7 +162,7 @@ export async function apply(ctx, config = {}) {
     credentials: ctx?.credentials,
     logger,
   })
-  const JournaledRuntime = createJournaledRuntime({ WeixinRuntime, manager: retryManager, journals, logger })
+  const JournaledRuntime = createJournaledRuntime({ WeixinRuntime, manager: retryManager, journals, logger, accountsDir })
 
   if (typeof ctx?.effect === 'function') {
     ctx.effect(() => {
