@@ -78,8 +78,41 @@ export function createReplyRetryManager({
     return token
   }
 
+  function duplicateOutcome(entry) {
+    if (entry.status === 'sent') {
+      const ids = Array.isArray(entry.providerMessageIds) && entry.providerMessageIds.length
+        ? entry.providerMessageIds.map(String)
+        : [entry.clientId]
+      return { providerMessageIds: ids, deduplicated: true }
+    }
+    if (entry.status === 'pending') {
+      // Our background worker will deliver the row. Answer the retry with the
+      // stable id so the host stops retrying instead of sending a second entry.
+      return { providerMessageIds: [entry.clientId], queued: true, deduplicated: true }
+    }
+    // `dead` must never be turned into another automatic send: its outcome may
+    // be unknown (dup risk) or was already rejected by the provider.
+    const error = new Error(
+      entry.lastError?.message ?? 'this reply already failed and will not be resent automatically',
+    )
+    error.code = entry.lastError?.code ?? entry.outcome ?? 'reply-journal-dead'
+    throw error
+  }
+
   async function sendInitial({ journal, bot, request }) {
     if (!journal) throw new TypeError('journal is required')
+    const duplicate = journal.findDuplicate?.({
+      toUserId: request.toUserId,
+      contextToken: request.contextToken,
+      text: request.text,
+    })
+    if (duplicate) {
+      const outcome = duplicateOutcome(duplicate)
+      logger?.info?.(
+        `[dsh-im-reply-journal] coalesced a retried reply into entry=${duplicate.id} status=${duplicate.status}`,
+      )
+      return outcome
+    }
     const entry = journal.create({
       toUserId: request.toUserId,
       baseUrl: request.baseUrl,

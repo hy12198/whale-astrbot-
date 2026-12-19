@@ -91,6 +91,105 @@ test('3 network failures then recovery: the final answer is delivered once, with
   }
 })
 
+test('a retried delivery of the same reply is coalesced into one journal row and one message', async () => {
+  const accountsDir = tempAccounts()
+  try {
+    const { manager, journals, mock } = await makeManager({
+      accountsDir,
+      plan: ['network-error', 'network-error', 'network-error', 'ok'],
+    })
+    const journal = journals.forBot('bot-dup')
+    const request = textRequest({ text: 'one final answer, retried by the host' })
+    const bot = { botId: 'bot-dup', tokenRef: 'TOKEN_REF_D' }
+
+    await assert.rejects(
+      () => manager.sendInitial({ journal, bot, request }),
+      (error) => error?.code === 'network-error',
+    )
+    assert.equal(readJournal(accountsDir, 'bot-dup').entries.length, 1)
+    assert.equal(mock.calls.length, 3)
+
+    // The host retries the same reply after the failure: no new row, no new HTTP call.
+    const queued = await manager.sendInitial({ journal, bot, request })
+    assert.equal(queued.deduplicated, true)
+    assert.equal(queued.queued, true)
+    assert.equal(readJournal(accountsDir, 'bot-dup').entries.length, 1)
+    assert.equal(mock.calls.length, 3, 'the retry must not call iLink again')
+
+    const result = await manager.runPendingOnce()
+    assert.equal(result.sent, 1)
+    assert.equal(mock.calls.length, 4)
+    const [entry] = readJournal(accountsDir, 'bot-dup').entries
+    assert.equal(entry.status, 'sent')
+
+    // A retry that arrives after the row was delivered returns the same receipt.
+    const again = await manager.sendInitial({ journal, bot, request })
+    assert.equal(again.deduplicated, true)
+    assert.deepEqual(again.providerMessageIds, [entry.clientId])
+    assert.equal(readJournal(accountsDir, 'bot-dup').entries.length, 1)
+    assert.equal(mock.calls.length, 4, 'an already sent reply is never sent again')
+  } finally {
+    fs.rmSync(accountsDir, { recursive: true, force: true })
+  }
+})
+
+test('the same text for a different inbound message is a different reply', async () => {
+  const accountsDir = tempAccounts()
+  try {
+    const { manager, journals, mock } = await makeManager({
+      accountsDir,
+      plan: ['network-error', 'network-error', 'network-error', 'ok'],
+    })
+    const journal = journals.forBot('bot-ctx')
+    const bot = { botId: 'bot-ctx', tokenRef: 'TOKEN_REF_C' }
+    await assert.rejects(
+      () => manager.sendInitial({
+        journal,
+        bot,
+        request: textRequest({ text: 'same words', contextToken: 'ctx-1' }),
+      }),
+      (error) => error?.code === 'network-error',
+    )
+    const second = await manager.sendInitial({
+      journal,
+      bot,
+      request: textRequest({ text: 'same words', contextToken: 'ctx-2' }),
+    })
+    assert.equal(second.deduplicated, undefined)
+    assert.equal(readJournal(accountsDir, 'bot-ctx').entries.length, 2)
+    assert.equal(mock.calls.length, 4)
+  } finally {
+    fs.rmSync(accountsDir, { recursive: true, force: true })
+  }
+})
+
+test('a retry of a dead row is refused instead of being sent again', async () => {
+  const accountsDir = tempAccounts()
+  try {
+    const { manager, journals, mock } = await makeManager({
+      accountsDir,
+      plan: ['invalid-response'],
+    })
+    const journal = journals.forBot('bot-dead')
+    const request = textRequest({ text: 'uncertain text' })
+    const bot = { botId: 'bot-dead', tokenRef: 'TOKEN_REF_E' }
+    await assert.rejects(
+      () => manager.sendInitial({ journal, bot, request }),
+      (error) => error?.code === 'invalid-response',
+    )
+    assert.equal(readJournal(accountsDir, 'bot-dead').entries.length, 1)
+
+    await assert.rejects(
+      () => manager.sendInitial({ journal, bot, request }),
+      (error) => error?.code === 'invalid-response',
+    )
+    assert.equal(readJournal(accountsDir, 'bot-dead').entries.length, 1)
+    assert.equal(mock.calls.length, 1, 'a dead row is never flipped back into a send')
+  } finally {
+    fs.rmSync(accountsDir, { recursive: true, force: true })
+  }
+})
+
 test('a pending row survives a DSH restart and is delivered once by the new process', async () => {
   const accountsDir = tempAccounts()
   try {

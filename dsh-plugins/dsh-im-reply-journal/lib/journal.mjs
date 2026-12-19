@@ -117,6 +117,40 @@ export class ReplyJournal {
     return this.entries.find((entry) => entry.id === id) ?? null
   }
 
+  /**
+   * Find a recent entry for the same logical reply.
+   *
+   * The host retries a failed reply delivery on its own, and iLink does not
+   * deduplicate by client_id: a second entry for the same reply would be a
+   * second message to the user (observed 2026-12-19: one final answer became
+   * three sent entries). Replies are tied to one inbound message through
+   * `contextToken`, so only that combination is coalesced; proactive sends
+   * without a context token are left alone.
+   */
+  findDuplicate({
+    toUserId,
+    contextToken,
+    text,
+    kind = 'text',
+    withinMs = 10 * 60_000,
+    now = Date.now(),
+  } = {}) {
+    if (typeof toUserId !== 'string' || !toUserId) return null
+    if (typeof contextToken !== 'string' || !contextToken) return null
+    if (typeof text !== 'string' || !text) return null
+    const floor = Number(now) - withinMs
+    for (let index = this.entries.length - 1; index >= 0; index -= 1) {
+      const entry = this.entries[index]
+      if (entry.kind !== kind) continue
+      if (entry.toUserId !== toUserId) continue
+      if (entry.contextToken !== contextToken) continue
+      if (entry.text !== text) continue
+      if (Number(entry.createdAt ?? 0) < floor) continue
+      return entry
+    }
+    return null
+  }
+
   pending() {
     return this.entries.filter((entry) => entry.status === 'pending')
   }
