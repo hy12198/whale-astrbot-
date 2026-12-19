@@ -315,11 +315,12 @@ class Main(star.Star):
             self._last_log = now
             preview = " | ".join(
                 f"{_block_id(p)}…({len(p)})" for p in paras if p.strip()
-            )[:900]
+            )
             over = max(0, len(final) - MAX_CHARS)
             budget_state = f"超预算 {over} 字" if over else "预算内"
             logger.info(
                 f"[context-bus] system {original} → {len(final)} 字，"
                 f"去重 {removed} 段，同块头去重 {unique_removed} 段，删块 {dropped} 个；"
-                f"预算 {MAX_CHARS}，{budget_state}\n构成：{preview}"
+                f"预算 {MAX_CHARS}，{budget_state}\n构成：{preview[:900]}"
             )
+            logger.debug(f"[context-bus] 构成全量（{len(paras)} 块）：{preview[:4000]}")

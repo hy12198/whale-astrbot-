@@ -30,7 +30,11 @@ def _stub_astrbot():
 
     pkg = types.ModuleType("astrbot")
     api = types.ModuleType("astrbot.api")
-    api.logger = types.SimpleNamespace(info=lambda *a, **k: None)
+    api.logger = types.SimpleNamespace(
+        info=lambda *a, **k: None,
+        debug=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+    )
     api.star = types.SimpleNamespace(Star=_Star, Context=object)
     event = types.ModuleType("astrbot.api.event")
     event.AstrMessageEvent = object
