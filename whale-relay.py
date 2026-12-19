@@ -52,6 +52,7 @@ STICKER_DIR = Path(
 STICKER_GENERATION = "relay-gen-001"
 STICKER_MARK = re.compile(r"\[\[sticker:\s*([^\]]+?)\s*\]\]")
 STICKER_STRIP = re.compile(r"\[\[sticker:[^\]]*\]\]")
+STICKER_JOB_TTL_SECONDS = 600  # C-19：10 分钟没人来领的任务直接过期（防旧任务一直堆在 gate）
 PENDING: dict[str, dict] = {}
 
 OLD_CFG = r"D:\whale-girl\config.json"
@@ -570,6 +571,32 @@ def _ask_once(text: str, username: str, session_id: str) -> str:
     return joined
 
 
+def _purge_expired_stickers(now: float | None = None) -> int:
+    """丢掉过期没人领的表情包任务，返回清掉几个（C-19）。
+
+    C-19 接线前留下的、或回复没送到桥接的 job 会永远停在 sending；
+    没有这个过期清理，gate 会越积越多，且旧图可能被误领。
+    没有 createdAt 的旧格式任务一律当作过期。
+    """
+    now = float(now) if now is not None else time.time()
+    dead = [
+        jid
+        for jid, job in PENDING.items()
+        if now - float(job.get("createdAt") or 0) >= STICKER_JOB_TTL_SECONDS
+    ]
+    for jid in dead:
+        PENDING.pop(jid, None)
+    if dead:
+        log(f"清理过期表情包任务 {len(dead)} 个")
+    return len(dead)
+
+
+def sticker_jobs(now: float | None = None) -> list[dict]:
+    """当前还能领的表情包任务（先清过期）。"""
+    _purge_expired_stickers(now)
+    return [j for j in PENDING.values() if j.get("status") == "sending"]
+
+
 def plan_sticker(category: str, chat: str, chat_username: str) -> dict | None:
     """按模型给的分类挑一张图，登记成待发任务（桥接会来 claim）。"""
     category = (category or "").strip()
@@ -587,6 +614,7 @@ def plan_sticker(category: str, chat: str, chat_username: str) -> dict | None:
     if not files:
         log(f"表情包分类没有图：{category!r}")
         return None
+    _purge_expired_stickers()
     path = str(random.choice(files))
     job_id = str(uuid.uuid4())
     PENDING[job_id] = {
@@ -596,6 +624,7 @@ def plan_sticker(category: str, chat: str, chat_username: str) -> dict | None:
         "chat": chat,
         "chatUsername": chat_username,
         "status": "sending",
+        "createdAt": time.time(),
     }
     log(f"表情包排程：{category} → {Path(path).name}")
     return {
@@ -790,7 +819,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/stickers/gate":
             qs = parse_qs(urlparse(self.path).query)
             job_id = (qs.get("id") or [""])[0]
-            jobs = [j for j in PENDING.values() if j["status"] == "sending"]
+            jobs = sticker_jobs()
             if job_id:
                 jobs = [j for j in jobs if j["id"] == job_id]
             return self._json(
@@ -877,9 +906,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(out)
         if path == "/api/stickers/claim":
             body = self._body()
+            _purge_expired_stickers()
             job = PENDING.get(str(body.get("id") or ""))
             if not job:
-                return self._json({"ok": False, "error": "job not found"}, 404)
+                return self._json({"ok": False, "error": "job not found or expired"}, 404)
             log(f"表情包领取：{Path(job['path']).name}")
             return self._json({"ok": True, "item": job})
         if path == "/api/stickers/ack":

@@ -5,6 +5,7 @@
 """
 
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -78,6 +79,55 @@ class TestCareDue(unittest.TestCase):
         due = relay._care_due(0, 0)
         # 是否 due 取决于当前时间窗口，至少结构要对
         self.assertIn("due", due)
+
+
+class TestStickerJobTTL(unittest.TestCase):
+    """C-19：没被领的表情包任务不能一直堆在 gate 里。"""
+
+    def setUp(self):
+        self._saved_pending = dict(relay.PENDING)
+        self._saved_log = relay.log
+        relay.PENDING.clear()
+        relay.log = lambda *_a, **_k: None  # 测试别把临时任务写进生产 relay.log
+
+    def tearDown(self):
+        relay.PENDING.clear()
+        relay.PENDING.update(self._saved_pending)
+        relay.log = self._saved_log
+
+    def test_old_job_is_purged(self):
+        relay.PENDING["old"] = {"id": "old", "status": "sending", "createdAt": 100.0}
+        relay.PENDING["fresh"] = {"id": "fresh", "status": "sending", "createdAt": 905.0}
+        self.assertEqual(relay._purge_expired_stickers(now=1000.0), 1)
+        self.assertNotIn("old", relay.PENDING)
+        self.assertIn("fresh", relay.PENDING)
+
+    def test_legacy_job_without_created_at_is_treated_expired(self):
+        relay.PENDING["legacy"] = {"id": "legacy", "status": "sending"}
+        self.assertEqual(relay._purge_expired_stickers(now=1000.0), 1)
+        self.assertNotIn("legacy", relay.PENDING)
+
+    def test_sticker_jobs_returns_only_fresh_sending(self):
+        relay.PENDING["old"] = {"id": "old", "status": "sending", "createdAt": 100.0}
+        relay.PENDING["fresh"] = {"id": "fresh", "status": "sending", "createdAt": 905.0}
+        relay.PENDING["done"] = {"id": "done", "status": "done", "createdAt": 905.0}
+        jobs = relay.sticker_jobs(now=1000.0)
+        self.assertEqual([j["id"] for j in jobs], ["fresh"])
+        self.assertNotIn("old", relay.PENDING)
+
+    def test_plan_sticker_stamps_created_at(self):
+        saved_dir = relay.STICKER_DIR
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "开心"
+            d.mkdir()
+            (d / "a.png").write_bytes(b"png")
+            relay.STICKER_DIR = Path(td)
+            try:
+                job = relay.plan_sticker("开心", "chat-1", "wxid-1")
+                self.assertIsNotNone(job)
+                self.assertIn("createdAt", relay.PENDING[job["id"]])
+            finally:
+                relay.STICKER_DIR = saved_dir
 
 
 if __name__ == "__main__":
