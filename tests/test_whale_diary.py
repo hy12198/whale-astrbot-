@@ -146,8 +146,19 @@ class SearchTest(unittest.TestCase):
         )
 
     def test_old_days_reachable(self):
-        """11-18 必须进候选（以前 LIMIT 300 把它挤掉了）。"""
-        hits = self.inst._search("我一周喝几次咖啡？", limit=8)
+        """11-18 必须进候选（以前 LIMIT 300 把它挤掉了）。
+
+        2026-12-19 修日期漂移：`_search` 默认 `days=30`，11-18 从 12-19 起就出了
+        窗口，用例开始自坏。这里按 11-18 到今天的天数放宽窗口——测的是「旧日期
+        仍在候选里、没有被 LIMIT 挤掉」，不是「默认窗口多大」。
+        """
+        import time
+
+        span_days = int(
+            (time.time() - time.mktime(time.strptime("2026-11-18", "%Y-%m-%d")))
+            / 86400
+        ) + 2
+        hits = self.inst._search("我一周喝几次咖啡？", limit=8, days=span_days)
         self.assertIn("2026-11-18", [h[2] for h in hits])
 
     def test_returns_five_tuple(self):
