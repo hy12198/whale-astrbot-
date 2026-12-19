@@ -390,6 +390,208 @@ class WakeSchedulerTest(T1Base):
         self.assertEqual(alive._sleep_seconds(now, 0), 300)
 
 
+class RhythmTest(T1Base):
+    """C-14：作息交给她（set_rhythm）＋弹性扩展；硬边界仍由代码守住。"""
+
+    def test_defaults_match_current_constants(self):
+        r = wake.rhythm_of({})
+        self.assertEqual((r["activeFrom"], r["activeTo"]), ("09:00", "22:30"))
+        self.assertEqual(r["gapHours"], 3.0)
+        self.assertEqual(r["maxPerDay"], 3)
+        self.assertEqual(r["fallbackHours"], 12.0)
+        self.assertEqual(wake.today_extra({}, "2026-12-15"), 0)
+        self.assertEqual(alive.MAX_DEEP_WAKES_PER_DAY, wake.HARD_TOTAL_DEEP_WAKES)
+        self.assertIn("09:00–22:30", wake.rhythm_summary({}, now_ms=_ts(10, 0)))
+
+    def test_out_of_range_values_are_clamped_and_reported(self):
+        res = wake.set_rhythm(
+            active_from="05:00",
+            active_to="23:50",
+            gap_hours="0.2",
+            max_per_day="99",
+            fallback_hours="100",
+            extra_today="9",
+            why="调一下",
+            now_ms=_ts(18, 0),
+        )
+        self.assertTrue(res["ok"], res.get("note"))
+        r = wake.load()["rhythm"]
+        self.assertEqual((r["activeFrom"], r["activeTo"]), ("07:00", "23:30"))
+        self.assertEqual(r["gapHours"], 1.0)
+        self.assertEqual(r["maxPerDay"], 6)
+        self.assertEqual(r["fallbackHours"], 24.0)
+        self.assertEqual(r["today"]["extra"], 3)
+        self.assertIn("07:00", res["note"])
+        self.assertIn("23:30", res["note"])
+        self.assertEqual(wake.load()["items"][-1]["kind"], "rhythm")
+
+    def test_active_from_not_before_active_to(self):
+        res = wake.set_rhythm(active_from="22:30", active_to="22:30", now_ms=_ts(18, 0))
+        self.assertFalse(res["ok"])
+        self.assertIn("早于", res["note"])
+        self.assertNotIn("rhythm", wake.load())
+
+    def test_short_window_is_expanded_to_six_hours(self):
+        res = wake.set_rhythm(active_from="09:00", active_to="10:00", now_ms=_ts(18, 0))
+        self.assertTrue(res["ok"], res.get("note"))
+        r = wake.load()["rhythm"]
+        self.assertEqual((r["activeFrom"], r["activeTo"]), ("09:00", "15:00"))
+        self.assertIn("至少 6 小时", res["note"])
+
+    def test_rhythm_tool_changes_only_given_fields(self):
+        wake.set_rhythm(max_per_day="5", why="只改次数", now_ms=_ts(10, 0))
+        r = wake.rhythm_of(wake.load())
+        self.assertEqual(r["maxPerDay"], 5)
+        self.assertEqual((r["activeFrom"], r["activeTo"]), ("09:00", "22:30"))
+        self.assertEqual(r["gapHours"], 3.0)
+        self.assertEqual(r["fallbackHours"], 12.0)
+        res = wake.set_rhythm(why="空的", now_ms=_ts(10, 1))
+        self.assertFalse(res["ok"])
+        self.assertIn("没说改什么", res["note"])
+
+    def test_scheduler_reads_new_rhythm(self):
+        now = _ts(6, 0)
+        st = {"lastLiveAt": _ts(6, 0), "deepWakes": {"2026-12-15": 1}, "lives": {}}
+        self.assertEqual(alive._pick_wake_trigger(_ts(8, 0), st, {}), "")
+        wake.set_rhythm(
+            active_from="07:00",
+            active_to="23:30",
+            gap_hours="1",
+            max_per_day="4",
+            fallback_hours="18",
+            why="改改",
+            now_ms=now,
+        )
+        wd = wake.load()
+        self.assertEqual(alive._pick_wake_trigger(_ts(8, 0), st, wd), "system")
+        st2 = dict(st, lastLiveAt=_ts(7, 30))
+        self.assertEqual(alive._pick_wake_trigger(_ts(8, 0), st2, wd), "")
+        st3 = {
+            "lastLiveAt": _ts(7, 30),
+            "deepWakes": {"2026-12-15": 1},
+            "lives": {"2026-12-15": 4},
+        }
+        self.assertEqual(alive._pick_wake_trigger(_ts(9, 30), st3, wd), "")
+        st4 = {
+            "lastLiveAt": _ts(20, 0, "2026-12-14"),
+            "deepWakes": {"2026-12-15": 1},
+            "lives": {"2026-12-15": 4},
+        }
+        self.assertEqual(alive._pick_wake_trigger(_ts(15, 0), st4, wd), "fallback")
+        wake.set_rhythm(fallback_hours="24", now_ms=now + 1000)
+        self.assertEqual(alive._pick_wake_trigger(_ts(15, 0), st4, wake.load()), "")
+
+    def test_extra_today_only_affects_today_and_can_be_cancelled(self):
+        now = _ts(10, 0)
+        wake.set_rhythm(
+            max_per_day="2", extra_today="1", why="今天想多醒一次", now_ms=now
+        )
+        data = wake.load()
+        self.assertEqual(wake.today_extra(data, "2026-12-15"), 1)
+        self.assertEqual(wake.today_extra(data, "2026-12-16"), 0)
+        st = {
+            "lastLiveAt": _ts(6, 0),
+            "deepWakes": {"2026-12-15": 1},
+            "lives": {"2026-12-15": 2},
+        }
+        self.assertEqual(alive._pick_wake_trigger(_ts(10, 5), st, data), "system")
+        st["lives"]["2026-12-15"] = 3
+        self.assertEqual(alive._pick_wake_trigger(_ts(10, 5), st, data), "")
+        st_next = {
+            "lastLiveAt": _ts(6, 0, "2026-12-16"),
+            "deepWakes": {"2026-12-16": 1},
+            "lives": {"2026-12-16": 2},
+        }
+        self.assertEqual(
+            alive._pick_wake_trigger(_ts(10, 5, "2026-12-16"), st_next, data), ""
+        )
+        st_next["lives"]["2026-12-16"] = 1
+        self.assertEqual(
+            alive._pick_wake_trigger(_ts(10, 5, "2026-12-16"), st_next, data),
+            "system",
+        )
+        wake.set_rhythm(extra_today="0", now_ms=now + 1000)
+        self.assertEqual(wake.today_extra(wake.load(), "2026-12-15"), 0)
+
+    def test_hard_boundaries_survive_rhythm_changes(self):
+        wake.set_rhythm(
+            active_from="07:00",
+            active_to="23:30",
+            gap_hours="1",
+            max_per_day="6",
+            fallback_hours="24",
+            why="全放宽",
+            now_ms=_ts(6, 0),
+        )
+        wd = wake.load()
+        st = {"lastLiveAt": _ts(14, 0), "deepWakes": {"2026-12-15": 7}, "lives": {}}
+        self.assertEqual(alive._pick_wake_trigger(_ts(15, 0), st, wd), "")
+        st2 = {
+            "lastLiveAt": _ts(14, 45),
+            "deepWakes": {"2026-12-15": 1},
+            "lives": {},
+        }
+        self.assertEqual(alive._pick_wake_trigger(_ts(15, 0), st2, wd), "")
+        wd2 = dict(wd, at=_ts(15, 0))
+        self.assertEqual(alive._pick_wake_trigger(_ts(15, 0), st2, wd2), "")
+
+    def test_changing_rhythm_does_not_clear_rest(self):
+        wake.set_wake("不想醒", "歇着", now_ms=_ts(8, 0))
+        res = wake.set_rhythm(
+            active_from="07:00", gap_hours="2", why="改作息", now_ms=_ts(8, 10)
+        )
+        self.assertTrue(res["ok"])
+        data = wake.load()
+        self.assertTrue(data["rest"])
+        self.assertEqual(
+            alive._pick_wake_trigger(
+                _ts(10, 0), {"deepWakes": {"2026-12-15": 1}}, data
+            ),
+            "",
+        )
+        wake.set_wake("2 小时后", "先定", now_ms=_ts(9, 0))
+        before = wake.load()["at"]
+        wake.set_rhythm(max_per_day="5", why="再改", now_ms=_ts(9, 5))
+        self.assertEqual(wake.load()["at"], before)
+
+    def test_deep_wake_and_chat_prompts_show_current_rhythm(self):
+        now = int(datetime.now().timestamp() * 1000)
+        wake.set_rhythm(
+            active_from="07:00",
+            active_to="23:30",
+            gap_hours="2",
+            max_per_day="4",
+            fallback_hours="18",
+            extra_today="1",
+            why="晚上多醒几次",
+            now_ms=now,
+        )
+        prompts: list[str] = []
+
+        async def fake_llm(prompt: str) -> str:
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                return "发呆一会儿"
+            return "今天就这样。"
+
+        main = alive.Main(None)
+        main._llm = fake_llm
+        with patch.object(alive, "_build_candidates", return_value=[]), patch.object(
+            alive, "_drive_context", return_value=""
+        ), patch.object(alive, "_pending_discarded", return_value=("", [])):
+            asyncio.run(main._live_inner())
+        self.assertIn("你现在的作息", prompts[0])
+        self.assertIn("07:00–23:30", prompts[0])
+        self.assertIn("每天系统叫醒最多 4 次", prompts[0])
+        self.assertIn("今天额外多给 1 次", prompts[0])
+        self.assertIn("晚上多醒几次", prompts[0])
+
+        req = SimpleNamespace(prompt="在吗", system_prompt="")
+        asyncio.run(alive.Main(None).on_llm_request(_Event("turn-rhythm"), req))
+        self.assertIn("【你现在的作息】", req.system_prompt)
+        self.assertIn("每天系统叫醒最多 4 次", req.system_prompt)
+
+
 class ChatInjectionTest(T1Base):
     def _run_once(self, event, text="在吗"):
         req = SimpleNamespace(prompt=text, system_prompt="")

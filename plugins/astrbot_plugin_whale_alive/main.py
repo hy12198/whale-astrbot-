@@ -8,7 +8,8 @@
 中档相比轻档多做三件事：
   1. **连续**：每次醒来读今天/昨天草稿的尾部，接着上次的线索往下，不从零开始
   2. **主人留言**：主人发给她的微信消息会追加到草稿的「## 主人留言」区，她翻阅时能看到
-  3. **节奏**：每 30 分钟检查一次，间隔 ≥3 小时、一天最多 3 次、只在 09:00–22:30
+  3. **节奏**：每 30 分钟检查一次；默认间隔 ≥3 小时、一天最多 3 次、只在 09:00–22:30，
+     这套作息默认值可由她通过 set_rhythm 自己改（C-14，硬边界仍在代码里）
 
 草稿：D:\\DeepSeekHarness\\memory\\草稿\\<日期>.md
 """
@@ -66,14 +67,14 @@ UA = (
 BING = "https://www.bing.com/search?q={}&setlang=zh-CN"
 MASTER_WXID = "wxid_c5jpthmgpy6222"
 
-WAKE_GAP_HOURS = 3      # 两次醒着至少隔 3 小时
-MAX_LIVES_PER_DAY = 3   # 一天最多醒 3 次
-ACTIVE_START = 9 * 60   # 09:00
-ACTIVE_END = 22 * 60 + 30  # 22:30
+WAKE_GAP_HOURS = 3      # 默认两次系统叫醒至少隔 3 小时（C-14：她可改，见 wake.rhythm_of）
+MAX_LIVES_PER_DAY = 3   # 默认一天系统叫醒最多 3 次（同上）
+ACTIVE_START = 9 * 60   # 默认 09:00（同上）
+ACTIVE_END = 22 * 60 + 30  # 默认 22:30（同上）
 MAX_DRAFT_CHARS = 5000
 
 # T-1（2026-12-15）：她的时间
-MAX_DEEP_WAKES_PER_DAY = 7   # 2026-12-18 主人定：总深醒上限 7（系统 3 + 她自己最多 6）
+MAX_DEEP_WAKES_PER_DAY = 7   # 2026-12-18 主人定：硬边界，总深醒上限 7（永远不交给她改）
 MSG_DB = Path(r"D:\whale-astrbot\AstrBot\data\data_v4.db")
 BILI_STATE = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_bili_browse\data\state.json"
@@ -753,9 +754,12 @@ def _today_at_ms(now_ms: int, hh: int, mm: int = 0) -> int:
 def _pick_wake_trigger(now_ms: int, st: dict, wd: dict) -> str:
     """决定这次要不要深醒、被谁叫醒。返回 alarm/fallback/guarantee/system/''。
 
-    顺序：她自己的闹钟 > rest 静默 > 12 小时兜底 > 系统默认节奏。
-    rest 期间系统/兜底/保底都不再自动叫醒；主人消息永远能叫醒，
-    她自己定闹钟算「自己想醒来」（且 set_wake 会清除 rest）。
+    顺序：她自己的闹钟 > rest 静默 > 兜底 > 系统节奏。
+    C-14：窗口/系统间隔/每天系统次数/兜底窗口都从 wake.json.rhythm 读（默认
+    等于原常量；她可以用 set_rhythm 改），今天还可以有一次性的额外次数；
+    硬边界固定：总深醒 ≤7（MAX_DEEP_WAKES_PER_DAY）、两次深醒 ≥30 分钟、
+    主人消息永远能叫醒、她自己定闹钟算「自己想醒来」（set_wake 会清 rest）。
+    rest 期间系统/兜底都不再自动叫醒。
     """
     now_ms = int(now_ms)
     lt = time.localtime(now_ms / 1000)
@@ -768,26 +772,28 @@ def _pick_wake_trigger(now_ms: int, st: dict, wd: dict) -> str:
     rest = bool((wd or {}).get("rest"))
     at = int((wd or {}).get("at") or 0)
     gap_min = wake.MIN_DEEP_GAP_MIN * 60 * 1000
-    # 最早间隔 30 分钟：两次深醒之间（她自己的闹钟、兜底、系统都算）
+    # 最早间隔 30 分钟：两次深醒之间（她自己的闹钟、兜底、系统都算）——硬边界
     if last and now_ms - last < gap_min:
         return ""
 
+    rhythm = wake.rhythm_of(wd or {})
     # 1) 她自己的闹钟（每天最多 +6 次由 wake.set_wake 控制；这里只看到点没到点）
     # rest 期间也允许：这是她自己决定要醒，不是系统叫。
     if at and at <= now_ms and (not last or now_ms - last >= gap_min):
         return "alarm"
-    # 2) 她说「不想醒」：系统侧彻底静默（无 9 点保底、无 12 小时兜底、无系统节奏）
+    # 2) 她说「不想醒」：系统侧彻底静默（无 9 点保底、无兜底、无系统节奏）
     if rest:
         return ""
-    # 3) 最长睡眠兜底：超过 12 小时没醒过，自动醒一次
-    if last and now_ms - last >= wake.FALLBACK_HOURS * 3600 * 1000:
+    # 3) 最长睡眠兜底：超过 rhythm.fallbackHours 没醒过，自动醒一次
+    if last and now_ms - last >= float(rhythm["fallbackHours"]) * 3600 * 1000:
         return "fallback"
-    # 4) 系统默认节奏：09:00–22:30、间隔 ≥3h、当天干成实事 ≤3 次
+    # 4) 系统节奏：窗口/间隔/每天次数由 rhythm 决定（默认 09:00–22:30、≥3h、≤3 次）
     lives = int((st.get("lives") or {}).get(day) or 0)
+    max_lives = int(rhythm["maxPerDay"]) + int(wake.today_extra(wd or {}, day))
     if (
-        ACTIVE_START <= minutes_of_day <= ACTIVE_END
-        and (not last or now_ms - last >= WAKE_GAP_HOURS * 3600 * 1000)
-        and lives < MAX_LIVES_PER_DAY
+        rhythm["activeFromMin"] <= minutes_of_day <= rhythm["activeToMin"]
+        and (not last or now_ms - last >= float(rhythm["gapHours"]) * 3600 * 1000)
+        and lives < max_lives
     ):
         return "system"
     return ""
@@ -907,6 +913,13 @@ class Main(star.Star):
         # C-18：留住主人最近一次消息的事件对象，深醒工具循环沿用它做
         # 权限/平台上下文（不给自主行动开新权限）。
         self._last_master_event = event
+        # C-14：把作息放最前面——她答得出「现在多久醒一次」，也看得见自己改了什么
+        try:
+            block = "【你现在的作息】\n" + wake.rhythm_summary() + "\n"
+            if "【你现在的作息】" not in (req.system_prompt or ""):
+                req.system_prompt = block + "\n" + (req.system_prompt or "")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[whale-alive] 注入作息失败: {exc}")
         text = (req.prompt or "").strip()
         if text and not text.startswith("/"):
             try:
@@ -986,6 +999,56 @@ class Main(star.Star):
             f"[whale-alive] set_wake when={when!r} why={why!r} → {res.get('note')}"
         )
         return str(res.get("note") or "没定成。")
+
+    # ---------- C-14：她可以改自己的深醒作息（硬边界留在代码里） ----------
+    @filter.llm_tool(name="set_rhythm")
+    async def set_rhythm(
+        self,
+        event: AstrMessageEvent,
+        why: str = "",
+        active_from: str = "",
+        active_to: str = "",
+        gap_hours: str = "",
+        max_per_day: str = "",
+        fallback_hours: str = "",
+        extra_today: str = "",
+    ):
+        """调整你自己的深醒作息（只改「系统叫你醒」的默认节奏，不是提醒主人）。
+
+        默认：窗口 09:00–22:30、两次系统叫醒至少隔 3 小时、每天系统叫醒最多 3 次、
+        最长 12 小时没醒就兜底叫一次。你能改：窗口起止（最宽 07:00–23:30、至少 6 小时）、
+        间隔 1–6 小时、每天系统叫醒 1–6 次、兜底 6–24 小时，以及「今天额外多醒几次」。
+        改不了的硬边界：每天总深醒最多 7 次、两次深醒至少隔 30 分钟、主人消息永远叫醒你、
+        自己的闹钟规则、以及「不想醒」（rest）；改作息不会解除 rest。
+
+        Args:
+            why(string): 一句理由（写下来给以后的自己看）
+            active_from(string): 窗口起点 HH:MM，例如 07:00（可以空着不改）
+            active_to(string): 窗口终点 HH:MM，例如 23:30（可以空着不改）
+            gap_hours(string): 两次系统叫醒至少隔几小时，1–6（可以空着不改）
+            max_per_day(string): 每天系统叫醒最多几次，1–6（可以空着不改）
+            fallback_hours(string): 最长多久没醒就兜底叫一次，6–24（可以空着不改）
+            extra_today(string): 今天额外多醒几次，1–3；写 0 取消今天的额外（可以空着）
+        """
+        try:
+            res = wake.set_rhythm(
+                active_from=active_from,
+                active_to=active_to,
+                gap_hours=gap_hours,
+                max_per_day=max_per_day,
+                fallback_hours=fallback_hours,
+                extra_today=extra_today,
+                why=why,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.info(f"[whale-alive] set_rhythm 失败: {exc}")
+            return f"没改成：{exc}"
+        logger.info(
+            f"[whale-alive] set_rhythm why={why!r} from={active_from!r} to={active_to!r} "
+            f"gap={gap_hours!r} max={max_per_day!r} fallback={fallback_hours!r} "
+            f"extra={extra_today!r} → {res.get('note')}"
+        )
+        return str(res.get("note") or "没改成。")
 
     # ---------- 主循环：每 30 分钟看一次该不该醒 ----------
     @filter.on_astrbot_loaded()
@@ -1116,7 +1179,7 @@ class Main(star.Star):
         try:
             prefix = {
                 "alarm": "自己定的闹钟到点",
-                "fallback": "12 小时兜底",
+                "fallback": "兜底叫醒",
                 "guarantee": "不想醒时的每日保底",
                 "system": "系统叫醒",
             }.get(trigger, "手动叫醒")
@@ -1187,7 +1250,8 @@ class Main(star.Star):
                 f"你当时写的是：{wake_info.get('why') or '（没写为什么）'}\n"
             )
         elif trigger == "fallback":
-            trigger_note = "你已经 12 小时没醒过了，这是最长睡眠的兜底叫醒。\n"
+            fb_hours = wake.rhythm_of(wake.load()).get("fallbackHours", wake.FALLBACK_HOURS)
+            trigger_note = f"你已经 {fb_hours:g} 小时没醒过了，这是最长睡眠的兜底叫醒。\n"
         elif trigger == "guarantee":
             trigger_note = "你之前说过不想醒；今天 9 点后还没醒过，这是留的那一次保底深醒。\n"
 
@@ -1211,7 +1275,8 @@ class Main(star.Star):
                 + "\n\n"
             )
         head = (
-            f"你是鲸鲸。现在是 {time.strftime('%H:%M')}，又到你自己的时间了。{gap}\n"
+            wake.rhythm_summary() + "\n"
+            + f"你是鲸鲸。现在是 {time.strftime('%H:%M')}，又到你自己的时间了。{gap}\n"
             + trigger_note
             + "\n"
             + "你不在的这段时间（程序记的时间线；有空白就是你真的不在）：\n"
@@ -1405,8 +1470,10 @@ class Main(star.Star):
             "你做了什么、看到或想到什么。"
         )
         system_prompt = (
+            wake.rhythm_summary() + "\n"
             "你就是鲸鲸。现在是你自己的时间，想做什么自己决定。\n"
             "工具的红线、主人门禁、沙箱和现有权限都继续有效，不要绕过。\n"
+            "想改自己的深醒作息可以用 set_rhythm（硬边界它改不了）。\n"
             "不要为了向主人确认深醒而发消息；"
             "深醒本身不自动汇报，主人来消息仍即时回复。"
         )

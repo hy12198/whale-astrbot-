@@ -26,6 +26,26 @@ MAX_ALARMS_PER_DAY = 6    # 她自己加的深醒上限（2026-12-18 主人上�
 MIN_DEEP_GAP_MIN = 30     # 两次深醒之间至少 30 分钟
 FALLBACK_HOURS = 12       # 最长睡眠兜底
 
+# C-14（2026-12-19 主人拍板）：作息默认值交给她改，硬边界留在代码里。
+# 可改：窗口、系统间隔、每天系统叫醒次数、兜底小时数、今天额外几次；
+# 不可改（不在 rhythm 里）：总深醒 ≤7、两次深醒 ≥30 分钟、主人消息必醒、
+# 自定闹钟规则、rest 静默。改作息不解除 rest，也不动已排队的闹钟。
+RHYTHM_WINDOW_EARLIEST = 7 * 60          # 窗口最早上限 07:00
+RHYTHM_WINDOW_LATEST = 23 * 60 + 30      # 窗口最晚上限 23:30
+RHYTHM_MIN_WINDOW_MIN = 6 * 60           # 窗口至少 6 小时
+RHYTHM_GAP_HOURS = (1.0, 6.0)            # 两次系统叫醒间隔
+RHYTHM_MAX_PER_DAY = (1, 6)              # 每天系统叫醒次数
+RHYTHM_FALLBACK_HOURS = (6.0, 24.0)      # 最长不醒兜底
+RHYTHM_MAX_EXTRA_TODAY = 3               # 今天额外最多多醒几次
+HARD_TOTAL_DEEP_WAKES = 7                # 和 main.MAX_DEEP_WAKES_PER_DAY 一致（有测试守着）
+DEFAULT_RHYTHM = {
+    "activeFrom": "09:00",
+    "activeTo": "22:30",
+    "gapHours": 3.0,
+    "maxPerDay": 3,
+    "fallbackHours": 12.0,
+}
+
 _REST_WORDS = ("不想醒", "不想被叫醒", "别叫我", "别叫醒", "不要叫醒", "先不醒")
 _WISH_RE = re.compile(
     r"^\s*我想\s*(?:在|到)?\s*(.+?)\s*(?:再)?醒(?:来)?\s*[吧啊]?\s*[。.!！]?\s*$"
@@ -192,6 +212,303 @@ def _pending_of(data: dict) -> list[dict]:
         )
     out.sort(key=lambda x: x["at"])
     return out
+
+
+def _parse_hhmm(value) -> int | None:
+    """「07:00」/「7:00」/「7点30」/「7点半」→ 当天分钟数；看不懂返回 None。"""
+    text = str(value if value is not None else "").strip()
+    m = re.fullmatch(r"(\d{1,2})\s*[:：点]\s*(半|\d{1,2})?\s*", text)
+    if not m:
+        return None
+    hh = int(m.group(1))
+    part = m.group(2) or "0"
+    mm = 30 if part == "半" else int(part)
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return hh * 60 + mm
+
+
+def _fmt_hhmm(minutes: int) -> str:
+    return f"{int(minutes) // 60:02d}:{int(minutes) % 60:02d}"
+
+
+def _number(value) -> float | None:
+    try:
+        return float(str(value).strip())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, value))
+
+
+def _hours_text(value: float) -> str:
+    return f"{float(value):g} 小时"
+
+
+def rhythm_of(data: dict | None = None) -> dict:
+    """读她的作息（默认 09:00–22:30 / 3h / 3 次 / 12h）；没有或坏了退回默认。"""
+    raw = (data or {}).get("rhythm")
+    raw = raw if isinstance(raw, dict) else {}
+    from_min = _parse_hhmm(raw.get("activeFrom"))
+    to_min = _parse_hhmm(raw.get("activeTo"))
+    if from_min is None:
+        from_min = _parse_hhmm(DEFAULT_RHYTHM["activeFrom"])
+    if to_min is None:
+        to_min = _parse_hhmm(DEFAULT_RHYTHM["activeTo"])
+    from_min = max(from_min, RHYTHM_WINDOW_EARLIEST)
+    to_min = min(to_min, RHYTHM_WINDOW_LATEST)
+    if from_min >= to_min:  # 坏了 → 整体退回默认
+        from_min = _parse_hhmm(DEFAULT_RHYTHM["activeFrom"])
+        to_min = _parse_hhmm(DEFAULT_RHYTHM["activeTo"])
+    gap = _number(raw.get("gapHours", DEFAULT_RHYTHM["gapHours"]))
+    if gap is None:
+        gap = DEFAULT_RHYTHM["gapHours"]
+    per_day = _number(raw.get("maxPerDay", DEFAULT_RHYTHM["maxPerDay"]))
+    if per_day is None:
+        per_day = DEFAULT_RHYTHM["maxPerDay"]
+    fallback = _number(raw.get("fallbackHours", DEFAULT_RHYTHM["fallbackHours"]))
+    if fallback is None:
+        fallback = DEFAULT_RHYTHM["fallbackHours"]
+    return {
+        "activeFrom": _fmt_hhmm(from_min),
+        "activeTo": _fmt_hhmm(to_min),
+        "activeFromMin": from_min,
+        "activeToMin": to_min,
+        "gapHours": _clamp(gap, *RHYTHM_GAP_HOURS),
+        "maxPerDay": int(_clamp(int(round(per_day)), *RHYTHM_MAX_PER_DAY)),
+        "fallbackHours": _clamp(fallback, *RHYTHM_FALLBACK_HOURS),
+        "updatedAt": int(raw.get("updatedAt") or 0),
+        "why": str(raw.get("why") or ""),
+    }
+
+
+def today_extra(data: dict | None = None, day: str | None = None) -> int:
+    """今天额外多给几次（只认当天，过期自动失效）。"""
+    raw = (data or {}).get("rhythm")
+    today = raw.get("today") if isinstance(raw, dict) else None
+    if not isinstance(today, dict):
+        return 0
+    if day is None:
+        day = _day(_now_ms(None))
+    if str(today.get("day") or "") != str(day):
+        return 0
+    value = _number(today.get("extra"))
+    if value is None or value <= 0:
+        return 0
+    return int(min(RHYTHM_MAX_EXTRA_TODAY, value))
+
+
+def rhythm_summary(data: dict | None = None, now_ms: int | None = None) -> str:
+    """给她看的一行「你现在的作息」。深醒 prompt 与对话 prompt 共用。"""
+    if data is None:
+        data = load()
+    r = rhythm_of(data)
+    extra = today_extra(data, _day(_now_ms(now_ms)))
+    text = (
+        "你现在的作息："
+        f"系统醒着窗口 {r['activeFrom']}–{r['activeTo']}，"
+        f"两次系统叫醒至少隔 {_hours_text(r['gapHours'])}，"
+        f"每天系统叫醒最多 {r['maxPerDay']} 次，"
+        f"最长 {_hours_text(r['fallbackHours'])} 没醒就兜底叫一次"
+    )
+    if extra:
+        text += f"；今天额外多给 {extra} 次（今天系统叫醒最多 {r['maxPerDay'] + extra} 次）"
+    text += (
+        f"。总深醒每天最多 {HARD_TOTAL_DEEP_WAKES} 次、"
+        f"两次深醒至少隔 {MIN_DEEP_GAP_MIN} 分钟、主人消息随时叫醒。"
+    )
+    if r["updatedAt"]:
+        text += (
+            "（"
+            + time.strftime("%m-%d %H:%M", time.localtime(r["updatedAt"] / 1000))
+            + " 改过"
+        )
+        if r["why"]:
+            text += "；理由：" + r["why"]
+        text += "）"
+    else:
+        text += "（默认）"
+    return text
+
+
+def set_rhythm(
+    active_from=None,
+    active_to=None,
+    gap_hours=None,
+    max_per_day=None,
+    fallback_hours=None,
+    extra_today=None,
+    why: str = "",
+    now_ms: int | None = None,
+) -> dict:
+    """改她的作息（C-14）。只写 wake.json 的 rhythm；硬边界不在这里。
+
+    - 窗口 07:00–23:30 封顶、至少 6 小时；起点 ≥ 终点直接拒绝；
+    - gap_hours 1–6；max_per_day 1–6；fallback_hours 6–24；
+    - extra_today 1–3（只影响今天），0 取消今天的额外；
+    - 改作息不解除 rest，也不动已排队的闹钟。
+    """
+    now = _now_ms(now_ms)
+    day = _day(now)
+    data = load()
+    current = rhythm_of(data)
+    from_min = current["activeFromMin"]
+    to_min = current["activeToMin"]
+    notes: list[str] = []
+    changes: dict = {}
+
+    from_text = str(active_from).strip() if active_from not in (None, "") else ""
+    to_text = str(active_to).strip() if active_to not in (None, "") else ""
+    if from_text:
+        parsed = _parse_hhmm(from_text)
+        if parsed is None:
+            return {
+                "ok": False,
+                "kind": "invalid",
+                "note": f"看不懂窗口起点「{from_text}」，用 HH:MM（例如 07:00）。",
+            }
+        from_min = parsed
+    if to_text:
+        parsed = _parse_hhmm(to_text)
+        if parsed is None:
+            return {
+                "ok": False,
+                "kind": "invalid",
+                "note": f"看不懂窗口终点「{to_text}」，用 HH:MM（例如 23:30）。",
+            }
+        to_min = parsed
+    if from_text or to_text:
+        if from_min < RHYTHM_WINDOW_EARLIEST:
+            from_min = RHYTHM_WINDOW_EARLIEST
+            notes.append("窗口最早 07:00")
+        if to_min > RHYTHM_WINDOW_LATEST:
+            to_min = RHYTHM_WINDOW_LATEST
+            notes.append("窗口最晚 23:30")
+        if from_min >= to_min:
+            return {
+                "ok": False,
+                "kind": "invalid",
+                "note": f"窗口起点（{_fmt_hhmm(from_min)}）要早于终点（{_fmt_hhmm(to_min)}）。",
+            }
+        if to_min - from_min < RHYTHM_MIN_WINDOW_MIN:
+            if from_min + RHYTHM_MIN_WINDOW_MIN <= RHYTHM_WINDOW_LATEST:
+                to_min = from_min + RHYTHM_MIN_WINDOW_MIN
+            else:
+                from_min = to_min - RHYTHM_MIN_WINDOW_MIN
+            notes.append("窗口至少 6 小时")
+        changes["activeFrom"] = _fmt_hhmm(from_min)
+        changes["activeTo"] = _fmt_hhmm(to_min)
+
+    if gap_hours not in (None, ""):
+        value = _number(gap_hours)
+        if value is None:
+            return {
+                "ok": False,
+                "kind": "invalid",
+                "note": f"看不懂间隔「{gap_hours}」，给 1–6 的小时数。",
+            }
+        clamped = _clamp(value, *RHYTHM_GAP_HOURS)
+        if clamped != value:
+            notes.append("间隔只能 1–6 小时")
+        changes["gapHours"] = clamped
+    if max_per_day not in (None, ""):
+        value = _number(max_per_day)
+        if value is None:
+            return {
+                "ok": False,
+                "kind": "invalid",
+                "note": f"看不懂「{max_per_day}」，每天系统叫醒给 1–6 的整数。",
+            }
+        count = int(round(value))
+        clamped_n = int(_clamp(count, *RHYTHM_MAX_PER_DAY))
+        if clamped_n != count:
+            notes.append("每天系统叫醒只能 1–6 次")
+        changes["maxPerDay"] = clamped_n
+    if fallback_hours not in (None, ""):
+        value = _number(fallback_hours)
+        if value is None:
+            return {
+                "ok": False,
+                "kind": "invalid",
+                "note": f"看不懂兜底「{fallback_hours}」，给 6–24 的小时数。",
+            }
+        clamped = _clamp(value, *RHYTHM_FALLBACK_HOURS)
+        if clamped != value:
+            notes.append("兜底只能 6–24 小时")
+        changes["fallbackHours"] = clamped
+    extra = None
+    if extra_today not in (None, ""):
+        value = _number(extra_today)
+        if value is None:
+            return {
+                "ok": False,
+                "kind": "invalid",
+                "note": f"看不懂今天额外几次「{extra_today}」，给 0–3。",
+            }
+        if value <= 0:
+            extra = 0
+        else:
+            amount = int(min(RHYTHM_MAX_EXTRA_TODAY, value))
+            if amount != int(value):
+                notes.append("今天最多额外 3 次")
+            extra = amount
+        changes["extraToday"] = extra
+
+    if not changes:
+        return {
+            "ok": False,
+            "kind": "empty",
+            "note": "没说改什么：可以改窗口（active_from/active_to）、间隔（gap_hours）、"
+            "每天系统叫醒次数（max_per_day）、兜底（fallback_hours），或今天多醒几次（extra_today）。",
+        }
+
+    rhythm = data.get("rhythm")
+    rhythm = dict(rhythm) if isinstance(rhythm, dict) else {}
+    rhythm.update(
+        {
+            "activeFrom": _fmt_hhmm(from_min),
+            "activeTo": _fmt_hhmm(to_min),
+            "gapHours": float(changes.get("gapHours", current["gapHours"])),
+            "maxPerDay": int(changes.get("maxPerDay", current["maxPerDay"])),
+            "fallbackHours": float(
+                changes.get("fallbackHours", current["fallbackHours"])
+            ),
+            "updatedAt": now,
+            "madeBy": "her",
+            "why": str(why or "")[:200],
+        }
+    )
+    if extra is not None:
+        if extra <= 0:
+            rhythm.pop("today", None)
+        else:
+            rhythm["today"] = {
+                "day": day,
+                "extra": extra,
+                "madeAt": now,
+                "why": str(why or "")[:200],
+            }
+    items = list(data.get("items") or [])
+    items.append(
+        {
+            "madeAt": now,
+            "day": day,
+            "madeBy": "her",
+            "kind": "rhythm",
+            "why": str(why or "")[:200],
+            "changes": changes,
+            "clamped": notes,
+        }
+    )
+    data["items"] = items[-50:]
+    data["rhythm"] = rhythm
+    save(data)
+    note = "好，作息记下了。" + rhythm_summary(data, now)
+    if notes:
+        note += "（" + "，".join(notes) + "）"
+    return {"ok": True, "kind": "rhythm", "note": note, "rhythm": rhythm}
 
 
 def set_wake(
