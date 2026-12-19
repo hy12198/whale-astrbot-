@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "微信回复补发",
+    "description": "微信文本回复遇到 iLink 网络失败时先落盘再退避补发。启用期间接管 DSH 自带 IM 宿主，原宿主行会被禁用。",
+    "detail": "docs/DETAIL.md"
+  }
+}

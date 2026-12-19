@@ -1,0 +1,10 @@
+# C-21 workaround. This bundle replaces the IM host row so the Weixin channel
+# can use a durable reply journal. Removing the bundle restores the official row.
+- id: xmanrui-dsh-im
+  disabled: true
+- insert:
+    - id: whale-dsh-im
+      name: '@local/whale-dsh-im'
+      config:
+        # Keep the 30-minute wait window configured for C-9.
+        replyTimeoutMs: 1800000

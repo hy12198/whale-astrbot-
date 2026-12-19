@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Weixin reply journal",
+    "description": "Durably retries Weixin text replies after iLink network failures. It temporarily takes over DSH's built-in IM host and disables that host's row.",
+    "detail": "docs/DETAIL.md"
+  }
+}
