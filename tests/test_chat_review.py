@@ -188,6 +188,13 @@ def test_r8_test_pollution_in_real_chat():
     assert "R8" in _rules(_cands(win))
 
 
+def test_empty_window_has_no_candidates():
+    events = _events()
+    events["relay"]["received"].append({"at": BASE, "chat": CHAT, "from": CHAT, "text": "旧消息"})
+    events["relay"]["relayed"].append({"at": BASE + 10, "chars": 385, "seconds": 198.5, "chat": CHAT})
+    assert _cands([], events=events) == []
+
+
 # ---------------------------------------------------------------- writeback
 
 

@@ -592,7 +592,8 @@ def detect_candidates(win: list[dict], context: list[dict], nontext: list[dict],
         )
 
     # 时间下限：上一轮审查覆盖过的内容不要重复当新发现（只看窗口附近）
-    earliest = (win[0]["epoch"] - 120) if win else 0
+    # 窗口为空（没有新消息）时，日志候选全部跳过，避免把旧 relay 记录当成新发现。
+    earliest = (win[0]["epoch"] - 120) if win else int(time.time()) + 60
 
     # R2 · relay「转述完成」长度对不上微信出站（回复丢失/被替换）
     now = int(time.time())
