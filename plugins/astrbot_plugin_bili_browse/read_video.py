@@ -20,7 +20,17 @@ try:
 except Exception:
     pass
 # bili_frames / bili_cover 以前没进白名单，所以「看画面」一直是关着的
-os.environ.setdefault("BILI_MCP_TOOLS", "bili_video_info,bili_subtitle,bili_comments,bili_frames")
+# 2026-12-22：没官方字幕时接本地 ASR（bili_transcribe_start），白名单一起开
+_NEED_TOOLS = [
+    "bili_video_info",
+    "bili_subtitle",
+    "bili_comments",
+    "bili_frames",
+    "bili_transcribe_start",
+    "bili_transcribe_result",
+]
+_current = [t.strip() for t in os.environ.get("BILI_MCP_TOOLS", "").split(",") if t.strip()]
+os.environ["BILI_MCP_TOOLS"] = ",".join(dict.fromkeys(_current + _NEED_TOOLS))
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
 import mcp_server  # noqa: E402
@@ -90,23 +100,74 @@ async def frames_of(target):
     }
 
 
+def _tmp_dir() -> Path:
+    return Path(mcp_server.DUTY_HOME) / "tmp"
+
+
+async def transcript_of(target):
+    """没有官方字幕时的兜底：复用旧家的本地 ASR（2026-12-22）。
+
+    ① tmp/<bv>.txt 已存在 ⇒ 直接用（跨轮/跨进程复用，不重跑）；
+    ② 否则起一条后台转写（bili_transcribe_start 立刻返回 job_id，
+       子进程 DETACHED，本进程退出后继续跑），下一轮再读就能拿到文字。
+    """
+    out = _tmp_dir() / (target + ".txt")
+    try:
+        if out.exists():
+            text = out.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                return {"ok": True, "state": "done", "source": "local_asr", "text": text[:12000]}
+    except Exception as error:  # noqa: BLE001
+        return {"ok": False, "error": str(error)[:200]}
+    try:
+        raw = await mcp_server.bili_transcribe_start(target)
+        data = parse(raw, {"raw": str(raw)})
+    except Exception as error:  # noqa: BLE001
+        return {"ok": False, "error": str(error)[:200]}
+    if isinstance(data, dict) and data.get("state") == "done" and data.get("text"):
+        return {"ok": True, "state": "done", "source": "local_asr", "text": str(data["text"])[:12000]}
+    if isinstance(data, dict) and data.get("ok") is False:
+        return {"ok": False, "error": str(data.get("error") or "启动转写失败")[:200]}
+    # 等子进程把 pid 写进 .running 再退出：避免 asyncio.run 收尾把刚起的任务取消掉
+    running = _tmp_dir() / (target + ".running")
+    for _ in range(20):
+        if running.exists():
+            break
+        await asyncio.sleep(0.1)
+    return {
+        "ok": True,
+        "state": "running",
+        "job_id": str((data.get("job_id") if isinstance(data, dict) else "") or ""),
+    }
+
+
 async def main():
     info = await mcp_server.bili_video_info(bvid)
     subtitle = await mcp_server.bili_subtitle(bvid)
+    sub = parse(subtitle, {"text": subtitle})
+    transcript = {}
+    if not str((sub or {}).get("text") or "").strip():
+        transcript = await transcript_of(bvid)
     comments = await mcp_server.bili_comments(bvid, 8)
     frames = await frames_of(bvid)
     print(json.dumps({
         "ok": True,
         "bvid": bvid,
         "info": parse(info, {"raw": info}),
-        "subtitle": parse(subtitle, {"text": subtitle}),
+        "subtitle": sub,
+        "transcript": transcript,
         "comments": parse(comments, {"comments": []}),
         "frames": frames,
     }, ensure_ascii=False))
 
 
-try:
-    asyncio.run(main())
-except Exception as error:
-    print(json.dumps({"ok": False, "bvid": bvid, "error": str(error)}, ensure_ascii=False))
-    raise SystemExit(1)
+def run():
+    try:
+        asyncio.run(main())
+    except Exception as error:
+        print(json.dumps({"ok": False, "bvid": bvid, "error": str(error)}, ensure_ascii=False))
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    run()

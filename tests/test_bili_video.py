@@ -115,3 +115,70 @@ def test_bili_search_tool_returns_bv_and_handles_error(monkeypatch):
     assert "B 站搜索失败" in err
     assert "412" in err
     assert "BV" in err
+
+def test_format_video_reads_local_transcript_when_no_subtitle():
+    out = bili._format_video({
+        "ok": True,
+        "info": {"title": "讲 AI"},
+        "subtitle": {"message": "该视频没有字幕"},
+        "transcript": {"state": "done", "source": "local_asr", "text": "视频里讲了 AGI 的三个阶段"},
+    })
+    assert "没有官方字幕" in out
+    assert "本地转写节选" in out
+    assert "视频里讲了 AGI 的三个阶段" in out
+
+
+def test_format_video_reports_running_transcript_without_pretending():
+    out = bili._format_video({
+        "ok": True,
+        "info": {"title": "讲 AI"},
+        "subtitle": {"message": "该视频没有字幕"},
+        "transcript": {"state": "running", "job_id": "tj001032-WESP"},
+    })
+    assert "本地转写" in out
+    assert "还没转完" in out
+    assert "tj001032-WESP" in out
+    assert "别假装看过" in out
+
+
+def _load_read_video(tmp_path):
+    mod = types.ModuleType("mcp_server")
+    mod.DUTY_HOME = tmp_path
+
+    async def bili_transcribe_start(bv):
+        running = tmp_path / "tmp" / (bv + ".running")
+        running.parent.mkdir(parents=True, exist_ok=True)
+        running.write_text("123", encoding="utf-8")
+        return json.dumps({"ok": True, "job_id": "tj-x"})
+
+    mod.bili_transcribe_start = bili_transcribe_start
+    old_argv = sys.argv[:]
+    sys.argv = ["read_video.py", str(tmp_path), "BV1xxxxxxxxx"]
+    sys.modules["mcp_server"] = mod
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "read_video_under_test", ROOT / "plugins" / "astrbot_plugin_bili_browse" / "read_video.py"
+        )
+        mod_rv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod_rv)
+    finally:
+        sys.argv = old_argv
+        sys.modules.pop("mcp_server", None)
+    return mod_rv
+
+
+def test_transcript_of_reads_existing_local_asr_file(tmp_path):
+    rv = _load_read_video(tmp_path)
+    (tmp_path / "tmp").mkdir()
+    (tmp_path / "tmp" / "BV1xxxxxxxxx.txt").write_text("讲的是 AGI。", encoding="utf-8")
+    out = asyncio.run(rv.transcript_of("BV1xxxxxxxxx"))
+    assert out["state"] == "done"
+    assert out["source"] == "local_asr"
+    assert out["text"] == "讲的是 AGI。"
+
+
+def test_transcript_of_starts_background_job_when_missing(tmp_path):
+    rv = _load_read_video(tmp_path)
+    out = asyncio.run(rv.transcript_of("BV1xxxxxxxxx"))
+    assert out["state"] == "running"
+    assert out["job_id"] == "tj-x"

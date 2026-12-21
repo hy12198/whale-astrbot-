@@ -164,8 +164,19 @@ def _format_video(data: dict) -> str:
         lines.append("标签：" + "、".join(str(t) for t in tags[:8]))
     subtitle = data.get("subtitle") or {}
     sub_text = str(subtitle.get("text") or "").strip()
+    transcript = data.get("transcript") or {}
+    asr_text = str(transcript.get("text") or "").strip()
     if sub_text:
         lines.append("字幕节选：" + sub_text[:1200])
+    elif transcript.get("state") == "done" and asr_text:
+        lines.append("字幕：没有官方字幕；本地转写节选（机器听写的，可能有错字）：" + asr_text[:1500])
+    elif transcript.get("state") == "running":
+        job = str(transcript.get("job_id") or "").strip()
+        lines.append(
+            "字幕：没有官方字幕，正文还没拿到；已开始本地转写"
+            + (f"（job {job}）" if job else "")
+            + "——这条现在还没转完，可以过几分钟再读一次拿到文字，现在别假装看过。"
+        )
     else:
         msg = str(subtitle.get("message") or subtitle.get("error") or "").strip()
         lines.append("字幕：" + (msg or "没有拿到字幕") + "（没拿到字幕就照实说，不能假装看过）")
@@ -300,8 +311,9 @@ class Main(star.Star):
     ):
         """按 BV 号或视频链接读 B 站视频：标题、UP、数据、简介、字幕（有才读）、热评、故事板画面。
 
-        没有字幕、视频没有封面帧或读取失败时，会明确告诉你没有，
-        不要在没读到的时候假装看过。只给标题时先用搜索工具找 BV，找不到就如实说。
+        没有官方字幕时会自动排一条本地转写：这次先拿到「转写已开始」，过几分钟再读一次
+        这条视频就能拿到转写文字（机器听写可能错字）。没有拿到正文时不要假装看过。
+        只给标题时先用搜索工具找 BV，找不到就如实说。
 
         Args:
             bvid(string): BV 号，例如 BV1jpC9zuEPZ
