@@ -1,0 +1,35 @@
+# whale-bridge 配置（忽略敏感：account.id 留空则自动）
+[account]
+# 2026-12-13 审计 P2-2：机器上有多个微信账号目录，自动选在「证据不唯一」时
+# 可能选错（旧家踩过）。这里显式钉死鲸鲸自己的 wxid。
+id = "wxid_jppgc42b71m222"
+
+[paths]
+wechat_data = "C:/Users/Administrator/Documents/xwechat_files"
+state_dir = "state"
+log_dir = "logs"
+
+[relay]
+base_url = "http://127.0.0.1:8787"
+timeout_s = 180
+
+[send]
+char_gap_ms = 30
+verify_timeout_s = 1.0
+max_retries = 2
+
+[inbox]
+poll_interval_s = 1.0
+merge_window_ms = 1500
+stale_after_s = 120
+
+[supervisor]
+heartbeat_s = 20
+stall_check_s = 60
+stall_threshold_s = 180
+
+[rollout]
+# 2026-12-13：已切 full 生产态。默认值必须是 full——watchdog / 手工拉起
+# 都不带 --mode 时，掉回 shadow 会「一切正常但一句话不回」。
+mode = "full"
+partial_ratio = 0.1

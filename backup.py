@@ -30,9 +30,9 @@ COPY_DIRS = [
     (ROOT / "state", "state"),
     (ROOT / "memory", "memory"),
     (Path(r"D:\DeepSeekHarness\memory"), "xingxi"),
-    # 2026-12-15：桥接代码 D:\whale-bridge 不在任何 git 仓里（不是 git repo），
-    # 每天这份本地备份是它唯一的备份；1.2MB，一起备。
-    (Path(r"D:\whale-bridge"), "bridge"),
+    # 桥接目录（G-2：2026-12-21 起已并入本仓库 bridge/，代码由 Git 管；
+    # 本地备份继续整目录备一份，包含 bridge/state 等运行数据，1.2MB）。
+    (Path(r"D:\whale-astrbot\bridge"), "bridge"),
 ]
 
 # 2026-12-13（任务书 D6）：以前备份不含 AstrBot 配置和各插件 data，

@@ -17,9 +17,11 @@ import time
 from pathlib import Path
 import json
 
-LOG = Path(r"D:\whale-bridge\state\new-stderr.log")
+# G-2（2026-12-21）：桥接代码已并入 D:\whale-astrbot\bridge（GitHub 仓库）；
+# D:\whale-bridge 留作兼容 junction，旧路径仍可用。
+LOG = Path(r"D:\whale-astrbot\bridge\state\new-stderr.log")
 HB_PATH = Path(r"D:\whale-astrbot\bridge-heartbeat.json")
-BRIDGE_PY = Path(r"D:\whale-bridge")
+BRIDGE_PY = Path(r"D:\whale-astrbot\bridge")
 BRIDGE_PYTHON = Path(r"D:\whale-astrbot\python\python.exe")
 # --mode full 必须显式带上：config.toml 万一被改回 shadow，watchdog 拉起的就是
 # 只读桥接——消息进库、一句话不回，而且日志一切正常，排查半天。
@@ -27,7 +29,7 @@ BRIDGE_ARGS = [
     "-m",
     "bridge",
     "--config",
-    r"D:\whale-bridge\config.toml",
+    r"D:\whale-astrbot\bridge\config.toml",
     "--mode",
     "full",
 ]

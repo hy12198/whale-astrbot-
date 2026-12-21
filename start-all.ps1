@@ -54,8 +54,9 @@ if (PortUp 8787) {
 # wechatauto_bridge，并拉起旧家桥接；watchdog 拉的是新家 -m bridge，于是
 # 两套桥接同时在跑，同一条微信消息被转发两遍。统一只认新家桥接；
 # 若发现旧家桥接残留，先停掉它，不能再多起一份。
+# G-2（2026-12-21）：桥接代码已并入 D:\whale-astrbot\bridge 仓库；D:\whale-bridge 留作兼容 junction。
 $bridge = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match '-m\s+bridge' -and $_.CommandLine -match 'D:\\whale-bridge' }
+    Where-Object { $_.CommandLine -match '-m\s+bridge' -and $_.CommandLine -match 'D:\\whale-(astrbot\\bridge|bridge)' }
 $oldBridge = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -match 'wechatauto_bridge' }
 if ($oldBridge) {
@@ -67,8 +68,8 @@ if ($bridge) {
     Log '桥接已在跑，跳过'
 } else {
     Start-Process -FilePath 'D:\whale-astrbot\python\python.exe' `
-        -ArgumentList '-m', 'bridge', '--config', 'D:\whale-bridge\config.toml', '--mode', 'full' `
-        -WorkingDirectory 'D:\whale-bridge' -WindowStyle Hidden
+        -ArgumentList '-m', 'bridge', '--config', 'D:\whale-astrbot\bridge\config.toml', '--mode', 'full' `
+        -WorkingDirectory 'D:\whale-astrbot\bridge' -WindowStyle Hidden
     Log '新家桥接已拉起（等它自己连微信）'
 }
 
