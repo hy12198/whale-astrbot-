@@ -78,7 +78,7 @@
 - ✅ 不新增主动睡眠开关；`rest` 语义没动；
 - ✅ `pytest tests` **414 passed**；`plan_audit` 无 ERROR；
 - ⏳ **真实深醒里她调一次 `set_rhythm`**（今天 7 次已满，最早明天窗口内触发）；
-- ⏳ 下一次 **system 触发** 的间隔、窗口、每天次数与 rhythm 对得上（她改过之后才真正走到 `system` 分支）。
+- ✅ 下一次 **system 触发** 的间隔、窗口、每天次数与 rhythm 对得上：2026-12-21 19:57:22 真实 system 深醒，距上一次深醒（16:57:22，alarm）正好 3h（默认 gapHours=3），在 09:00–22:30 窗口内，`lives` 今日 0→1（<3）、`deepWakes` 3→4（≤7）；本轮工具无 `set_rhythm`；证据 `state\c14-system-wake-20261221.txt`。（仍待：真实深醒里她主动调一次 `set_rhythm`。）
 
 ## 6 · 总结（待验收后补）
 
