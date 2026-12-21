@@ -55,6 +55,26 @@ STICKER_STRIP = re.compile(r"\[\[sticker:[^\]]*\]\]")
 STICKER_JOB_TTL_SECONDS = 600  # C-19：10 分钟没人来领的任务直接过期（防旧任务一直堆在 gate）
 PENDING: dict[str, dict] = {}
 
+# C-11（2026-12-19）：双桥接的兜底。停旧桥接后正常只会各来一条，但万一又起了
+# 成对入站（同 chat、同文本、前后相差不到 1 秒），AstrBot 会连答两遍。
+# 这里按「同 chat + 同文本」秒级去重，只拦重复的（3 秒内）。
+INBOUND_DEDUPE_TTL_S = 3.0
+_INBOUND_SEEN: dict[tuple[str, str], float] = {}
+_INBOUND_LOCK = threading.Lock()
+
+
+def _inbound_is_duplicate(chat_key: str, text: str, now: float | None = None) -> bool:
+    now = time.time() if now is None else now
+    key = (chat_key, text)
+    with _INBOUND_LOCK:
+        if len(_INBOUND_SEEN) > 500:
+            for k, ts in list(_INBOUND_SEEN.items()):
+                if now - ts > INBOUND_DEDUPE_TTL_S:
+                    _INBOUND_SEEN.pop(k, None)
+        prev = _INBOUND_SEEN.get(key)
+        _INBOUND_SEEN[key] = now
+        return prev is not None and now - prev <= INBOUND_DEDUPE_TTL_S
+
 OLD_CFG = r"D:\whale-girl\config.json"
 
 # 视觉：复用 AstrBot 里配好的多模态 provider（手机发图要她看得懂）
@@ -941,6 +961,17 @@ class Handler(BaseHTTPRequestHandler):
             log(f"忽略 [{chat_type}] 消息（只处理单聊）")
             return self._json(
                 {"ok": True, "action": "ignore", "reason": "group_not_supported"}
+            )
+
+        # C-11：同 chat 同文本秒级重复（成对入站）直接拦下，别让 AstrBot 答两遍
+        chat_key = chat_id or user_id
+        if chat_key and _inbound_is_duplicate(chat_key, text):
+            log(
+                f"重复入站已丢弃（{INBOUND_DEDUPE_TTL_S:.0f}s 内同 chat 同文本）"
+                f"chat={chat_key} → {text[:40]}"
+            )
+            return self._json(
+                {"ok": True, "action": "ignore", "reason": "duplicate_inbound"}
             )
 
         # D1（2026-12-13）：带上 chat_id。以前只记 nickname/user_id，

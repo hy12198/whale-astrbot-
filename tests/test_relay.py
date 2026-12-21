@@ -130,5 +130,24 @@ class TestStickerJobTTL(unittest.TestCase):
                 relay.STICKER_DIR = saved_dir
 
 
+class TestInboundDedupe(unittest.TestCase):
+    def setUp(self):
+        relay._INBOUND_SEEN.clear()
+
+    def test_same_chat_and_text_within_window_is_duplicate(self):
+        self.assertFalse(relay._inbound_is_duplicate("wxid_a", "你好", 1000.0))
+        self.assertTrue(relay._inbound_is_duplicate("wxid_a", "你好", 1000.8))
+
+    def test_different_text_or_chat_is_not_duplicate(self):
+        self.assertFalse(relay._inbound_is_duplicate("wxid_a", "你好", 1000.0))
+        self.assertFalse(relay._inbound_is_duplicate("wxid_a", "在吗", 1000.2))
+        self.assertFalse(relay._inbound_is_duplicate("wxid_b", "你好", 1000.3))
+
+    def test_after_ttl_is_not_duplicate(self):
+        self.assertFalse(relay._inbound_is_duplicate("wxid_a", "你好", 1000.0))
+        later = 1000.0 + relay.INBOUND_DEDUPE_TTL_S + 0.1
+        self.assertFalse(relay._inbound_is_duplicate("wxid_a", "你好", later))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
