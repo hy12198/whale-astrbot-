@@ -126,5 +126,32 @@ class BridgeStuckTest(unittest.TestCase):
         self.assertIn("失败", why)
 
 
+class AstrBotBootRaceTest(unittest.TestCase):
+    """2026-12-21 开机：start-all 先拉起 AstrBot，watchdog 看到端口还没开又拉一个。"""
+
+    def test_skips_spawn_when_process_is_starting(self):
+        with patch.object(wd, "port_up", return_value=False), patch.object(
+            wd, "astrbot_pids", return_value=[18000]
+        ), patch.object(wd, "spawn") as spawn:
+            msg = wd.ensure_astrbot()
+        self.assertIn("跳过拉起", msg)
+        spawn.assert_not_called()
+
+    def test_spawns_when_no_process_and_port_down(self):
+        with patch.object(wd, "port_up", return_value=False), patch.object(
+            wd, "astrbot_pids", return_value=[]
+        ), patch.object(wd, "spawn") as spawn:
+            msg = wd.ensure_astrbot()
+        self.assertIn("拉起", msg)
+        spawn.assert_called_once()
+
+    def test_ok_when_port_up(self):
+        with patch.object(wd, "port_up", return_value=True), patch.object(
+            wd, "spawn"
+        ) as spawn:
+            self.assertEqual(wd.ensure_astrbot(), "AstrBot 正常")
+            spawn.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

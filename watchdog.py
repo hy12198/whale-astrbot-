@@ -153,6 +153,58 @@ def bridge_pids() -> list[int]:
     return pids
 
 
+def astrbot_pids() -> list[int]:
+    """在跑/正在启动的 AstrBot main.py 进程。
+
+    2026-12-21 15:56 开机：start-all.ps1 先拉起 AstrBot（要十几秒才监听 6185），
+    watchdog 这一轮看到 6185 还没开、又拉起一个 → 双实例 + 端口 6185 冲突
+    （新实例 `2026-12-21 15:56:44.902` 报「端口已被占用」）。
+    拉起前先看进程在不在，避免和 start-all 抢。
+    """
+    try:
+        out = subprocess.run(
+            [
+                "wmic",
+                "process",
+                "where",
+                "name='python.exe'",
+                "get",
+                "ProcessId,CommandLine",
+                "/format:csv",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        ).stdout
+    except Exception:  # noqa: BLE001
+        return []
+    pids = []
+    for line in out.splitlines():
+        low = line.lower()
+        if "main.py" not in low or "whale-astrbot" not in low:
+            continue
+        if "monitor" in low or "relay" in low or "bridge" in low:
+            continue
+        parts = [p.strip() for p in line.split(",") if p.strip()]
+        for p in parts:
+            if p.isdigit():
+                pids.append(int(p))
+    return pids
+
+
+def ensure_astrbot() -> str:
+    """AstrBot 一轮检查，返回日志行（不自己写日志，便于测试）。"""
+    if port_up(6185):
+        return "AstrBot 正常"
+    live = astrbot_pids()
+    if live:
+        return f"AstrBot 正在启动（pid={live}），跳过拉起"
+    spawn(VENV_PYTHON, ["main.py"], ASTRBOT_DIR, "astrbot-stderr.log")
+    return "AstrBot 6185 没监听，拉起"
+
+
 LOGS = Path(r"D:\whale-astrbot\logs")
 
 
@@ -223,12 +275,8 @@ def _check_bridge_zstd() -> None:
 
 def main() -> int:
     _check_bridge_zstd()
-    # 1. AstrBot
-    if not port_up(6185):
-        log("AstrBot 6185 没监听，拉起")
-        spawn(VENV_PYTHON, ["main.py"], ASTRBOT_DIR, "astrbot-stderr.log")
-    else:
-        log("AstrBot 正常")
+    # 1. AstrBot（先看进程再拉起，别和 start-all.ps1 抢，见 astrbot_pids）
+    log(ensure_astrbot())
 
     # 2. relay
     relay_restarted = False
