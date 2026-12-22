@@ -137,8 +137,9 @@ def load_lines(since: str = "", db_path: Path | None = None, owner_user_id: str 
     out: list[Line] = []
     last_by_who: dict[str, tuple[str, datetime]] = {}
     # 主人打出的 `/` 命令（/wants、/reset、/whale …）是操作指令，不是聊天；
-    # 连同它紧跟的机器人回执一起跳过，别让测试/命令回复进长期档案。
-    awaiting_command_reply = False
+    # 连同它紧跟的机器人回执（2 分钟内）一起跳过，别让测试/命令回复进长期档案。
+    # 之后的提醒/主动搭话（可能也是 bot 行）不受影响。
+    awaiting_command_reply: datetime | None = None
     for row in rows:
         parsed = parse_content(row["content"] or "")
         if not parsed:
@@ -154,12 +155,14 @@ def load_lines(since: str = "", db_path: Path | None = None, owner_user_id: str 
         if since and at.strftime("%Y-%m-%d") < since:
             continue
         if kind == "user" and text.startswith("/"):
-            awaiting_command_reply = True
+            awaiting_command_reply = at
             continue
         if kind == "user":
-            awaiting_command_reply = False
-        elif awaiting_command_reply:
-            continue
+            awaiting_command_reply = None
+        elif awaiting_command_reply is not None:
+            if (at - awaiting_command_reply).total_seconds() <= 120:
+                continue
+            awaiting_command_reply = None
         who = MASTER_NAME if kind == "user" else BOT_NAME
 
         # 去重：主人同一条话被重放多次（每个 turn 一遍）

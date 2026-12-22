@@ -70,6 +70,10 @@ def test_load_lines_only_owner_chat_skips_commands_and_probes(tmp_path):
             (8, "2026-12-12 07:03:02", PROBE, "bot", "探针回复"),
             (9, "2026-12-12 07:04:00", OWNER, "user", "路径 a/b 不是命令"),
             (10, "2026-12-12 07:04:02", OWNER, "bot", "收到"),
+            (11, "2026-12-12 07:05:00", OWNER, "user", "/wants do"),
+            (12, "2026-12-12 07:05:02", OWNER, "bot", "没有可做的心愿。"),
+            # 30 分钟后她自己的提醒（也是 bot 行）不能被上一条命令吃掉
+            (13, "2026-12-12 07:35:00", OWNER, "bot", "22:08 了，该晾衣服了。"),
         ],
     )
     lines = mod.load_lines(db_path=db, owner_user_id=OWNER)
@@ -80,6 +84,7 @@ def test_load_lines_only_owner_chat_skips_commands_and_probes(tmp_path):
         (mod.BOT_NAME, "在。"),
         (mod.MASTER_NAME, "路径 a/b 不是命令"),
         (mod.BOT_NAME, "收到"),
+        (mod.BOT_NAME, "22:08 了，该晾衣服了。"),
     ]
 
 
