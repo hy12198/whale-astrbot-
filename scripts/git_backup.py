@@ -22,6 +22,17 @@ GIT = ROOT / "runtime" / "git" / "cmd" / "git.exe"
 LOG = ROOT / "logs" / "git-backup.log"
 ALERT = ROOT / "ALERT.txt"
 
+# C-53（2026-12-22）：github.com 的 DNS 偶尔被解析成假 IP（实见 57.155.223.240），
+# fetch/push 直连失败（12-14/12-17/12-19 都因此写 ALERT、本地提交滞留）。
+# 失败后用已知 GitHub IP 逐个重试；curloptResolve 只覆盖解析，TLS 仍按 github.com 校验。
+GITHUB_FALLBACK_IPS = (
+    "140.82.112.3",
+    "140.82.113.3",
+    "140.82.114.3",
+    "140.82.116.3",
+    "140.82.121.3",
+)
+
 
 def _log(line: str) -> None:
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -61,6 +72,22 @@ def _git(*args: str, timeout: int = 300) -> tuple[int, str]:
     return proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()
 
 
+def _git_net(*args: str, timeout: int = 300) -> tuple[int, str]:
+    """要走网络的 git（fetch/push）：正常跑；失败再用已知 IP 兜底重试一次。"""
+    code, out = _git(*args, timeout=timeout)
+    if code == 0:
+        return code, out
+    first_out = out
+    for ip in GITHUB_FALLBACK_IPS:
+        code2, out2 = _git(
+            "-c", f"http.curloptResolve=github.com:443:{ip}", *args, timeout=timeout
+        )
+        if code2 == 0:
+            _log(f"直连失败（{args[0]}），用 curloptResolve={ip} 重试成功")
+            return code2, out2
+    return 1, f"{first_out}；curloptResolve 兜底（{len(GITHUB_FALLBACK_IPS)} 个 IP）也失败"
+
+
 def main() -> int:
     if not GIT.exists():
         _alert(f"找不到 git：{GIT}")
@@ -86,7 +113,7 @@ def main() -> int:
     # 2026-12-14 补：以前「没有改动」就直接 return 了——**上次推送失败留下的本地
     # 提交永远不会被补推**（今天 43d911a 就被网络卡在本地两小时）。这里改成：
     # 不管有没有新提交，只要本地领先 origin/main 就推。
-    code, out = _git("fetch", "origin", timeout=120)
+    code, out = _git_net("fetch", "origin", timeout=120)
     if code != 0:
         _log(f"fetch 失败，用本地 origin/main 判断：{out[:120]}")
     code, out = _git("rev-list", "--count", "origin/main..HEAD")
@@ -100,7 +127,7 @@ def main() -> int:
         _log("与 origin/main 一致，不用推")
         return 0
 
-    code, out = _git("push", "origin", "HEAD:main")
+    code, out = _git_net("push", "origin", "HEAD:main")
     if code != 0:
         _alert(f"push 失败：{out[:300]}")
         return 1

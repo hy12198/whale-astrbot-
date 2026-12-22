@@ -111,7 +111,7 @@ def test_push_failure_writes_alert(tmp_path, monkeypatch):
             return 0, ""
         if args[0] == "rev-list":
             return 0, "1"
-        if args[0] == "push":
+        if "push" in args:
             return 1, "fatal: could not access github"
         return 0, ""
 
@@ -119,3 +119,62 @@ def test_push_failure_writes_alert(tmp_path, monkeypatch):
     assert mod.main() == 1
     txt = (tmp_path / "ALERT.txt").read_text(encoding="utf-8")
     assert "push 失败" in txt
+
+
+def test_push_falls_back_to_curlopt_resolve_when_dns_fails(tmp_path, monkeypatch):
+    """C-53：github.com DNS 被污染时，push 失败后用 curloptResolve 重试成功。"""
+    mod = _load()
+    _prep(tmp_path, monkeypatch, mod)
+    calls = []
+
+    def fake(*args, timeout=300):
+        calls.append(args)
+        if args == ("diff", "--cached", "--quiet"):
+            return 0, ""
+        if args and args[0] == "fetch":
+            return 0, ""
+        if args[0] == "rev-list":
+            return 0, "1"
+        if "push" in args:
+            if "http.curloptResolve=github.com:443:140.82.112.3" in args:
+                return 0, "ok"
+            return 1, "fatal: Failed to connect to github.com"
+        return 0, ""
+
+    monkeypatch.setattr(mod, "_git", fake)
+    assert mod.main() == 0
+    assert any(
+        "http.curloptResolve=github.com:443:140.82.112.3" in c and "push" in c
+        for c in calls
+    )
+    assert not (tmp_path / "ALERT.txt").exists()
+    log = (tmp_path / "log.txt").read_text(encoding="utf-8")
+    assert "curloptResolve=140.82.112.3" in log
+
+
+def test_fetch_falls_back_to_curlopt_resolve_when_dns_fails(tmp_path, monkeypatch):
+    mod = _load()
+    _prep(tmp_path, monkeypatch, mod)
+    calls = []
+
+    def fake(*args, timeout=300):
+        calls.append(args)
+        if args == ("diff", "--cached", "--quiet"):
+            return 0, ""
+        if "fetch" in args:
+            if "http.curloptResolve=github.com:443:140.82.113.3" in args:
+                return 0, ""
+            return 1, "fatal: Failed to connect to github.com"
+        if args[0] == "rev-list":
+            return 0, "1"
+        if "push" in args:
+            return 0, "ok"
+        return 0, ""
+
+    monkeypatch.setattr(mod, "_git", fake)
+    assert mod.main() == 0
+    assert any(
+        "http.curloptResolve=github.com:443:140.82.113.3" in c and "fetch" in c
+        for c in calls
+    )
+    assert not (tmp_path / "ALERT.txt").exists()
