@@ -342,8 +342,9 @@ class Main(star.Star):
         import urllib.parse
         import urllib.request
 
-        # target 可能是中文（按内容匹配），URL 必须编码，否则 urllib 报 ascii codec
-        url = "http://127.0.0.1:8787" + urllib.parse.quote(path, safe="/?=&")
+        # C-45：动态的 target 由调用方按 URL 段编码（quote(target, safe="")）；
+        # 这里不再对整条 path 再 quote 一次（会双重编码 %），也不再保留 / ? & =。
+        url = "http://127.0.0.1:8787" + path
         data = None
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
@@ -415,7 +416,8 @@ class Main(star.Star):
                 return "时间格式不对，用 HH:MM，比如 08:30。"
         if not payload:
             return "没说要改什么（new_text 或 new_at 至少给一个）。"
-        data = self._relay("POST", f"/api/reminders/{target}/update", payload)
+        target_q = urllib.parse.quote(str(target or ""), safe="")
+        data = self._relay("POST", f"/api/reminders/{target_q}/update", payload)
         if not data.get("ok"):
             return f"没改成：{data.get('error')}"
         it = data.get("item") or {}
@@ -430,7 +432,8 @@ class Main(star.Star):
         """
         if not _is_master(event):
             return "这个能力只对主人开放。"
-        data = self._relay("POST", f"/api/reminders/{target}/cancel", {})
+        target_q = urllib.parse.quote(str(target or ""), safe="")
+        data = self._relay("POST", f"/api/reminders/{target_q}/cancel", {})
         if not data.get("ok"):
             return f"没取消成：{data.get('error')}"
         it = data.get("item") or {}

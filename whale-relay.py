@@ -26,7 +26,7 @@ import uuid
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 
@@ -55,6 +55,8 @@ STICKER_MARK = re.compile(r"\[\[sticker:\s*([^\]]+?)\s*\]\]")
 STICKER_STRIP = re.compile(r"\[\[sticker:[^\]]*\]\]")
 STICKER_JOB_TTL_SECONDS = 600  # C-19：10 分钟没人来领的任务直接过期（防旧任务一直堆在 gate）
 PENDING: dict[str, dict] = {}
+# C-43：ThreadingHTTPServer 多线程会同时 plan/purge/gate/claim/ack，PENDING 必须加锁
+PENDING_LOCK = threading.RLock()
 
 # C-11（2026-12-19）：双桥接的兜底。停旧桥接后正常只会各来一条，但万一又起了
 # 成对入站（同 chat、同文本、前后相差不到 1 秒），AstrBot 会连答两遍。
@@ -291,12 +293,34 @@ def reminders_txn() -> _RemindersTxn:
     return _RemindersTxn()
 
 
+class RemindersFileError(RuntimeError):
+    """reminders.json 读不出来（损坏/IO 错误）。
+
+    C-44：以前这里把所有异常都吞成 []，随后的 `_add_reminder`/`_ack_reminder`
+    无条件 `_save_reminders(items)` → 把历史/待发提醒全部清空。文件损坏或短暂
+    读失败时必须报错拒写，不能当成「没有提醒」。
+    """
+
+
 def _load_reminders() -> list[dict]:
     try:
-        data = json.loads(REMINDERS_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception:  # noqa: BLE001
+        raw = REMINDERS_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return []
+    except OSError as exc:
+        raise RemindersFileError(f"reminders.json 读取失败: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise RemindersFileError(f"reminders.json 损坏: {exc}") from exc
+    if not isinstance(data, list):
+        raise RemindersFileError("reminders.json 内容不是列表")
+    return data
+
+
+def _reminders_unreadable(exc: Exception) -> dict:
+    log(f"提醒文件不可读，拒绝读写以免清空提醒: {exc}")
+    return {"ok": False, "error": "reminders_unreadable"}
 
 
 def _save_reminders(items: list[dict]) -> None:
@@ -325,7 +349,10 @@ MODIFIABLE_STATUSES = ("pending", "retrying")
 
 def _update_reminder(key: str, body: dict) -> dict:
     with reminders_txn():
-        items = _load_reminders()
+        try:
+            items = _load_reminders()
+        except RemindersFileError as exc:
+            return _reminders_unreadable(exc)
         target = _match_reminder(items, key)
         if target is None:
             return {"ok": False, "error": "没找到唯一的提醒（id 不对，或内容匹配到多条）"}
@@ -348,7 +375,10 @@ def _update_reminder(key: str, body: dict) -> dict:
 def _cancel_reminder(key: str) -> dict:
     """软删：只把 status 改成 cancelled，桥接的 due 只认 pending，自然不再触发。"""
     with reminders_txn():
-        items = _load_reminders()
+        try:
+            items = _load_reminders()
+        except RemindersFileError as exc:
+            return _reminders_unreadable(exc)
         target = _match_reminder(items, key)
         if target is None:
             return {"ok": False, "error": "没找到唯一的提醒（id 不对，或内容匹配到多条）"}
@@ -383,17 +413,50 @@ def _add_reminder(text: str, at_ms: int) -> dict:
         "createdAt": int(time.time() * 1000),
     }
     with reminders_txn():
-        items = _load_reminders()
+        try:
+            items = _load_reminders()
+        except RemindersFileError as exc:
+            return _reminders_unreadable(exc)
         items.append(item)
         _save_reminders(items)
     return item
+
+
+def _requeue_sending_reminders(ids: list[str]) -> int:
+    """C-47：due 响应没写出去时，把刚标成 sending 的条目改回 retrying。
+
+    响应能写出去 → 桥接拿到了任务，走正常的发送/ack/超时逻辑；
+    响应写不出去（断连/Windows ConnectionAbortedError）→ 桥接根本没收到，
+    不还原的话 3 分钟后会被标成 failed 永久丢提醒。
+    """
+    wanted = {str(x) for x in ids if x}
+    if not wanted:
+        return 0
+    restored = 0
+    with reminders_txn():
+        try:
+            items = _load_reminders()
+        except RemindersFileError as exc:
+            log(f"还原 due 任务失败（文件不可读）: {exc}")
+            return 0
+        for it in items:
+            if str(it.get("id")) in wanted and it.get("status") == "sending":
+                it["status"] = "retrying"
+                it.pop("claimedAt", None)
+                restored += 1
+        if restored:
+            _save_reminders(items)
+    return restored
 
 
 def _due_reminders() -> dict:
     """返回到点的提醒 + 下一条的时间（桥接据此准点睡眠）。"""
     now = int(time.time() * 1000)
     with reminders_txn():
-        items = _load_reminders()
+        try:
+            items = _load_reminders()
+        except RemindersFileError as exc:
+            return {**_reminders_unreadable(exc), "items": [], "nextDueAt": 0}
         due = []
         next_at = 0
         keep = []
@@ -437,7 +500,10 @@ def _due_reminders() -> dict:
 
 def _ack_reminder(rid: str, ok: bool, error: str = "") -> dict:
     with reminders_txn():
-        items = _load_reminders()
+        try:
+            items = _load_reminders()
+        except RemindersFileError as exc:
+            return _reminders_unreadable(exc)
         for it in items:
             if it.get("id") == rid:
                 it["ackedAt"] = int(time.time() * 1000)
@@ -832,53 +898,78 @@ def _purge_expired_stickers(now: float | None = None) -> int:
     没有 createdAt 的旧格式任务一律当作过期。
     """
     now = float(now) if now is not None else time.time()
-    dead = [
-        jid
-        for jid, job in PENDING.items()
-        if now - float(job.get("createdAt") or 0) >= STICKER_JOB_TTL_SECONDS
-    ]
-    for jid in dead:
-        PENDING.pop(jid, None)
+    with PENDING_LOCK:
+        dead = [
+            jid
+            for jid, job in PENDING.items()
+            if now - float(job.get("createdAt") or 0) >= STICKER_JOB_TTL_SECONDS
+        ]
+        for jid in dead:
+            PENDING.pop(jid, None)
     if dead:
         log(f"清理过期表情包任务 {len(dead)} 个")
     return len(dead)
 
 
 def sticker_jobs(now: float | None = None) -> list[dict]:
-    """当前还能领的表情包任务（先清过期）。"""
+    """当前还能领的表情包任务（先清过期）。返回副本，调用方改不到 PENDING。"""
     _purge_expired_stickers(now)
-    return [j for j in PENDING.values() if j.get("status") == "sending"]
+    with PENDING_LOCK:
+        return [dict(j) for j in PENDING.values() if j.get("status") == "sending"]
 
 
 def plan_sticker(category: str, chat: str, chat_username: str) -> dict | None:
-    """按模型给的分类挑一张图，登记成待发任务（桥接会来 claim）。"""
+    """按模型给的分类挑一张图，登记成待发任务（桥接会来 claim）。
+
+    C-42：category 来自模型输出（`[[sticker:分类]]`），**不能**直接拼路径：
+    以前 `STICKER_DIR / category` 只判 is_dir，绝对路径 / `..\\` 能逃出贴纸库，
+    把本机任意目录里的图片随机发到微信（目录穿越 + 图片外泄）；`iterdir()`
+    的 OSError 还会冒出来打死 webhook 线程。现在只接受贴纸库下的单级分类名，
+    resolve 后必须仍在 STICKER_DIR 内，读目录失败按「没有」处理。
+    """
     category = (category or "").strip()
     if not category:
         return None
-    d = STICKER_DIR / category
-    if not d.is_dir():
-        log(f"表情包分类不存在：{category!r}")
+    if (
+        category in (".", "..")
+        or any(sep in category for sep in ("/", "\\"))
+        or ":" in category
+        or Path(category).name != category
+    ):
+        log(f"表情包分类非法（拒绝目录穿越）：{category!r}")
         return None
-    files = [
-        p
-        for p in d.iterdir()
-        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".gif", ".webp")
-    ]
+    try:
+        root = STICKER_DIR.resolve()
+        d = (root / category).resolve()
+        if d.parent != root or not d.is_dir():
+            log(f"表情包分类不存在：{category!r}")
+            return None
+        files = [
+            p
+            for p in d.iterdir()
+            if p.is_file()
+            and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".gif", ".webp")
+            and p.resolve().is_relative_to(root)
+        ]
+    except OSError as exc:
+        log(f"表情包分类读取失败：{category!r} {exc}")
+        return None
     if not files:
         log(f"表情包分类没有图：{category!r}")
         return None
-    _purge_expired_stickers()
     path = str(random.choice(files))
     job_id = str(uuid.uuid4())
-    PENDING[job_id] = {
-        "id": job_id,
-        "generation": STICKER_GENERATION,
-        "path": path,
-        "chat": chat,
-        "chatUsername": chat_username,
-        "status": "sending",
-        "createdAt": time.time(),
-    }
+    with PENDING_LOCK:
+        _purge_expired_stickers()
+        PENDING[job_id] = {
+            "id": job_id,
+            "generation": STICKER_GENERATION,
+            "path": path,
+            "chat": chat,
+            "chatUsername": chat_username,
+            "status": "sending",
+            "createdAt": time.time(),
+        }
     log(f"表情包排程：{category} → {Path(path).name}")
     return {
         "id": job_id,
@@ -936,7 +1027,14 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "WhaleRelay/0.1"
 
     # ---------- 基础工具 ----------
-    def _json(self, obj: dict, status: int = 200) -> None:
+    def _json(self, obj: dict, status: int = 200) -> bool:
+        """写 JSON 响应；返回 False = 响应没写出去（对端已断开）。
+
+        C-47：Windows 上写已断开的连接抛的是 ConnectionAbortedError
+        [WinError 10053]，以前只抓 BrokenPipeError/ConnectionResetError，
+        会留完整 traceback。这里按 OSError 兜住，并把「写没写出去」告诉调用方
+        （/api/reminders/due 靠它决定要不要把 sending 还原成 retrying）。
+        """
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -944,8 +1042,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(raw)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except OSError:
+            return False
+        return True
 
     def _body(self) -> dict:
         try:
@@ -1059,7 +1158,27 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "text": ""})
 
     # ---------- 路由 ----------
+    def _browser_origin(self) -> bool:
+        """C-48：带浏览器 Origin/外站 Referer 的请求一律拒绝（本机接口的 CSRF 防护）。
+
+        本服务只给桥接 / AstrBot 插件 / 本机脚本用，它们都不带 Origin；
+        本机网页（哪怕 text/plain 简单请求）会带 Origin 或外站 Referer。
+        注意：这不是完整鉴权——本机任意进程仍能直接调用（残余风险已记录在案）。
+        """
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            return False
+        origin = (headers.get("Origin") or "").strip()
+        if origin:
+            return True
+        referer = (headers.get("Referer") or "").strip().lower()
+        if referer and not referer.startswith(("http://127.0.0.1:", "http://localhost:")):
+            return True
+        return False
+
     def do_GET(self) -> None:  # noqa: N802
+        if self._browser_origin():
+            return self._json({"ok": False, "error": "browser_origin_not_allowed"}, 403)
         path = urlparse(self.path).path
         if path == "/healthz":
             # 桥接的 wait_for_server 要求 service == "whale-girl"，这里必须保持一致
@@ -1069,12 +1188,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/reminders":
             qs = parse_qs(urlparse(self.path).query)
             status = (qs.get("status") or [""])[0]
-            items = _load_reminders()
+            try:
+                items = _load_reminders()
+            except RemindersFileError as exc:
+                return self._json(_reminders_unreadable(exc), 500)
             if status:
                 items = [x for x in items if str(x.get("status")) == status]
             return self._json({"ok": True, "items": items[-30:]})
         if path == "/api/reminders/due":
-            return self._json(_due_reminders())
+            data = _due_reminders()
+            if not self._json(data):
+                # C-47：响应没写出去 → 桥接没收到任务，把刚标 sending 的改回 retrying
+                ids = [str(it.get("id") or "") for it in (data.get("items") or [])]
+                restored = _requeue_sending_reminders(ids)
+                log(f"提醒 due 响应未送达，已还原 {restored} 条为 retrying")
+            return
         if path == "/api/care/due":
             qs = parse_qs(urlparse(self.path).query)
             try:
@@ -1130,6 +1258,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"ok": True})
 
     def do_POST(self) -> None:  # noqa: N802
+        if self._browser_origin():
+            return self._json({"ok": False, "error": "browser_origin_not_allowed"}, 403)
         path = urlparse(self.path).path
         if path == "/webhook/wechat":
             return self.webhook_wechat()
@@ -1183,32 +1313,41 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 at_ms = int(time.time() * 1000) + int(minutes * 60 * 1000)
             item = _add_reminder(text, at_ms)
+            if isinstance(item, dict) and item.get("ok") is False:
+                return self._json(item, 500)
             log(f"新提醒：{text[:40]}（{time.strftime('%H:%M', time.localtime(at_ms / 1000))}）")
             return self._json({"ok": True, "item": item})
         if path.startswith("/api/reminders/"):
-            parts = [p for p in path.strip("/").split("/") if p]
-            if len(parts) >= 4 and parts[0] == "api" and parts[1] == "reminders":
+            # C-45：路径段要 URL 解码（capability 插件把中文 target 编码后放进路径；
+            # 不解码 = 按内容改/取消永远匹配不到，生产日志已有实证）
+            parts = [unquote(p) for p in path.strip("/").split("/") if p]
+            if len(parts) >= 4 and parts[0] == "api" and parts[1] == "reminders" and parts[3] in ("update", "cancel"):
                 rid, action = parts[2], parts[3]
                 body = self._body()
                 if action == "update":
                     out = _update_reminder(rid, body)
                     log(f"改提醒 {rid[:24]}：{out.get('ok')}")
                     return self._json(out)
-                if action == "cancel":
-                    out = _cancel_reminder(rid)
-                    log(f"取消提醒 {rid[:24]}：{out.get('ok')}")
-                    return self._json(out)
+                out = _cancel_reminder(rid)
+                log(f"取消提醒 {rid[:24]}：{out.get('ok')}")
+                return self._json(out)
+            # C-49：认不出的 /api/reminders/... 路径不能落到通用 {"ok": true}
+            # （否则 target 含 / 时插件会拿假成功骗主人）
+            return self._json({"ok": False, "error": "unknown_reminder_route"}, 404)
         if path == "/api/stickers/claim":
             body = self._body()
-            _purge_expired_stickers()
-            job = PENDING.get(str(body.get("id") or ""))
-            if not job:
+            with PENDING_LOCK:
+                _purge_expired_stickers()
+                job = PENDING.get(str(body.get("id") or ""))
+                item = dict(job) if job else None
+            if not item:
                 return self._json({"ok": False, "error": "job not found or expired"}, 404)
-            log(f"表情包领取：{Path(job['path']).name}")
-            return self._json({"ok": True, "item": job})
+            log(f"表情包领取：{Path(item['path']).name}")
+            return self._json({"ok": True, "item": item})
         if path == "/api/stickers/ack":
             body = self._body()
-            job = PENDING.pop(str(body.get("id") or ""), None)
+            with PENDING_LOCK:
+                job = PENDING.pop(str(body.get("id") or ""), None)
             log(f"表情包结果：{body.get('status')} {body.get('error') or ''}")
             return self._json({"ok": True})
         if path == "/api/stickers/cancel":
@@ -1217,7 +1356,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_vision()
         if path.startswith("/api/moments/"):
             return self._json({"ok": False, "error": "moments_disabled"})
-        return self._json({"ok": True})
+        # C-49：未匹配的 POST 不承认成功（以前落回 {"ok": True}，调用方以为做成了）
+        return self._json({"ok": False, "error": "not_found"}, 404)
 
     def webhook_wechat(self) -> None:
         body = self._body()
@@ -1237,17 +1377,6 @@ class Handler(BaseHTTPRequestHandler):
                 {"ok": True, "action": "ignore", "reason": "group_not_supported"}
             )
 
-        # C-11：同 chat 同文本秒级重复（成对入站）直接拦下，别让 AstrBot 答两遍
-        chat_key = chat_id or user_id
-        if chat_key and _inbound_is_duplicate(chat_key, text):
-            log(
-                f"重复入站已丢弃（{INBOUND_DEDUPE_TTL_S:.0f}s 内同 chat 同文本）"
-                f"chat={chat_key} → {text[:40]}"
-            )
-            return self._json(
-                {"ok": True, "action": "ignore", "reason": "duplicate_inbound"}
-            )
-
         # D1（2026-12-13）：带上 chat_id。以前只记 nickname/user_id，
         # 同一条消息被两个会话各推一次时（一个 02、一个 wxid）完全看不出是重复。
         log(f"收到 [{chat_type}] chat={chat_id or '-'} from={nickname or user_id} → {text[:80]}")
@@ -1257,7 +1386,23 @@ class Handler(BaseHTTPRequestHandler):
 
         # C-26：桥接超时重投会带同一个 message_id。第一次的模型结果留下，
         # 重投直接复用；不再跑第二轮，也不会把首答丢在断掉的连接上。
+        chat_key = chat_id or user_id
         idem_key = f"{chat_key}|{message_id}" if chat_key and message_id else ""
+
+        # C-46：幂等必须排在 C-11 秒级文本去重之前。以前先去重：首个请求登记后
+        # 连接断开/处理线程异常，桥接 1 秒后带同一 message_id 重投，会被判
+        # duplicate_inbound 回 200 ignore → 桥接推水位，C-26 的首答缓存永不生效。
+        # 带 message_id 的重投交给幂等（等待首轮/复用结果）；C-11 只兜
+        # 没有 message_id 的旧桥接/成对入站。
+        if not idem_key and chat_key and _inbound_is_duplicate(chat_key, text):
+            log(
+                f"重复入站已丢弃（{INBOUND_DEDUPE_TTL_S:.0f}s 内同 chat 同文本）"
+                f"chat={chat_key} → {text[:40]}"
+            )
+            return self._json(
+                {"ok": True, "action": "ignore", "reason": "duplicate_inbound"}
+            )
+
         if idem_key:
             try:
                 payload = _idempotent_call(idem_key, compute)
