@@ -420,6 +420,107 @@ def test_overflow_blocks_new_rows(tmp_path, monkeypatch):
     assert "new-fp" not in json.loads(reg.read_text(encoding="utf-8"))["issues"]
 
 
+def test_report_write_failure_rolls_back_plan_registry_cursor(tmp_path, monkeypatch):
+    """C-54：计划表写出去之后失败（报告目录建不了）要全部还原，重跑不能重复建行。"""
+    pack = _pack([_msg(1, BASE, WHALE, "测试消息")])
+    findings = {"date": "2026-12-22", "findings": [_finding(fp="new-fp")]}
+    base, plan, reg, cur = _args(tmp_path, pack, findings)
+    reg_before = reg.read_text(encoding="utf-8")
+    cur_before = cur.read_text(encoding="utf-8")
+    monkeypatch.setattr(write, "run_audit", lambda: (True, "OK"))
+    blocker = tmp_path / "reports-is-a-file"
+    blocker.write_text("x", encoding="utf-8")  # report_dir.mkdir 会 FileExistsError
+    with pytest.raises(OSError):
+        write.apply(
+            "2026-12-22", base / "findings.json", base / "evidence.json",
+            plan, blocker, reg, cur,
+        )
+    assert plan.read_text(encoding="utf-8") == _plan()
+    assert reg.read_text(encoding="utf-8") == reg_before
+    assert cur.read_text(encoding="utf-8") == cur_before
+    assert not write.LOCK.exists()
+
+    # 重跑：只出现一行，不重复
+    code = write.apply(
+        "2026-12-22", base / "findings.json", base / "evidence.json",
+        plan, tmp_path / "reports", reg, cur,
+    )
+    assert code == 0
+    text = plan.read_text(encoding="utf-8")
+    assert text.count("| C-7 |") == 1
+
+
+def test_audit_timeout_rolls_back(tmp_path, monkeypatch):
+    import subprocess as _sp
+
+    pack = _pack([_msg(1, BASE, WHALE, "测试消息")])
+    findings = {"date": "2026-12-22", "findings": [_finding(fp="new-fp")]}
+    base, plan, reg, cur = _args(tmp_path, pack, findings)
+    reg_before = reg.read_text(encoding="utf-8")
+
+    def boom(*a, **k):
+        raise _sp.TimeoutExpired(cmd="plan_audit", timeout=120)
+
+    monkeypatch.setattr(write.subprocess, "run", boom)
+    with pytest.raises(write.ReviewError):
+        write.apply(
+            "2026-12-22", base / "findings.json", base / "evidence.json",
+            plan, tmp_path / "reports", reg, cur,
+        )
+    assert plan.read_text(encoding="utf-8") == _plan()
+    assert reg.read_text(encoding="utf-8") == reg_before
+    assert not write.LOCK.exists()
+
+
+def test_lock_is_taken_before_reading_registry_and_plan(tmp_path, monkeypatch):
+    """C-55：读计划表/去重表必须在锁内，否则并发写丢更新。"""
+    pack = _pack([_msg(1, BASE, WHALE, "测试消息")])
+    findings = {"date": "2026-12-22", "findings": [_finding(fp="new-fp")]}
+    base, plan, reg, cur = _args(tmp_path, pack, findings)
+    order = []
+    real_load = write.load_json
+    real_acquire = write.acquire_lock
+
+    def spy_load(path, *a, **k):
+        if Path(path) == reg:
+            order.append(("registry_read", bool(write.LOCK.exists())))
+        return real_load(path, *a, **k)
+
+    def spy_acquire():
+        ok = real_acquire()
+        order.append(("acquire", ok))
+        return ok
+
+    monkeypatch.setattr(write, "load_json", spy_load)
+    monkeypatch.setattr(write, "acquire_lock", spy_acquire)
+    monkeypatch.setattr(write, "run_audit", lambda: (True, "OK"))
+    code = write.apply(
+        "2026-12-22", base / "findings.json", base / "evidence.json",
+        plan, tmp_path / "reports", reg, cur,
+    )
+    assert code == 0
+    acq = [i for i, o in enumerate(order) if o[0] == "acquire"]
+    reg_reads = [i for i, o in enumerate(order) if o[0] == "registry_read"]
+    assert acq and reg_reads and acq[0] < reg_reads[0]
+    assert order[reg_reads[0]][1] is True  # 读 registry 时锁已经在手
+
+
+def test_apply_refuses_and_does_not_touch_plan_when_lock_held(tmp_path, monkeypatch):
+    pack = _pack([_msg(1, BASE, WHALE, "测试消息")])
+    findings = {"date": "2026-12-22", "findings": [_finding(fp="new-fp")]}
+    base, plan, reg, cur = _args(tmp_path, pack, findings)
+    called = []
+    monkeypatch.setattr(write, "acquire_lock", lambda: False)
+    monkeypatch.setattr(write, "apply_to_plan", lambda *a, **k: called.append(1))
+    with pytest.raises(write.ReviewError):
+        write.apply(
+            "2026-12-22", base / "findings.json", base / "evidence.json",
+            plan, tmp_path / "reports", reg, cur,
+        )
+    assert called == []
+    assert plan.read_text(encoding="utf-8") == _plan()
+
+
 def test_cursor_epoch_comes_from_window_end(tmp_path, monkeypatch):
     msgs = [_msg(1, BASE, WHALE, "测试消息")]
     pack = _pack(msgs)

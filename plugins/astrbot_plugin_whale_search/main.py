@@ -17,9 +17,10 @@ from __future__ import annotations
 import html as _html
 import ipaddress
 import re
+import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 from astrbot.api import logger, star
@@ -68,20 +69,75 @@ def _is_master(event: AstrMessageEvent) -> bool:
         return False
 
 
+def _ip_public(ip: ipaddress._BaseAddress) -> bool:
+    """公网单播地址才放行（扣掉内网/回环/链路本地/保留/组播等）。"""
+    return bool(ip.is_global) and not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def _host_public(host: str) -> bool:
+    """C-51：不能只看字面量 IP —— 域名（含 `localhost.`、`nip.io` 这种解析到
+    内网的）也要先解析再校验，还要把带尾点的规范化掉。"""
+    host = (host or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return False
+    try:
+        return _ip_public(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, 0, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(str(info[4][0]).split("%")[0])
+        except ValueError:
+            return False
+        if not _ip_public(ip):
+            return False
+    return True
+
+
 def _safe_url(url: str) -> bool:
     p = urlparse(url or "")
     if p.scheme not in ("http", "https"):
         return False
-    host = (p.hostname or "").lower()
-    if not host or host == "localhost" or host.endswith(".local"):
-        return False
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-            return False
-    except ValueError:
-        pass
-    return True
+    return _host_public(p.hostname or "")
+
+
+def _get_checked(
+    url: str, *, max_redirects: int = 5
+) -> tuple[requests.Response | None, str]:
+    """C-51：手动跟重定向，每一跳都重新校验（requests 自动跟跳会绕过检查）。"""
+    cur = url
+    for _ in range(max_redirects + 1):
+        if not _safe_url(cur):
+            return None, "这个地址不允许读（只允许公网 http/https）"
+        try:
+            resp = requests.get(
+                cur, headers=UA, timeout=TIMEOUT, allow_redirects=False
+            )
+        except Exception as exc:  # noqa: BLE001
+            return None, f"页面没打开：{type(exc).__name__}"
+        if resp.status_code in (301, 302, 303, 307, 308):
+            loc = resp.headers.get("Location") or resp.headers.get("location")
+            if not loc:
+                return None, f"页面返回 {resp.status_code}"
+            cur = urljoin(cur, loc)
+            continue
+        return resp, ""
+    return None, "页面重定向次数太多"
 
 
 def _clean(fragment: str) -> str:
@@ -262,16 +318,15 @@ def _wiki_search(site: str, query: str, limit: int = 5) -> dict:
 
 def read_url(url: str) -> dict:
     """抓一个网页并提取正文。返回 {ok, title, text} 或 {ok: False, error}。"""
-    if not _safe_url(url):
-        return {"ok": False, "error": "这个地址不允许读（只允许公网 http/https）"}
-    try:
-        resp = requests.get(url, headers=UA, timeout=TIMEOUT)
-        # 百度百科 PC 版会 403，wap 版能读（实测）
-        if resp.status_code == 403 and "baike.baidu.com" in url:
-            alt = url.replace("baike.baidu.com", "wapbaike.baidu.com")
-            resp = requests.get(alt, headers=UA, timeout=TIMEOUT)
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": f"页面没打开：{type(exc).__name__}"}
+    resp, err = _get_checked(url)
+    if resp is None:
+        return {"ok": False, "error": err}
+    # 百度百科 PC 版会 403，wap 版能读（实测）
+    if resp.status_code == 403 and "baike.baidu.com" in url:
+        alt = url.replace("baike.baidu.com", "wapbaike.baidu.com")
+        resp, err = _get_checked(alt)
+        if resp is None:
+            return {"ok": False, "error": err}
     if resp.status_code != 200:
         return {"ok": False, "error": f"页面返回 {resp.status_code}（这个站可能不让抓）"}
     # 编码兜底：部分站点 header 写 ISO-8859-1，resp.text 会直接乱码

@@ -16,6 +16,7 @@ import asyncio
 import json
 import re
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from astrbot.api import logger, star
@@ -27,6 +28,7 @@ CONFLICTS = DATA / "conflicts.json"
 MISTAKES = DATA / "mistakes.json"
 CHOICES = DATA / "choices.json"
 CORRECTIONS = DATA / "corrections.json"
+EVOLVE_STATE = DATA / "schedule.json"  # C-56：周记/月记已跑周期
 WEEKLY = DATA / "weekly"
 MONTHLY = DATA / "monthly"
 BLIND = DATA / "blindtest"
@@ -89,6 +91,52 @@ def _read(path: Path, fallback):
 def _write(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _weekly_slot(now: datetime) -> str:
+    """最近一次已经到点的周记时间（周日 21:50），用日期当周期键。"""
+    sunday = now.date() - timedelta(days=(now.weekday() + 1) % 7)
+    due = datetime.combine(sunday, datetime.min.time()).replace(hour=21, minute=50)
+    if now < due:
+        due -= timedelta(days=7)
+    return due.date().isoformat()
+
+
+def _monthly_slot(now: datetime) -> str:
+    """最近一次已经到点的月记时间（每月 1 日 21:50），用日期当周期键。"""
+    first = now.date().replace(day=1)
+    due = datetime.combine(first, datetime.min.time()).replace(hour=21, minute=50)
+    if now < due:
+        prev = (first - timedelta(days=1)).replace(day=1)
+        due = datetime.combine(prev, datetime.min.time()).replace(hour=21, minute=50)
+    return due.date().isoformat()
+
+
+def _initial_state(now_dt: datetime) -> dict:
+    """C-56：第一次启用时推断已经跑过的周期。
+
+    · 有周记/月记文件 ⇒ 最新那份所在的周期算跑过（不重复写）
+    · 没有 ⇒ 当前周期记为基线（不回溯补跑）
+    """
+    state = {
+        "weekly": _weekly_slot(now_dt),
+        "monthly": _monthly_slot(now_dt),
+    }
+    try:
+        files = sorted(WEEKLY.glob("*.json"), key=lambda p: p.name)
+        if files:
+            d = datetime.strptime(files[-1].stem[:10], "%Y-%m-%d").replace(hour=22)
+            state["weekly"] = _weekly_slot(d)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        files = sorted(MONTHLY.glob("*.json"), key=lambda p: p.name)
+        if files:
+            d = datetime.strptime(files[-1].stem[:7] + "-05", "%Y-%m-%d").replace(hour=22)
+            state["monthly"] = _monthly_slot(d)
+    except Exception:  # noqa: BLE001
+        pass
+    return state
 
 
 class Main(star.Star):
@@ -517,19 +565,42 @@ class Main(star.Star):
     async def start_loop(self, *args, **kwargs) -> None:
         if self._task is None:
             self._task = asyncio.create_task(self._loop())
-            logger.info("[whale-evolve] 周期任务已启动（周日 21:00 一致性/周记，月末月记）")
+            logger.info("[whale-evolve] 周期任务已启动（周日 21:50 一致性/周记，每月 1 日 21:50 月记；错过会补跑）")
+
+    async def _tick(self, now_dt: datetime | None = None) -> None:
+        """C-56：按「周期键」判断周记/月记跑没跑过。
+
+        旧写法只看「现在是周日 21:50–21:59」：窗口里每 5 分钟采样一次会重复跑两遍，
+        进程不在窗口里就永远错过。现在把已跑周期写进 schedule.json：
+          · 到点且本周期没跑过 ⇒ 跑一次（错过窗口也补跑一次）
+          · 首次启用（没有状态）⇒ 把当前周期记为基线，不回溯补跑
+        """
+        now_dt = now_dt or datetime.fromtimestamp(time.time())
+        state = _read(EVOLVE_STATE, {}) or {}
+        week = _weekly_slot(now_dt)
+        month = _monthly_slot(now_dt)
+        if not state.get("weekly") or not state.get("monthly"):
+            base = _initial_state(now_dt)
+            state.setdefault("weekly", base["weekly"])
+            state.setdefault("monthly", base["monthly"])
+            _write(EVOLVE_STATE, state)
+        if state.get("weekly") != week:
+            out = await self._conflicts()
+            logger.info(f"[whale-evolve] 一致性检查：{len(out)} 条")
+            await self._weekly()
+            state["weekly"] = week
+            state["weeklyAt"] = int(time.time() * 1000)
+            _write(EVOLVE_STATE, state)
+        if state.get("monthly") != month:
+            await self._monthly()
+            state["monthly"] = month
+            state["monthlyAt"] = int(time.time() * 1000)
+            _write(EVOLVE_STATE, state)
 
     async def _loop(self) -> None:
         while True:
             try:
-                now = time.localtime()
-                is_sunday = now.tm_wday == 6
-                if is_sunday and now.tm_hour == 21 and now.tm_min >= 50:
-                    out = await self._conflicts()
-                    logger.info(f"[whale-evolve] 一致性检查：{len(out)} 条")
-                    await self._weekly()
-                if now.tm_mday == 1 and now.tm_hour == 21 and now.tm_min >= 50:
-                    await self._monthly()
+                await self._tick()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[whale-evolve] 周期任务失败: {exc}")
             await asyncio.sleep(300)

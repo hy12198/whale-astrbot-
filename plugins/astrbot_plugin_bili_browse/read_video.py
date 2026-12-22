@@ -7,6 +7,7 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import urllib.request
 from pathlib import Path
@@ -104,12 +105,101 @@ def _tmp_dir() -> Path:
     return Path(mcp_server.DUTY_HOME) / "tmp"
 
 
+def _pid_alive(pid: int) -> bool:
+    fn = getattr(mcp_server, "_pid_alive", None)
+    if fn is None:
+        return False
+    try:
+        return bool(fn(pid))
+    except Exception:
+        return False
+
+
+def _start_asr(target: str):
+    """C-53：read_video 是短命进程，不能把转写挂在 MCP 的 asyncio 任务上。
+
+    以前走 bili_transcribe_start：它在当前进程里 create_task，read_video 只等到
+    `.running` 出现就退出；asyncio.run 收尾把任务取消，MCP 的 finally 把
+    `.running` 删了，子进程却还在跑。下一次读既看不到 .txt 也看不到 .running，
+    于是又起一份 whisper。这里直接 detached Popen 拉起 asr.py，把**子进程 pid**
+    写进 `.running`；下次读先看 `.running`，pid 还活着就不再起。
+    返回 None 表示这份 mcp_server 没有所需私有助手，调用方退回旧路径。
+    """
+    paths = getattr(mcp_server, "_transcribe_paths", None)
+    if paths is None or getattr(mcp_server, "_pid_alive", None) is None:
+        return None
+    tmp = _tmp_dir()
+    running = tmp / (target + ".running")
+    py, script, out = paths(target)
+    if not py:
+        return {"ok": False, "error": str(script)[:200]}
+    if running.exists():
+        try:
+            pid = int(running.read_text(encoding="utf-8").strip() or "0")
+        except Exception:
+            pid = 0
+        if pid and _pid_alive(pid):
+            return {"ok": True, "state": "running", "job_id": ""}
+        try:
+            running.unlink()
+        except Exception:
+            pass
+    # 先用自己的 pid 占位：避免同瞬间另一个 read_video 也认为没人转写
+    try:
+        running.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
+    log = Path(out).parent / (target + ".log")
+    logf = None
+    try:
+        logf = open(log, "ab")
+    except Exception:
+        logf = None
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+        )
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(
+            [py, str(script), target, "-o", str(out)],
+            stdin=subprocess.DEVNULL,
+            stdout=logf if logf else subprocess.DEVNULL,
+            stderr=logf if logf else subprocess.DEVNULL,
+            env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+            **kwargs,
+        )
+    except Exception as error:  # noqa: BLE001
+        if logf:
+            try:
+                logf.close()
+            except Exception:
+                pass
+        try:
+            running.unlink()
+        except Exception:
+            pass
+        return {"ok": False, "error": f"转写启动失败：{error}"[:200]}
+    try:
+        running.write_text(str(proc.pid), encoding="utf-8")
+    except Exception:
+        pass
+    if logf:
+        try:
+            logf.close()
+        except Exception:
+            pass
+    return {"ok": True, "state": "running", "job_id": ""}
+
+
 async def transcript_of(target):
     """没有官方字幕时的兜底：复用旧家的本地 ASR（2026-12-22）。
 
     ① tmp/<bv>.txt 已存在 ⇒ 直接用（跨轮/跨进程复用，不重跑）；
-    ② 否则起一条后台转写（bili_transcribe_start 立刻返回 job_id，
-       子进程 DETACHED，本进程退出后继续跑），下一轮再读就能拿到文字。
+    ② 否则起一条后台转写（C-53 起：read_video 自己 detached Popen，
+       `.running` 存子进程 pid，本进程退出后它照样跑），下一轮再读就能拿到文字。
     """
     out = _tmp_dir() / (target + ".txt")
     try:
@@ -119,6 +209,10 @@ async def transcript_of(target):
                 return {"ok": True, "state": "done", "source": "local_asr", "text": text[:12000]}
     except Exception as error:  # noqa: BLE001
         return {"ok": False, "error": str(error)[:200]}
+    started = _start_asr(target)
+    if started is not None:
+        return started
+    # 兼容没有私有助手的老版本 mcp_server：退回旧路径
     try:
         raw = await mcp_server.bili_transcribe_start(target)
         data = parse(raw, {"raw": str(raw)})

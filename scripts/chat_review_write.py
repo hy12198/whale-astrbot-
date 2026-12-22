@@ -479,20 +479,43 @@ def release_lock() -> None:
 
 
 def run_audit() -> tuple[bool, str]:
-    proc = subprocess.run(
-        [sys.executable, str(PLAN_AUDIT), "--check"],
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(PLAN_AUDIT), "--check"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "plan_audit 超时（120s）"
     out = (proc.stdout or "") + (proc.stderr or "")
     return proc.returncode == 0 and "ERROR" not in out, out
 
 
 # ---------------------------------------------------------------- main
+
+
+def _snapshot(path: Path):
+    """C-54：写盘前的原文（文件不存在返回 None），失败时按它还原。"""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+
+
+def _restore(path: Path, data) -> None:
+    try:
+        if data is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(data)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def apply(
@@ -515,25 +538,23 @@ def apply(
     if errors:
         raise ReviewError("findings 校验失败：\n  - " + "\n  - ".join(errors))
 
-    registry = load_json(registry_path, {"version": 1, "issues": {}}) or {"version": 1, "issues": {}}
-    registry.setdefault("version", 1)
-    registry.setdefault("issues", {})
-    plan_text = plan_path.read_text(encoding="utf-8")
-    new_plan, applied, blocked, registry = apply_to_plan(plan_text, registry, findings, date)
-
     meta = pack.get("meta", {})
-    report = build_report(
-        date,
-        meta,
-        findings,
-        applied,
-        data.get("dismissed", []),
-        data.get("notes", "") or "",
-        len(pack.get("candidates", [])),
-        warnings,
-    )
-
     if dry_run:
+        registry = load_json(registry_path, {"version": 1, "issues": {}}) or {"version": 1, "issues": {}}
+        registry.setdefault("version", 1)
+        registry.setdefault("issues", {})
+        plan_text = plan_path.read_text(encoding="utf-8")
+        new_plan, applied, blocked, registry = apply_to_plan(plan_text, registry, findings, date)
+        report = build_report(
+            date,
+            meta,
+            findings,
+            applied,
+            data.get("dismissed", []),
+            data.get("notes", "") or "",
+            len(pack.get("candidates", [])),
+            warnings,
+        )
         print("DRY-RUN 校验通过")
         for a in applied:
             print(f"  {a['fingerprint']} → {a['id']} ({a['action']}) {a.get('note','')}")
@@ -546,31 +567,60 @@ def apply(
     if not acquire_lock():
         raise ReviewError("另一个聊天审查写回正在进行（state\\chat_review\\.write.lock），请稍后再跑")
 
+    # C-55：读计划表/去重表也必须在锁内。锁只挡「同时写」的话，两个写者
+    # 会各自拿同一份旧快照，后写的把先写的行和 registry 记录一起盖掉。
     try:
-        backup = plan_text
-        plan_path.write_text(new_plan, encoding="utf-8")
-        ok, audit_out = run_audit()
-        if not ok:
-            plan_path.write_text(backup, encoding="utf-8")
-            raise ReviewError("plan_audit 未通过，已回滚计划表：\n" + audit_out.strip())
-
-        report_dir.mkdir(parents=True, exist_ok=True)
+        registry = load_json(registry_path, {"version": 1, "issues": {}}) or {"version": 1, "issues": {}}
+        registry.setdefault("version", 1)
+        registry.setdefault("issues", {})
+        plan_text = plan_path.read_text(encoding="utf-8")
+        new_plan, applied, blocked, registry = apply_to_plan(plan_text, registry, findings, date)
+        report = build_report(
+            date,
+            meta,
+            findings,
+            applied,
+            data.get("dismissed", []),
+            data.get("notes", "") or "",
+            len(pack.get("candidates", [])),
+            warnings,
+        )
         report_path = report_dir / f"聊天审查-{date}.md"
-        report_path.write_text(report, encoding="utf-8")
+        plan_backup = _snapshot(plan_path)
+        reg_backup = _snapshot(registry_path)
+        cur_backup = _snapshot(cursor_path)
+        report_backup = _snapshot(report_path)
+        try:
+            plan_path.write_text(new_plan, encoding="utf-8")
+            ok, audit_out = run_audit()
+            if not ok:
+                raise ReviewError("plan_audit 未通过，已回滚计划表：\n" + audit_out.strip())
 
-        save_json(registry_path, registry)
+            report_dir.mkdir(parents=True, exist_ok=True)
+            report_path.write_text(report, encoding="utf-8")
 
-        if meta.get("window_size"):
-            cur = {
-                "version": 1,
-                "chat": meta.get("chat"),
-                "last_local_id": meta["window_last_id"],
-                "last_time": (meta.get("window_end_epoch") or _last_epoch(pack)),
-                "updated_at": now_iso(),
-                "date": date,
-                "source": "chat_review_write",
-            }
-            save_json(cursor_path, cur)
+            save_json(registry_path, registry)
+
+            if meta.get("window_size"):
+                cur = {
+                    "version": 1,
+                    "chat": meta.get("chat"),
+                    "last_local_id": meta["window_last_id"],
+                    "last_time": (meta.get("window_end_epoch") or _last_epoch(pack)),
+                    "updated_at": now_iso(),
+                    "date": date,
+                    "source": "chat_review_write",
+                }
+                save_json(cursor_path, cur)
+        except BaseException:
+            # C-54：计划表写出去之后任何一步失败（audit 超时/报告写不进/
+            # registry 或游标写失败）都要把已落盘的四处一起还原，别留下
+            # 「计划表有行、去重表没记」的半截状态。
+            _restore(plan_path, plan_backup)
+            _restore(registry_path, reg_backup)
+            _restore(cursor_path, cur_backup)
+            _restore(report_path, report_backup)
+            raise
     finally:
         release_lock()
 

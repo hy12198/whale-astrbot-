@@ -1,6 +1,7 @@
 """多源检索 + 预算制 + 诚实失败（提示词·工具箱 阶段 1）。"""
 
 import importlib.util
+import socket
 import sys
 import types
 import unittest
@@ -183,6 +184,98 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(search._budget_left(ev1), 0)
         ev2 = self._event(msg_id="m2")
         self.assertEqual(search._budget_left(ev2), search.SEARCH_BUDGET)
+
+
+class UrlGuardTest(unittest.TestCase):
+    """C-51：SSRF —— 域名要解析后校验，重定向要逐跳重新校验。"""
+
+    def _addrinfo(self, *ips):
+        return [
+            (
+                socket.AF_INET if ":" not in ip else socket.AF_INET6,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                (ip, 0) if ":" not in ip else (ip, 0, 0, 0),
+            )
+            for ip in ips
+        ]
+
+    def test_trailing_dot_localhost_rejected(self):
+        with patch.object(search.socket, "getaddrinfo") as gai:
+            self.assertFalse(search._safe_url("http://localhost./"))
+            self.assertFalse(search._safe_url("http://LOCALHOST./"))
+        gai.assert_not_called()
+
+    def test_domain_resolving_to_loopback_rejected(self):
+        with patch.object(
+            search.socket, "getaddrinfo", return_value=self._addrinfo("127.0.0.1")
+        ):
+            self.assertFalse(search._safe_url("http://127.0.0.1.nip.io/"))
+
+    def test_domain_resolving_to_private_rejected(self):
+        with patch.object(
+            search.socket, "getaddrinfo", return_value=self._addrinfo("10.0.0.5")
+        ):
+            self.assertFalse(search._safe_url("http://intranet.example/"))
+
+    def test_any_private_resolution_rejects(self):
+        with patch.object(
+            search.socket,
+            "getaddrinfo",
+            return_value=self._addrinfo("93.184.216.34", "192.168.1.2"),
+        ):
+            self.assertFalse(search._safe_url("http://dual.example/"))
+
+    def test_public_domain_allowed(self):
+        with patch.object(
+            search.socket, "getaddrinfo", return_value=self._addrinfo("93.184.216.34")
+        ):
+            self.assertTrue(search._safe_url("https://example.com/page"))
+
+    def test_read_url_refuses_redirect_to_loopback(self):
+        class Resp:
+            status_code = 302
+            headers = {"Location": "http://127.0.0.1:6185/"}
+
+        calls = []
+
+        def fake_get(url, **kwargs):
+            calls.append((url, kwargs.get("allow_redirects")))
+            return Resp()
+
+        with patch.object(
+            search.socket, "getaddrinfo", return_value=self._addrinfo("93.184.216.34")
+        ), patch.object(search.requests, "get", side_effect=fake_get):
+            out = search.read_url("https://example.com/redirect")
+        self.assertFalse(out["ok"])
+        self.assertIn("不允许", out["error"])
+        # 只发了第一跳；302 之后那跳在校验阶段就被拒，绝不发出去
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(calls[0][1])
+
+    def test_read_url_follows_public_redirect(self):
+        class Resp:
+            def __init__(self, code, headers=None, text=""):
+                self.status_code = code
+                self.headers = headers or {}
+                self.text = text
+                self.content = text.encode("utf-8")
+                self.encoding = "utf-8"
+                self.apparent_encoding = "utf-8"
+
+        def fake_get(url, **kwargs):
+            self.assertEqual(kwargs.get("allow_redirects"), False)
+            if url.endswith("/old"):
+                return Resp(301, {"Location": "https://example.com/new"})
+            return Resp(200, text="<p>这是一段足够长的正文内容，用来满足提取规则。</p>")
+
+        with patch.object(
+            search.socket, "getaddrinfo", return_value=self._addrinfo("93.184.216.34")
+        ), patch.object(search.requests, "get", side_effect=fake_get):
+            out = search.read_url("https://example.com/old")
+        self.assertTrue(out["ok"])
+        self.assertIn("足够长", out["text"])
 
 
 if __name__ == "__main__":

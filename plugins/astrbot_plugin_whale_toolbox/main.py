@@ -45,6 +45,8 @@ FORBIDDEN = (
     ("os.system", "用 requests 或标准库做，别调系统命令"),
     ("os.popen", "用 requests 或标准库做，别调系统命令"),
     ("os.exec", "不许替换当前进程"),
+    ("os.replace", "文件只能在 tmp/ 里改；不许移/覆盖 tmp/ 之外的文件"),
+    ("os.startfile", "不许启动外部程序"),
     ("ctypes", "不许直接调系统 API"),
     ("win32", "不许碰 Windows API"),
     ("shutil", "文件复制/删除不许做"),
@@ -122,17 +124,39 @@ def _is_private(host):
 def _hook(event, args):
     if event in ("subprocess.Popen", "os.system", "os.exec", "os.spawn", "pty.spawn"):
         raise PermissionError("沙箱：不许起子进程")
+    if event in ("os.startfile", "webbrowser.open"):
+        raise PermissionError("沙箱：不许启动外部程序")
     if event == "open":
+        if isinstance(args[0], int):
+            return
         path = str(args[0])
         mode = str(args[1] or "r")
-        if any(c in mode for c in "wax+"):
+        flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+        is_write = any(c in mode for c in "wax+")
+        if not is_write and flags:
+            # os.open(path, flags) 的 mode 是 None，只能看 flags（C-52）
+            is_write = bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
+        if is_write:
             if not _inside(path, ALLOW_WRITE):
                 raise PermissionError("沙箱：只能写自己的 tmp/")
         else:
             low = path.replace("\\\\", "/").lower()
             if any(s in low for s in SECRETS):
                 raise PermissionError("沙箱：这个文件不许读")
-    if event == "socket.connect":
+    elif event == "os.rename":
+        # os.replace 也走这个事件；两端都必须在 tmp/ 里
+        for p in args[:2]:
+            if not _inside(p, ALLOW_WRITE):
+                raise PermissionError("沙箱：只能改自己 tmp/ 里的文件")
+    elif event in (
+        "os.remove", "os.rmdir", "os.mkdir",
+        "os.chmod", "os.chown", "os.truncate", "os.utime",
+    ):
+        if not _inside(args[0], ALLOW_WRITE):
+            raise PermissionError("沙箱：只能改自己 tmp/ 里的文件")
+    elif event in ("os.symlink", "os.link"):
+        raise PermissionError("沙箱：不许建链接")
+    elif event == "socket.connect":
         addr = args[1] if len(args) > 1 else None
         host = addr[0] if isinstance(addr, tuple) and addr else addr
         if _is_private(host):

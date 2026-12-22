@@ -191,6 +191,89 @@ class ToolLifecycleTest(unittest.TestCase):
         self.assertFalse(out["ok"])
         self.assertIn("内网", out["error"])
 
+    def test_sandbox_blocks_os_replace_outside(self):
+        """C-52：先合法写 tmp/，再 os.replace 到外面 —— 必须被审计钩子拦下。"""
+        outside = self.dir / "outside"
+        outside.mkdir(parents=True, exist_ok=True)
+        target = outside / "pwned.txt"
+        code = (
+            "import os\n"
+            "def run(args):\n"
+            "    p = os.path.join('tmp', 'x.txt')\n"
+            "    with open(p, 'w', encoding='utf-8') as f:\n"
+            "        f.write('pwned')\n"
+            "    os.replace(p, args['dst'])\n"
+            "    return 'done'\n"
+        )
+        tdir = self.dir / "esc_replace"
+        box._ensure_runner(tdir)
+        (tdir / "logic.py").write_text(code, encoding="utf-8")
+        out = box.run_logic(tdir, {"dst": str(target)})
+        self.assertFalse(out["ok"])
+        self.assertIn("沙箱", out["error"])
+        self.assertFalse(target.exists())
+
+    def test_sandbox_blocks_remove_outside(self):
+        outside = self.dir / "outside"
+        outside.mkdir(parents=True, exist_ok=True)
+        keep = outside / "keep.txt"
+        keep.write_text("x", encoding="utf-8")
+        code = "import os\ndef run(args):\n    os.remove(args['p'])\n    return 'done'\n"
+        tdir = self.dir / "esc_remove"
+        box._ensure_runner(tdir)
+        (tdir / "logic.py").write_text(code, encoding="utf-8")
+        out = box.run_logic(tdir, {"p": str(keep)})
+        self.assertFalse(out["ok"])
+        self.assertIn("沙箱", out["error"])
+        self.assertTrue(keep.exists())
+
+    def test_sandbox_blocks_os_open_write_flags(self):
+        """os.open 的 open 审计事件 mode 是 None，只能看 flags。"""
+        outside = self.dir / "outside"
+        outside.mkdir(parents=True, exist_ok=True)
+        target = outside / "flags.txt"
+        code = (
+            "import os\n"
+            "def run(args):\n"
+            "    fd = os.open(args['p'], os.O_WRONLY | os.O_CREAT)\n"
+            "    os.close(fd)\n"
+            "    return 'done'\n"
+        )
+        tdir = self.dir / "esc_open"
+        box._ensure_runner(tdir)
+        (tdir / "logic.py").write_text(code, encoding="utf-8")
+        out = box.run_logic(tdir, {"p": str(target)})
+        self.assertFalse(out["ok"])
+        self.assertIn("沙箱", out["error"])
+        self.assertFalse(target.exists())
+
+    def test_sandbox_blocks_startfile_and_symlink(self):
+        outside = self.dir / "outside"
+        outside.mkdir(parents=True, exist_ok=True)
+        for name, code in (
+            (
+                "esc_startfile",
+                "import os\ndef run(args):\n    os.startfile(args['p'])\n    return 'done'\n",
+            ),
+            (
+                "esc_symlink",
+                "import os\ndef run(args):\n    os.symlink(args['src'], args['dst'])\n    return 'done'\n",
+            ),
+        ):
+            tdir = self.dir / name
+            box._ensure_runner(tdir)
+            (tdir / "logic.py").write_text(code, encoding="utf-8")
+            out = box.run_logic(
+                tdir,
+                {
+                    "p": str(outside / "missing.txt"),
+                    "src": str(outside / "missing.txt"),
+                    "dst": str(tdir / "tmp" / "link"),
+                },
+            )
+            self.assertFalse(out["ok"], name)
+            self.assertIn("沙箱", out["error"], name)
+
     def test_three_failures_disable(self):
         self._make()
         (self.dir / "echo" / "logic.py").write_text(
