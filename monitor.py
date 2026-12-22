@@ -5,6 +5,7 @@
 """
 
 import json
+import re
 import sqlite3
 import subprocess
 import time
@@ -17,20 +18,20 @@ ALERT = Path(r"D:\whale-astrbot\ALERT.txt")
 DIARY_DB = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_diary\data\memory.db"
 )
+ASTRBOT_LOG = Path(r"D:\whale-astrbot\AstrBot\data\logs\astrbot.log")
 INTERVAL = 300
 _fail_streak = 0
+_balance_alerted = False
 
 
 OWN_ALERT_TAG = "[monitor]"
+BALANCE_ALERT_TAG = "[monitor-balance]"
+BALANCE_WINDOW_MIN = 10
 
 
-def raise_alert(msg: str) -> None:
-    """告警：写文件 + 桌面提示（不依赖微信，微信挂了也能看到）。
-
-    C-54：ALERT.txt 是 monitor / relay / watchdog / git_backup / backup 共用的，
-    自己那行带 [monitor] 标记；恢复时只清自己那几行，不能把别人的告警删掉。
-    """
-    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {OWN_ALERT_TAG} {msg}"
+def _append_alert(tag: str, msg: str) -> None:
+    """告警：写文件 + 桌面提示（不依赖微信，微信挂了也能看到）。"""
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {tag} {msg}"
     try:
         with ALERT.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -47,14 +48,23 @@ def raise_alert(msg: str) -> None:
         pass
 
 
-def clear_own_alert() -> None:
-    """服务恢复时只移除 monitor 自己写的行，其它来源的告警保留。"""
+def raise_alert(msg: str) -> None:
+    """服务/消息类告警。C-54：ALERT.txt 是多个来源共用的，只追加不覆盖。"""
+    _append_alert(OWN_ALERT_TAG, msg)
+
+
+def raise_balance_alert(msg: str) -> None:
+    """模型账户余额类告警，用独立标记，避免被服务恢复清掉。"""
+    _append_alert(BALANCE_ALERT_TAG, msg)
+
+
+def _clear_alert(tag: str) -> None:
     try:
         text = ALERT.read_text(encoding="utf-8")
     except OSError:
         return
     lines = text.splitlines()
-    kept = [ln for ln in lines if OWN_ALERT_TAG not in ln]
+    kept = [ln for ln in lines if tag not in ln]
     if len(kept) == len(lines):
         return
     try:
@@ -64,6 +74,43 @@ def clear_own_alert() -> None:
             ALERT.unlink()
     except OSError:
         pass
+
+
+def clear_own_alert() -> None:
+    """服务恢复时只移除 monitor 自己写的行，其它来源的告警保留。"""
+    _clear_alert(OWN_ALERT_TAG)
+
+
+def clear_balance_alert() -> None:
+    _clear_alert(BALANCE_ALERT_TAG)
+
+
+def recent_balance_error(
+    now: float | None = None, window_min: int = BALANCE_WINDOW_MIN
+) -> str:
+    """AstrBot 日志最近 window_min 分钟里有没有 402 余额不足。"""
+    try:
+        raw = ASTRBOT_LOG.read_bytes()
+    except OSError:
+        return ""
+    # 只看尾部，避免每 5 分钟读完整份大日志。
+    if len(raw) > 8_000_000:
+        raw = raw[-8_000_000:]
+    text = raw.decode("utf-8", errors="replace")
+    cutoff = (time.time() if now is None else float(now)) - window_min * 60
+    for line in reversed(text.splitlines()):
+        if "Insufficient Balance" not in line and "Error code: 402" not in line:
+            continue
+        m = re.match(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
+        if not m:
+            continue
+        try:
+            ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            continue
+        if ts >= cutoff:
+            return line.strip()
+    return ""
 
 
 def port_up(port: int) -> bool:
@@ -176,9 +223,16 @@ def down_units(relay_ok: bool, astrbot_ok: bool, bridge_ok: bool) -> list[str]:
 
 
 def main() -> None:
-    global _fail_streak
+    global _fail_streak, _balance_alerted
     while True:
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        if recent_balance_error():
+            if not _balance_alerted:
+                raise_balance_alert("模型账户余额不足：鲸鲸可能回不了话，请检查 DeepSeek 余额")
+                _balance_alerted = True
+        else:
+            _balance_alerted = False
+            clear_balance_alert()
         units, diaries = counts()
         r = relay_ok()
         a = port_up(6185)
