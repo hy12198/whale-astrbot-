@@ -56,6 +56,7 @@
   `启动回填缺失日记：2026-12-19`；`diary_entries` 已有 2026-12-19 行，
   `D:\DeepSeekHarness\memory\日记\2026-12-19.md` 已生成（1084B）。
 - **全量验收复跑**：`verify-all.py` 11/11 PASS（2026-12-23 01:10）；4 次探测问话从长期记忆清理 **0 条**（C-57 的 owner-session 过滤使 `v_*` 探测会话不再写入 `memory_units`），人物卡/时间/星汐问题仍正常回答；输出 `state\c57-verify-all-20261223.txt`。
+- **批次回归（C-59..C-61 之后）**：2026-12-23 01:47 复跑 `verify-all.py`，11/11 PASS；4 次探测问话清理 **0 条**；`sync_plugins.py --check` 26 个插件全部一致；输出 `state\c59-c61-verify-all-20261223.txt`。
 - 仍未 live 验证：陌生人调用 set_wake/set_rhythm（需非主人真机对话，单测覆盖）、闹钟异常写回（单测覆盖）、群聊注入（当前无群会话）、`/diary YYYY-MM-DD` 真机命令（单测覆盖）。
 
 ## 5. 回滚 / 维护
