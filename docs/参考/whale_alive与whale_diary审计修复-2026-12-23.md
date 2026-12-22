@@ -92,3 +92,18 @@ C-59 继续搜 `memory_units` 的离线读取点，发现 `scripts\build_entitie
 - 测试：`tests\test_build_entities.py::test_build_entities_owner_only_and_rebuild`；全量 `pytest -q` **799 passed**（原 798，新增 1）。
 - live 重建：备份 `backup\pre-entities-20261223-013424`；重建前 entities 02/鲸鲸/deepseek = 237/243/4（last_seen 12-13），重建后 185/287/3（last_seen 12-22），relations 3 条且证据单元 0 条非 owner；`find_entities("大肥鱼")` → ['鲸鲸']；`memory.db` `pragma integrity_check` = ok。
 - 未重启 AstrBot（脚本离线；星汐每次检索读库，新表立即生效）。raw `memory_units` 历史内部行仍未删除，本次只清派生表。
+
+## 9. 附：日记检索与向量表过滤（C-61）
+
+C-60 之后继续扫 `memory_vectors`/`build_embeddings.py`，发现：
+
+- `whale_diary._search_keyword` 只按 `at` 扫全量 `memory_units`；
+- `_vector_hits` 读全量 `memory_vectors` 后按 id 取行，没有 owner 过滤；活体 `memory_vectors` 425 条中有 210 条属非 owner unit（另有 3 条 orphan）；
+- `build_embeddings.py` 扫全量 705 行，继续给内部行建向量。
+
+修复：关键词查询加 owner 条件；向量查询 JOIN `memory_units` 加 owner 条件，最终取行也加 owner 条件；`build_embeddings.py` 只取 owner 行，新增 `--prune` 只删非 owner/孤儿向量。
+
+- 测试：`test_diary_keyword_search_filters_owner_sessions`、`test_diary_vector_search_filters_owner_sessions`、`test_build_embeddings.py::test_owner_rows_and_prune_vectors`；`tests\test_embeddings_dryrun.py` 的 fixture 补 `session` 列（owner 行）以匹配新过滤；全量 `pytest -q` **802 passed**（原 799，新增 3）。
+- live `--prune`：425 → 212 条；清 213 条（非 owner/孤儿）；备份 `backup\pre-vectors-20261223-014139`；`memory_vectors` 现 212 条，JOIN 非 owner=0；`integrity_check` ok。已有的 owner 向量未动；仍有约 250 条 owner 行缺向量，补算需调用 embedding API，本次未执行。
+- 部署：sync 备份 `state\sync-backups\20261223-014154`；AstrBot 01:42 加载 whale_diary，无 ERROR/Traceback。
+- 边界：当前本文件内没有 `_search`/`_search_keyword`/`_vector_hits` 的调用点（保留为检索 helper，已修过滤）；raw `memory_units` 历史内部行未删。

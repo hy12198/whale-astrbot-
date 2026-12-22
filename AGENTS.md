@@ -45,7 +45,7 @@
 ## 代码与运行
 
 - 桥接代码已并入本仓库 `bridge\`（旧路径 `D:\whale-bridge` 是 junction，兼容保留）；桥接进程跑的是 `D:\whale-astrbot\python\python.exe`，**不是 venv**——装包别装错。
-- 测试：根目录 `.\venv\Scripts\python.exe -m pytest` 一条命令跑全量（`tests` + `bridge/tests`；当前 799 例，会随修复增加）；根 `pytest.ini` + `conftest.py` 防止误收 `python/`、解决 `bridge` 包名冲突。单跑 `pytest tests` / `pytest bridge/tests` 也可。
+- 测试：根目录 `.\venv\Scripts\python.exe -m pytest` 一条命令跑全量（`tests` + `bridge/tests`；当前 802 例，会随修复增加）；根 `pytest.ini` + `conftest.py` 防止误收 `python/`、解决 `bridge` 包名冲突。单跑 `pytest tests` / `pytest bridge/tests` 也可。
 - 改 `plugins\` 后必须跑 `scripts\sync_plugins.py`，否则不生效。
 - 不改 `AstrBot\astrbot\` 源码（升级即丢）；不改 `python\Lib\site-packages\wechatauto\`（重装即丢）。
 - 用 powershell使用版本7，不要和命令行打架。

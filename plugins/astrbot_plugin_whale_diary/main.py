@@ -34,6 +34,7 @@ OWNER_SESSION_LIKE = f"%!{OWNER_PRIVATE_TAIL}"
 OWNER_MIGRATED_SESSION = f"migrated:{MASTER_WXID}"
 OWNER_SESSION_COND = "(session LIKE ? OR session = ? OR session = ?)"
 OWNER_SESSION_ARGS = (OWNER_SESSION_LIKE, OWNER_PRIVATE_TAIL, OWNER_MIGRATED_SESSION)
+OWNER_SESSION_COND_M = "(m.session LIKE ? OR m.session = ? OR m.session = ?)"
 
 
 def _is_master(event) -> bool:
@@ -1042,7 +1043,11 @@ class Main(star.Star):
         except ImportError:
             return []
         try:
-            rows = self.con.execute("SELECT unit_id, dim, vec FROM memory_vectors").fetchall()
+            rows = self.con.execute(
+                "SELECT v.unit_id, v.dim, v.vec FROM memory_vectors v "
+                "JOIN memory_units m ON m.id=v.unit_id WHERE " + OWNER_SESSION_COND_M,
+                OWNER_SESSION_ARGS,
+            ).fetchall()
         except Exception:  # noqa: BLE001
             return []
         if not rows:
@@ -1071,8 +1076,9 @@ class Main(star.Star):
         res: list[tuple] = []
         for uid, score in picked:
             row = self.con.execute(
-                "SELECT at, total, day, user_msg, reply FROM memory_units WHERE id=?",
-                (uid,),
+                "SELECT at, total, day, user_msg, reply FROM memory_units "
+                "WHERE id=? AND " + OWNER_SESSION_COND,
+                (uid, *OWNER_SESSION_ARGS),
             ).fetchone()
             if not row:
                 continue
@@ -1098,8 +1104,8 @@ class Main(star.Star):
         cutoff = int((time.time() - days * 86400) * 1000)
         rows = self.con.execute(
             "SELECT at, total, day, user_msg, reply FROM memory_units "
-            "WHERE at>=? ORDER BY at DESC LIMIT ?",
-            (cutoff, scan_cap),
+            "WHERE at>=? AND " + OWNER_SESSION_COND + " ORDER BY at DESC LIMIT ?",
+            (cutoff, *OWNER_SESSION_ARGS, scan_cap),
         ).fetchall()
         scored: list[tuple[float, tuple]] = []
         # 只命中 1 个 bigram 也进候选（命中 1 个的降权到 0.6），

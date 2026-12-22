@@ -657,3 +657,55 @@ def test_dashboard_memory_count_filters_internal_sessions(tmp_path, monkeypatch)
     inst = dashboard.Main.__new__(dashboard.Main)
     text = inst._build()
     assert "记忆单元：1 条" in text
+
+
+# ---------- C-61：日记关键词/向量检索也只认 owner 私聊 ----------
+
+
+def test_diary_keyword_search_filters_owner_sessions():
+    con = _diary_con()
+    now = int(time.time() * 1000)
+    _insert_memory(con, [
+        ("o", now, _BASE + "wechat:private:wxid_c5jpthmgpy6222", "2026-12-23",
+         "主人说鲸鱼", "好", "", "", 5.0, "chat"),
+        ("c", now, _BASE + "care:1", "2026-12-23",
+         "care 说鲸鱼", "我", "", "", 5.0, "care"),
+        ("a", now, _BASE + "ask_1", "2026-12-23",
+         "ask 说鲸鱼", "我", "", "", 5.0, "ask"),
+    ])
+    inst = diary.Main.__new__(diary.Main)
+    inst.con = con
+    text = str(inst._search_keyword("鲸鱼"))
+    assert "主人说鲸鱼" in text
+    assert "care 说鲸鱼" not in text
+    assert "ask 说鲸鱼" not in text
+
+
+def test_diary_vector_search_filters_owner_sessions(monkeypatch):
+    import numpy as np
+
+    con = _diary_con()
+    con.execute(
+        "CREATE TABLE memory_vectors (unit_id TEXT PRIMARY KEY, dim INTEGER,"
+        " vec BLOB, updated_at TEXT)"
+    )
+    now = int(time.time() * 1000)
+    _insert_memory(con, [
+        ("o", now, _BASE + "wechat:private:wxid_c5jpthmgpy6222", "2026-12-23",
+         "主人向量", "回", "", "", 1.0, "chat"),
+        ("c", now, _BASE + "care:1", "2026-12-23",
+         "care 向量", "我", "", "", 1.0, "care"),
+    ])
+    con.executemany(
+        "INSERT INTO memory_vectors VALUES (?,?,?,?)",
+        [
+            ("o", 2, np.asarray([0.8, 0.6], dtype=np.float32).tobytes(), "t"),
+            ("c", 2, np.asarray([1.0, 0.0], dtype=np.float32).tobytes(), "t"),
+        ],
+    )
+    inst = diary.Main.__new__(diary.Main)
+    inst.con = con
+    monkeypatch.setattr(diary, "_embed_query", lambda q: [1.0, 0.0])
+    text = str(inst._vector_hits("向量", limit=1))
+    assert "主人向量" in text
+    assert "care 向量" not in text

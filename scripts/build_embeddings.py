@@ -6,7 +6,10 @@
 用法：
     python scripts/build_embeddings.py --dry-run
     python scripts/build_embeddings.py            # 增量：只补没算过的
-    python scripts/build_embeddings.py --rebuild  # 全量重算
+    python scripts/build_embeddings.py --rebuild  # 全量重算（owner 行）
+    python scripts/build_embeddings.py --prune    # 只删非 owner 向量，不算新向量
+
+2026-12-23 C-61：只给主人私聊会话建向量；非 owner 向量可用 --prune 清掉。
 
 产物：memory.db 里的 `memory_vectors(unit_id, dim, vec, updated_at)`，vec 是 float32 的 BLOB。
 查询侧（whale_diary._search）失败/表不存在时会自动回退到 2-gram，不会把主流程带挂。
@@ -42,6 +45,56 @@ CREATE TABLE IF NOT EXISTS memory_vectors (
 );
 """
 
+MASTER_WXID = "wxid_c5jpthmgpy6222"
+OWNER_PRIVATE_TAIL = f"wechat:private:{MASTER_WXID}"
+OWNER_SESSION_LIKE = f"%!{OWNER_PRIVATE_TAIL}"
+OWNER_MIGRATED_SESSION = f"migrated:{MASTER_WXID}"
+OWNER_SESSION_COND = "(session LIKE ? OR session = ? OR session = ?)"
+OWNER_SESSION_ARGS = (OWNER_SESSION_LIKE, OWNER_PRIVATE_TAIL, OWNER_MIGRATED_SESSION)
+
+
+def owner_rows(con: sqlite3.Connection) -> list[tuple]:
+    return con.execute(
+        "SELECT id, day, user_msg, reply FROM memory_units WHERE "
+        + OWNER_SESSION_COND
+        + " ORDER BY at",
+        OWNER_SESSION_ARGS,
+    ).fetchall()
+
+
+def count_non_owner(con: sqlite3.Connection) -> int:
+    try:
+        return con.execute(
+            "SELECT COUNT(*) FROM memory_vectors WHERE unit_id NOT IN "
+            "(SELECT id FROM memory_units WHERE " + OWNER_SESSION_COND + ")",
+            OWNER_SESSION_ARGS,
+        ).fetchone()[0]
+    except sqlite3.Error:
+        return 0
+
+
+def prune_non_owner(con: sqlite3.Connection) -> int:
+    cur = con.execute(
+        "DELETE FROM memory_vectors WHERE unit_id NOT IN "
+        "(SELECT id FROM memory_units WHERE " + OWNER_SESSION_COND + ")",
+        OWNER_SESSION_ARGS,
+    )
+    con.commit()
+    return cur.rowcount
+
+
+def backup_db() -> Path:
+    BACKUP.mkdir(parents=True, exist_ok=True)
+    bak = BACKUP / f"pre-vectors-{time.strftime('%Y%m%d-%H%M%S')}"
+    bak.mkdir(parents=True, exist_ok=True)
+    src = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    dst = sqlite3.connect(bak / "memory.db")
+    with dst:
+        src.backup(dst)
+    dst.close()
+    src.close()
+    return bak
+
 
 def key() -> str:
     return KEY_FILE.read_text(encoding="ascii").strip()
@@ -64,12 +117,14 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--rebuild", action="store_true")
+    ap.add_argument("--prune", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args(argv)
 
     con = sqlite3.connect(DB)
     con.executescript(DDL)
-    rows = con.execute("SELECT id, day, user_msg, reply FROM memory_units ORDER BY at").fetchall()
+    rows = owner_rows(con)
+    bad = count_non_owner(con)
     done = set()
     if not args.rebuild:
         done = {r[0] for r in con.execute("SELECT unit_id FROM memory_vectors")}
@@ -80,20 +135,33 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if args.limit:
         todo = todo[: args.limit]
-    print(f"共 {len(rows)} 条，已有向量 {len(done)} 条，待算 {len(todo)} 条")
-    if args.dry_run or not todo:
+    print(
+        f"共 {len(rows)} 条主人记忆，已有向量 {len(done)} 条，"
+        f"待算 {len(todo)} 条，非 owner 向量 {bad} 条"
+    )
+    if args.dry_run:
+        con.close()
+        return 0
+    if args.prune:
+        bak = backup_db()
+        removed = prune_non_owner(con)
+        con.close()
+        print(f"已清掉 {removed} 条非 owner 向量，备份 {bak.name}")
+        return 0
+    if not todo:
+        if bad:
+            bak = backup_db()
+            removed = prune_non_owner(con)
+            con.close()
+            print(f"没有要新算的向量；已清掉 {removed} 条非 owner 向量，备份 {bak.name}")
+            return 0
         con.close()
         return 0
 
-    BACKUP.mkdir(parents=True, exist_ok=True)
-    bak = BACKUP / f"pre-vectors-{time.strftime('%Y%m%d-%H%M%S')}"
-    bak.mkdir(parents=True, exist_ok=True)
-    src = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
-    dst = sqlite3.connect(bak / "memory.db")
-    with dst:
-        src.backup(dst)
-    dst.close()
-    src.close()
+    bak = backup_db()
+    removed = prune_non_owner(con)
+    if removed:
+        print(f"顺手清掉 {removed} 条非 owner 向量")
 
     ok = 0
     now = time.strftime("%Y-%m-%d %H:%M:%S")

@@ -38,15 +38,20 @@ def db(tmp_path, monkeypatch):
     con.executescript(
         """
         CREATE TABLE memory_units (
-          id TEXT PRIMARY KEY, at INTEGER, day TEXT, user_msg TEXT, reply TEXT
+          id TEXT PRIMARY KEY, at INTEGER, session TEXT, day TEXT,
+          user_msg TEXT, reply TEXT
         );
         """
     )
+    owner = (
+        "webchat:FriendMessage:webchat!wxid_c5jpthmgpy6222!"
+        "wechat:private:wxid_c5jpthmgpy6222"
+    )
     con.executemany(
-        "INSERT INTO memory_units(id, at, day, user_msg, reply) VALUES(?,?,?,?,?)",
+        "INSERT INTO memory_units(id, at, session, day, user_msg, reply) VALUES(?,?,?,?,?,?)",
         [
-            ("u1", 1, "2026-12-14", "我今天加班了", "累坏了吧"),
-            ("u2", 2, "2026-12-14", "咖啡喝了两瓶", "记下了"),
+            ("u1", 1, owner, "2026-12-14", "我今天加班了", "累坏了吧"),
+            ("u2", 2, owner, "2026-12-14", "咖啡喝了两瓶", "记下了"),
         ],
     )
     con.commit()
