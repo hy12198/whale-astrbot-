@@ -80,6 +80,14 @@ def _is_master(event) -> bool:
         return False
 
 
+def _is_group_event(event) -> bool:
+    """C-64：心愿只给主人私聊，群聊不改自主上下文、不注入。"""
+    try:
+        return "GroupMessage" in str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _result_looks_failed(text: str) -> bool:
     return any(w in str(text or "") for w in RESULT_FAIL_MARKERS)
 
@@ -206,7 +214,7 @@ class Main(star.Star):
 
     def _remember_master(self, event) -> None:
         """Keep the latest master event so autonomy keeps identity/approval."""
-        if _is_master(event):
+        if _is_master(event) and not _is_group_event(event):
             self._last_master_event = event
 
     # ---------- 注入 ----------
@@ -214,6 +222,8 @@ class Main(star.Star):
     async def inject_wants(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
+        if not _is_master(event) or _is_group_event(event):
+            return
         self._remember_master(event)
         items = self.data.get("items") or []
         pending = [
@@ -242,8 +252,8 @@ class Main(star.Star):
     # ---------- 命令 ----------
     @filter.command("wants")
     async def wants_cmd(self, event: AstrMessageEvent, args: GreedyStr = ""):
-        # C-52：心愿清单与 /wants do 只对主人开放（陌生人不能替她做决定）
-        if not _is_master(event):
+        # C-52：心愿清单与 /wants do 只对主人开放（陌生人不能替她做决定）；C-64 排群聊
+        if not _is_master(event) or _is_group_event(event):
             yield event.plain_result("这个只对主人开放。")
             return
         raw = str(getattr(event, "message_str", "") or "").strip()

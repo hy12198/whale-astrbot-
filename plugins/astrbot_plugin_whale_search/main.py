@@ -69,6 +69,14 @@ def _is_master(event: AstrMessageEvent) -> bool:
         return False
 
 
+def _is_group_event(event) -> bool:
+    """C-64：工具规则是给主人私聊用的，不在群里注入。"""
+    try:
+        return "GroupMessage" in str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _ip_public(ip: ipaddress._BaseAddress) -> bool:
     """公网单播地址才放行（扣掉内网/回环/链路本地/保留/组播等）。"""
     return bool(ip.is_global) and not (
@@ -698,10 +706,7 @@ class Main(star.Star):
     @filter.on_llm_request()
     async def inject_rule(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """给她一条工具使用规则：遇到不懂先搜、搜完读正文，不许只看标题就下结论。"""
-        try:
-            if str(event.get_sender_id() or "") != MASTER_WXID:
-                return
-        except Exception:  # noqa: BLE001
+        if not _is_master(event) or _is_group_event(event):
             return
         req.system_prompt += (
             "\n\n【查资料的顺序】\n"

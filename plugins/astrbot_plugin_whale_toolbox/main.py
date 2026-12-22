@@ -185,6 +185,14 @@ def _is_master(event: AstrMessageEvent) -> bool:
         return False
 
 
+def _is_group_event(event) -> bool:
+    """C-64：自造工具清单只给主人私聊注入。"""
+    try:
+        return "GroupMessage" in str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _tool_dir(name: str) -> Path:
     return DATA_DIR / name
 
@@ -453,10 +461,7 @@ class Main(star.Star):
     @filter.on_llm_request()
     async def inject_tools(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """把工具清单注入 system，让她每轮都看得见自己有什么。"""
-        try:
-            if str(event.get_sender_id() or "") != MASTER_WXID:
-                return
-        except Exception:  # noqa: BLE001
+        if not _is_master(event) or _is_group_event(event):
             return
         tools = [t for t in list_tool_meta() if not t["disabled"]]
         head = (

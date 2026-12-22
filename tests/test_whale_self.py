@@ -329,10 +329,29 @@ class StyleDedupeTest(unittest.TestCase):
             "changes": [],
         }
         req = types.SimpleNamespace(system_prompt="", prompt="")
-        asyncio_run(main.inject_self(types.SimpleNamespace(), req))
+        ev = types.SimpleNamespace(
+            unified_msg_origin=(
+                "webchat:FriendMessage:webchat!wxid_c5jpthmgpy6222!"
+                "wechat:private:wxid_c5jpthmgpy6222"
+            ),
+            get_sender_id=lambda: selfmod.MASTER_WXID,
+        )
+        asyncio_run(main.inject_self(ev, req))
         self.assertIn("说话前先停一下", req.system_prompt)
         self.assertIn("主人在喜欢时可以多发表情包", req.system_prompt)
         self.assertNotIn("发现帮你分析担心时", req.system_prompt)
+
+    def test_group_does_not_inject_or_record_owner_feedback(self):
+        main = selfmod.Main.__new__(selfmod.Main)
+        main.self_data = {"traits": {}, "items": [], "goals": [], "changes": []}
+        req = types.SimpleNamespace(system_prompt="SYS", prompt="你最近怎么这样")
+        ev = types.SimpleNamespace(
+            unified_msg_origin="webchat:GroupMessage:webchat!group:1",
+            get_sender_id=lambda: selfmod.MASTER_WXID,
+        )
+        asyncio_run(main.inject_self(ev, req))
+        self.assertEqual(req.system_prompt, "SYS")
+        self.assertNotIn("ownerFeedback", main.self_data)
 
 
 class ReflectAttemptWindowTest(unittest.TestCase):

@@ -190,6 +190,14 @@ def _is_master(event) -> bool:
         return False
 
 
+def _is_group_event(event) -> bool:
+    """C-64：自我模型/自省/反馈只对主人私聊，群聊不注入也不记反馈。"""
+    try:
+        return "GroupMessage" in str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _patch_id() -> str:
     return "p_" + time.strftime("%Y%m%d_%H%M%S")
 
@@ -282,6 +290,9 @@ class Main(star.Star):
     async def inject_self(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
+        # C-64：只有主人私聊能看她的自我模型/自省，也才能写 ownerFeedback。
+        if not _is_master(event) or _is_group_event(event):
+            return
         # 任务 1：先记主人的反馈（他说的“你最近怎么……”要能进自省）
         try:
             prompt_text = (req.prompt or "")[:300]
@@ -950,8 +961,8 @@ class Main(star.Star):
 
     @filter.command("self")
     async def self_cmd(self, event: AstrMessageEvent, args: GreedyStr = ""):
-        # C-52：/self 会改/回滚人设、触发自省，只对主人开放（陌生人命令也要拦）。
-        if not _is_master(event):
+        # C-52：/self 会改/回滚人设、触发自省，只对主人开放（陌生人命令也要拦）；C-64 排群聊
+        if not _is_master(event) or _is_group_event(event):
             yield event.plain_result("这个只对主人开放。")
             return
         # 实测 GreedyStr 只拿到第一个词（`/self patch apply p_xxx` → "patch"），

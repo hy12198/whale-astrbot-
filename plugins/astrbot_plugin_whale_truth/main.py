@@ -34,6 +34,14 @@ DIARY_DB = Path(
 )
 
 
+def _is_group_event(event) -> bool:
+    """C-64：她的真实状态（B站次数/日记状态）不在群聊里注入。"""
+    try:
+        return "GroupMessage" in str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _read_json(path: Path) -> dict:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -63,6 +71,8 @@ class Main(star.Star):
     async def inject_truth(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
+        if _is_group_event(event):
+            return
         today = time.strftime("%Y-%m-%d")
         lines: list[str] = []
 

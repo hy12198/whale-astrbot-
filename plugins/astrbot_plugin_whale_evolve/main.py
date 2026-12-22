@@ -244,6 +244,8 @@ class Main(star.Star):
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
         """从「A 还是 B？」的问句里记下候选，等回复时判断她选了哪边。"""
+        if not _is_master(event) or _is_group_event(event):
+            return
         import re as _re
 
         m = _re.search(r"(.{1,24})还是(.{1,24})[？?]", req.prompt or "")
@@ -258,6 +260,8 @@ class Main(star.Star):
 
     @filter.on_decorating_result()
     async def resolve_choice(self, event: AstrMessageEvent) -> None:
+        if not _is_master(event) or _is_group_event(event):
+            return
         import re as _re
 
         pending = getattr(self, "_pending_choice", None)
@@ -299,6 +303,8 @@ class Main(star.Star):
     # ---------- 自动检测：错误信号（任务 6 的自动化） ----------
     @filter.on_decorating_result()
     async def detect_mistake(self, event: AstrMessageEvent) -> None:
+        if not _is_master(event) or _is_group_event(event):
+            return
         try:
             result = event.get_result()
             reply = (result.get_plain_text() if result else "") or ""
