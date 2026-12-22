@@ -124,8 +124,16 @@ export class ReplyJournal {
    * deduplicate by client_id: a second entry for the same reply would be a
    * second message to the user (observed 2026-12-19: one final answer became
    * three sent entries). Replies are tied to one inbound message through
-   * `contextToken`, so only that combination is coalesced; proactive sends
-   * without a context token are left alone.
+   * `contextToken`, so that combination is coalesced within `withinMs`.
+   *
+   * Two inbound messages each carry their own contextToken, and the host can
+   * deliver the *same* final answer once per inbound token (observed 2026-12-22
+   * 19:33:30/31: two sent entries, same text, tokens 0.8s apart -> the user got
+   * the same answer twice; C-32). So within `crossTokenWindowMs` an already
+   * pending/sent entry for the same recipient and exact text also counts as the
+   * same reply, even when its contextToken differs. Dead entries never coalesce
+   * across tokens: a fresh inbound may legitimately get a new attempt. Proactive
+   * sends without a context token are left alone.
    */
   findDuplicate({
     toUserId,
@@ -133,22 +141,30 @@ export class ReplyJournal {
     text,
     kind = 'text',
     withinMs = 10 * 60_000,
+    crossTokenWindowMs = 2 * 60_000,
     now = Date.now(),
   } = {}) {
     if (typeof toUserId !== 'string' || !toUserId) return null
     if (typeof contextToken !== 'string' || !contextToken) return null
     if (typeof text !== 'string' || !text) return null
     const floor = Number(now) - withinMs
+    const crossFloor = Number(now) - Math.min(crossTokenWindowMs, withinMs)
+    let crossToken = null
     for (let index = this.entries.length - 1; index >= 0; index -= 1) {
       const entry = this.entries[index]
       if (entry.kind !== kind) continue
       if (entry.toUserId !== toUserId) continue
-      if (entry.contextToken !== contextToken) continue
       if (entry.text !== text) continue
-      if (Number(entry.createdAt ?? 0) < floor) continue
-      return entry
+      const createdAt = Number(entry.createdAt ?? 0)
+      if (createdAt < floor) continue
+      if (entry.contextToken === contextToken) return entry
+      if (crossToken) continue
+      if (typeof entry.contextToken !== 'string' || !entry.contextToken) continue
+      if (entry.status !== 'pending' && entry.status !== 'sent') continue
+      if (createdAt < crossFloor) continue
+      crossToken = entry
     }
-    return null
+    return crossToken
   }
 
   pending() {

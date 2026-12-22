@@ -133,15 +133,43 @@ test('a retried delivery of the same reply is coalesced into one journal row and
   }
 })
 
-test('the same text for a different inbound message is a different reply', async () => {
+test('the same answer delivered for two inbound tokens is coalesced into one message (C-32)', async () => {
+  const accountsDir = tempAccounts()
+  try {
+    const { manager, journals, mock } = await makeManager({
+      accountsDir,
+      plan: ['ok', 'ok'],
+    })
+    const journal = journals.forBot('bot-ctx')
+    const bot = { botId: 'bot-ctx', tokenRef: 'TOKEN_REF_C' }
+    const first = await manager.sendInitial({
+      journal,
+      bot,
+      request: textRequest({ text: 'same words', contextToken: 'ctx-1' }),
+    })
+    const second = await manager.sendInitial({
+      journal,
+      bot,
+      request: textRequest({ text: 'same words', contextToken: 'ctx-2' }),
+    })
+    assert.equal(second.deduplicated, true)
+    assert.deepEqual(second.providerMessageIds, first.providerMessageIds)
+    assert.equal(readJournal(accountsDir, 'bot-ctx').entries.length, 1)
+    assert.equal(mock.calls.length, 1, 'the second inbound token must not call iLink again')
+  } finally {
+    fs.rmSync(accountsDir, { recursive: true, force: true })
+  }
+})
+
+test('a pending reply is coalesced across inbound tokens within 2 minutes (C-32)', async () => {
   const accountsDir = tempAccounts()
   try {
     const { manager, journals, mock } = await makeManager({
       accountsDir,
       plan: ['network-error', 'network-error', 'network-error', 'ok'],
     })
-    const journal = journals.forBot('bot-ctx')
-    const bot = { botId: 'bot-ctx', tokenRef: 'TOKEN_REF_C' }
+    const journal = journals.forBot('bot-ctx-pending')
+    const bot = { botId: 'bot-ctx-pending', tokenRef: 'TOKEN_REF_C2' }
     await assert.rejects(
       () => manager.sendInitial({
         journal,
@@ -155,9 +183,38 @@ test('the same text for a different inbound message is a different reply', async
       bot,
       request: textRequest({ text: 'same words', contextToken: 'ctx-2' }),
     })
+    assert.equal(second.deduplicated, true)
+    assert.equal(second.queued, true)
+    assert.equal(readJournal(accountsDir, 'bot-ctx-pending').entries.length, 1)
+    assert.equal(mock.calls.length, 3)
+  } finally {
+    fs.rmSync(accountsDir, { recursive: true, force: true })
+  }
+})
+
+test('the same text for a different inbound token after 2 minutes is a new reply (C-32)', async () => {
+  const accountsDir = tempAccounts()
+  try {
+    const { manager, journals, mock } = await makeManager({
+      accountsDir,
+      plan: ['ok', 'ok'],
+    })
+    const journal = journals.forBot('bot-ctx-old')
+    const bot = { botId: 'bot-ctx-old', tokenRef: 'TOKEN_REF_C3' }
+    await manager.sendInitial({
+      journal,
+      bot,
+      request: textRequest({ text: 'same words', contextToken: 'ctx-1' }),
+    })
+    journal.entries[0].createdAt -= 5 * 60_000
+    const second = await manager.sendInitial({
+      journal,
+      bot,
+      request: textRequest({ text: 'same words', contextToken: 'ctx-2' }),
+    })
     assert.equal(second.deduplicated, undefined)
-    assert.equal(readJournal(accountsDir, 'bot-ctx').entries.length, 2)
-    assert.equal(mock.calls.length, 4)
+    assert.equal(readJournal(accountsDir, 'bot-ctx-old').entries.length, 2)
+    assert.equal(mock.calls.length, 2)
   } finally {
     fs.rmSync(accountsDir, { recursive: true, force: true })
   }
