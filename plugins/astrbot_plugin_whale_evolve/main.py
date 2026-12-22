@@ -577,6 +577,8 @@ class Main(star.Star):
         """
         now_dt = now_dt or datetime.fromtimestamp(time.time())
         state = _read(EVOLVE_STATE, {}) or {}
+        if not isinstance(state, dict):
+            state = {}
         week = _weekly_slot(now_dt)
         month = _monthly_slot(now_dt)
         if not state.get("weekly") or not state.get("monthly"):

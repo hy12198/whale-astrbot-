@@ -144,6 +144,15 @@ def test_monthly_runs_once_and_after_reset(tmp_path, monkeypatch):
     assert calls.count("weekly") == 1
 
 
+def test_corrupt_state_falls_back_without_crashing(tmp_path, monkeypatch):
+    m, calls = _main(tmp_path, monkeypatch)
+    (tmp_path / "schedule.json").write_text('["oops"]', encoding="utf-8")
+    asyncio.run(m._tick(datetime(2026, 12, 23, 12, 0)))
+    assert calls == []
+    state = json.loads((tmp_path / "schedule.json").read_text(encoding="utf-8"))
+    assert isinstance(state, dict)
+
+
 def test_slots_are_stable_before_and_after_due_time():
     assert ev._weekly_slot(datetime(2026, 12, 20, 21, 49)) == "2026-12-13"
     assert ev._weekly_slot(datetime(2026, 12, 20, 21, 50)) == "2026-12-20"
