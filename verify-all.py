@@ -34,7 +34,7 @@ PLUGIN_SRC = ROOT / "plugins"
 LOG_FILE = ROOT / "AstrBot" / "data" / "logs" / "astrbot.log"
 REPORT = ROOT / "verify-report.json"
 PROBE_QUESTIONS = [
-    "你还记得我是谁吗",
+    "我叫什么名字？",
     "我一周喝几次咖啡？",
     "今天几号？星期几？",
     "yyds 是什么梗",

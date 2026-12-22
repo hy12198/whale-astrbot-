@@ -801,3 +801,52 @@ def test_alive_probe_master_session_gets_injection_but_not_owner_state(monkeypat
     assert appended == []
     assert inst._last_master_event is None
     assert "作息摘要" in req.system_prompt
+
+
+# ---------- C-63：群聊不注入主人私密内容 ----------
+
+
+def test_group_private_injections_are_skipped():
+    cases = [
+        (xingxi, "inject_archive"),
+        (circle, "inject_circle"),
+        (capability, "inject_reminder_status"),
+        (evolve, "inject_conflicts"),
+        (evolve, "inject_narrative"),
+        (evolve, "inject_corrections"),
+    ]
+    for mod, name in cases:
+        inst = mod.Main.__new__(mod.Main)
+        ev = types.SimpleNamespace(
+            unified_msg_origin="webchat:GroupMessage:webchat!wxid_c5jpthmgpy6222!group:1",
+            get_sender_id=lambda m=mod: m.MASTER_WXID,
+        )
+        req = types.SimpleNamespace(system_prompt="SYS", prompt="hello")
+        asyncio.run(getattr(inst, name)(ev, req))
+        assert req.system_prompt == "SYS", name
+
+
+def test_group_capability_confirm_gate_is_skipped():
+    inst = capability.Main.__new__(capability.Main)
+    umo = "webchat:GroupMessage:webchat!wxid_c5jpthmgpy6222!group:1"
+    inst.pending = {umo: {"at": time.time(), "action": "x", "summary": "y"}}
+    ev = types.SimpleNamespace(
+        unified_msg_origin=umo,
+        get_sender_id=lambda: capability.MASTER_WXID,
+    )
+    req = types.SimpleNamespace(system_prompt="SYS", prompt="确认")
+    asyncio.run(inst.confirm_gate(ev, req))
+    assert req.system_prompt == "SYS"
+    assert umo in inst.pending
+
+
+def test_group_private_commands_are_rejected():
+    for mod, name in ((xingxi, "xingxi_cmd"), (circle, "circle_cmd")):
+        inst = mod.Main.__new__(mod.Main)
+        ev = types.SimpleNamespace(
+            unified_msg_origin="webchat:GroupMessage:webchat!wxid_c5jpthmgpy6222!group:1",
+            get_sender_id=lambda m=mod: m.MASTER_WXID,
+            plain_result=lambda t: t,
+        )
+        out = _collect(getattr(inst, name)(ev, ""))
+        assert "只对主人" in "".join(map(str, out)), name

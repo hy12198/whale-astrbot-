@@ -30,6 +30,14 @@ def _is_master(event) -> bool:
     except Exception:  # noqa: BLE001
         return False
 
+
+def _is_group_event(event) -> bool:
+    """C-63：群聊里不注入/记录主人的关系圈。"""
+    try:
+        return "GroupMessage" in str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return False
+
 # 常见的关系词，用来从「我老板」「我同事」这类说法里提取
 RELATION_WORDS = (
     "老板", "同事", "领导", "上司", "老师", "导师", "同学", "室友",
@@ -124,6 +132,9 @@ class Main(star.Star):
     async def inject_circle(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
+        # C-63：只给主人私聊注入/记录关系圈，群聊和陌生人一律不碰。
+        if not _is_master(event) or _is_group_event(event):
+            return
         prompt = req.prompt or ""
         people = _extract(prompt)
         if people:
@@ -147,8 +158,8 @@ class Main(star.Star):
 
     @filter.command("circle")
     async def circle_cmd(self, event: AstrMessageEvent, args: str = ""):
-        # C-52：社交圈是主人的关系信息，只给主人看/改
-        if not _is_master(event):
+        # C-52：社交圈是主人的关系信息，只给主人看/改；C-63 排除群聊
+        if not _is_master(event) or _is_group_event(event):
             yield event.plain_result("这个只对主人开放。")
             return
         arg = (args or "").strip()

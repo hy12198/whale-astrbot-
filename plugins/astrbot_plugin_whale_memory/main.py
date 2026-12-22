@@ -195,6 +195,14 @@ def _build_memory(card: dict) -> str:
     return text
 
 
+def _is_group_event(event) -> bool:
+    """C-63：群聊不注入按 uid 匹配的私人人物卡。"""
+    try:
+        return "GroupMessage" in str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class Main(star.Star):
     def __init__(self, context: star.Context) -> None:
         self.context = context
@@ -206,6 +214,8 @@ class Main(star.Star):
     async def inject_memory(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
+        if _is_group_event(event):
+            return
         try:
             uid = str(event.get_sender_id() or "")
         except Exception:  # noqa: BLE001

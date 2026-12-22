@@ -87,6 +87,14 @@ def _is_master(event: AstrMessageEvent) -> bool:
     return uid == MASTER_WXID
 
 
+def _is_group_event(event) -> bool:
+    """C-63：群聊里不注入提醒失败文本，也不执行待确认写操作。"""
+    try:
+        return "GroupMessage" in str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # C-52：cap_file_read 的只读白名单。根目录之内也有密钥/配置，不能只看前缀。
 _READ_ROOTS = (
     Path(r"D:\whale-astrbot"),
@@ -349,6 +357,9 @@ class Main(star.Star):
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
         """提醒发失败时，下一轮对话里告诉她一声（别让主人以为提醒还在）。"""
+        # C-63：提醒内容可能是主人私事；只给主人私聊，且不替群聊消费通知。
+        if not _is_master(event) or _is_group_event(event):
+            return
         try:
             data = json.loads(REMINDERS_FILE.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
@@ -552,8 +563,8 @@ class Main(star.Star):
     async def confirm_gate(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
-        # 第一道：只认主人（否则任何陌生人回一句“确认”就能执行写操作）
-        if not _is_master(event):
+        # 第一道：只认主人（否则任何陌生人回一句“确认”就能执行写操作）；C-63 排除群聊
+        if not _is_master(event) or _is_group_event(event):
             return
         text = (req.prompt or "").strip()
         if not CONFIRM_WORDS.match(text):

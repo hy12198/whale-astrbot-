@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import sys
@@ -163,6 +164,40 @@ class LoadCardsBadFileTest(unittest.TestCase):
             memory.DATA_DIR = old
         self.assertEqual(list(cards), ["u1"])
         self.assertEqual(len(cards["u1"]), 1)
+
+
+class GroupInjectionTest(unittest.TestCase):
+    """C-63：群聊不能注入按 uid 匹配的私人人物卡。"""
+
+    def _inst(self):
+        inst = memory.Main.__new__(memory.Main)
+        inst.cards = {
+            "u1": [{"name": "02", "traits": [{"text": "秘密特质", "confidence": 0.9}]}]
+        }
+        inst._hit_log = {}
+        return inst
+
+    def test_group_chat_does_not_inject(self):
+        inst = self._inst()
+        ev = types.SimpleNamespace(
+            unified_msg_origin="webchat:GroupMessage:webchat!group:1",
+            get_sender_id=lambda: "u1",
+        )
+        req = types.SimpleNamespace(system_prompt="SYS")
+        asyncio.run(inst.inject_memory(ev, req))
+        self.assertEqual(req.system_prompt, "SYS")
+        self.assertNotIn("<memory>", req.system_prompt)
+
+    def test_private_chat_still_injects(self):
+        inst = self._inst()
+        ev = types.SimpleNamespace(
+            unified_msg_origin="webchat:FriendMessage:webchat!wxid_x!u1",
+            get_sender_id=lambda: "u1",
+        )
+        req = types.SimpleNamespace(system_prompt="SYS")
+        asyncio.run(inst.inject_memory(ev, req))
+        self.assertIn("<memory>", req.system_prompt)
+        self.assertIn("秘密特质", req.system_prompt)
 
 
 if __name__ == "__main__":

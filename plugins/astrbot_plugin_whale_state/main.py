@@ -25,6 +25,22 @@ STATE = Path(r"D:\whale-astrbot\state")
 DESIRE_FILE = STATE / "desire.json"
 COMMENT_FILE = STATE / "comment-feedback.json"
 BILI_FILE = STATE / "bili-duty.json"
+MASTER_WXID = "wxid_c5jpthmgpy6222"
+
+
+def _is_master(event) -> bool:
+    try:
+        return str(event.get_sender_id() or "") == MASTER_WXID
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_group_event(event) -> bool:
+    """C-63：这些私人心事只给主人私聊，不进群聊/陌生人。"""
+    try:
+        return "GroupMessage" in str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return False
 
 BUDGET = 600
 # 这些块写的是「最近」：超过 7 天没有更新的旧家状态不再当成现在注入（X-8）。
@@ -129,6 +145,8 @@ class Main(star.Star):
     async def inject_state(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
+        if not _is_master(event) or _is_group_event(event):
+            return
         block = self._block()
         if block:
             req.system_prompt += "\n\n" + block + "\n"

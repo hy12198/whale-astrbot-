@@ -42,6 +42,14 @@ OWNER_SESSION_LIKE = f"%!{OWNER_PRIVATE_TAIL}"
 OWNER_MIGRATED_SESSION = f"migrated:{MASTER_WXID}"
 OWNER_SESSION_COND = "(session LIKE ? OR session = ? OR session = ?)"
 OWNER_SESSION_ARGS = (OWNER_SESSION_LIKE, OWNER_PRIVATE_TAIL, OWNER_MIGRATED_SESSION)
+
+
+def _is_group_event(event) -> bool:
+    """C-63：周记/月记/矛盾/改错是主人私聊衍生内容，不进群聊。"""
+    try:
+        return "GroupMessage" in str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return False
 WEEKLY = DATA / "weekly"
 MONTHLY = DATA / "monthly"
 BLIND = DATA / "blindtest"
@@ -310,6 +318,8 @@ class Main(star.Star):
     async def inject_conflicts(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
+        if not _is_master(event) or _is_group_event(event):
+            return
         data = _read(CONFLICTS, {"items": []})
         items = data.get("items") or []
         if not items:
@@ -324,6 +334,8 @@ class Main(star.Star):
     async def inject_narrative(
         self, event: AstrMessageEvent, req
     ) -> None:
+        if not _is_master(event) or _is_group_event(event):
+            return
         blocks: list[str] = []
         weekly = sorted(WEEKLY.glob("*.json"), key=lambda p: p.name, reverse=True)[:1]
         for p in weekly:
@@ -500,6 +512,8 @@ class Main(star.Star):
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
         """同类场景出现时，提醒她上次的改正。"""
+        if not _is_master(event) or _is_group_event(event):
+            return
         hits = self._corrections_for(req.prompt or "")
         if not hits:
             return

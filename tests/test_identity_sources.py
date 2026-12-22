@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import sys
@@ -87,6 +88,16 @@ class OwnershipDataTest(unittest.TestCase):
 
 
 class WhaleStateBlockTest(unittest.TestCase):
+    def test_group_does_not_inject(self):
+        inst = state_plugin.Main.__new__(state_plugin.Main)
+        ev = types.SimpleNamespace(
+            unified_msg_origin="webchat:GroupMessage:webchat!wxid_c5jpthmgpy6222!group:1",
+            get_sender_id=lambda: state_plugin.MASTER_WXID,
+        )
+        req = types.SimpleNamespace(system_prompt="SYS", prompt="hello")
+        asyncio.run(inst.inject_state(ev, req))
+        self.assertEqual(req.system_prompt, "SYS")
+
     def test_keeps_side_state_but_never_old_self_fallback(self):
         now = int(time.time() * 1000)
         with tempfile.TemporaryDirectory() as d:
