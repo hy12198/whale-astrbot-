@@ -98,6 +98,9 @@ class Inbox:
         # C-16：分派失败的消息 id。即使超过 stale_after_s 也允许重读，
         # 不再因「relay 断连超过 120 秒」被静默过滤掉。
         self._retry_ids: set[str] = set()
+        # C-35：失败批次冻结期间被跳过的新消息 id。它们没有投递失败，不能当成
+        # 「失败批」立刻重试（要保留 C-28 的安静期），但同样需要 stale 豁免。
+        self._deferred_ids: set[str] = set()
         self._load_retry_ids()
         self.shadow_log: list[dict] = []
         # C-28：还没到安静期的连发消息（按 chat 存），以及它们最后一次被看到的时间。
@@ -119,6 +122,10 @@ class Inbox:
             return
         if isinstance(raw, list):
             self._retry_ids = {str(x) for x in raw if x}
+        elif isinstance(raw, dict):
+            # C-35 起文件是 {"retry": [...], "deferred": [...]}（旧文件仍是 list）
+            self._retry_ids = {str(x) for x in (raw.get("retry") or []) if x}
+            self._deferred_ids = {str(x) for x in (raw.get("deferred") or []) if x}
 
     def _save_retry_ids(self) -> None:
         if self._retry_path is None:
@@ -126,18 +133,28 @@ class Inbox:
         try:
             self._retry_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._retry_path.with_suffix(self._retry_path.suffix + ".tmp")
+            # 没有 deferred 时仍写旧的 list 格式（向后兼容，方便人/脚本直接读）
+            payload = (
+                sorted(self._retry_ids)
+                if not self._deferred_ids
+                else {
+                    "retry": sorted(self._retry_ids),
+                    "deferred": sorted(self._deferred_ids),
+                }
+            )
             tmp.write_text(
-                json.dumps(sorted(self._retry_ids), ensure_ascii=False),
+                json.dumps(payload, ensure_ascii=False),
                 encoding="utf-8",
             )
             tmp.replace(self._retry_path)
         except OSError as exc:
             log.warning("保存 retry ids 失败: %r", exc)
 
-    def _remember_retry_ids(self, ids: list[str]) -> None:
-        before = len(self._retry_ids)
-        self._retry_ids.update(i for i in ids if i)
-        if len(self._retry_ids) != before:
+    def _remember_retry_ids(self, ids: list[str], deferred: bool = False) -> None:
+        target = self._deferred_ids if deferred else self._retry_ids
+        before = (len(self._retry_ids), len(self._deferred_ids))
+        target.update(i for i in ids if i)
+        if (len(self._retry_ids), len(self._deferred_ids)) != before:
             self._save_retry_ids()
 
     def _sticker_callback(self, reply: OutboundReply):
@@ -207,9 +224,11 @@ class Inbox:
         if msg.kind is MessageKind.SYSTEM:
             return False
         now = self._clock.now()
-        # 曾经分派失败、还没送出去的消息不受 stale 限制（C-16）
+        # 曾经分派失败、还没送出去的消息不受 stale 限制（C-16）；
+        # 失败批冻结期间跳过的消息同理（C-35）
         if (
             msg.id not in self._retry_ids
+            and msg.id not in self._deferred_ids
             and msg.created_at
             and now - msg.created_at > self._config.stale_after_s
         ):
@@ -288,6 +307,9 @@ class Inbox:
             self._mark_seen(m)
             if m.id in self._retry_ids:
                 self._retry_ids.discard(m.id)
+                removed = True
+            if m.id in self._deferred_ids:
+                self._deferred_ids.discard(m.id)
                 removed = True
         if removed:
             self._save_retry_ids()
@@ -467,13 +489,27 @@ class Inbox:
                     # 重试不再等安静期（失败前已经等过了）
                     self._pending_at[chat.id] = now - self._config.debounce_ms / 1000.0
             added = False
+            skipped_while_frozen: list[str] = []
             for m in fresh:
                 # 失败的批次冻结重试：新消息等它送完再处理，别改掉 C-26 的 message_id。
-                if frozen or m.id in self._pending_ids:
+                if m.id in self._pending_ids:
+                    continue
+                if frozen:
+                    # C-35：冻结期间跳过的消息必须记进 retry_ids。否则等冻结批次
+                    # 送完、水位推上去后，它们可能已超过 stale_after_s，被 _accept
+                    # 以「过期」永久拒收（静默丢消息，id 还留在 pending 外没人管）。
+                    skipped_while_frozen.append(m.id)
                     continue
                 batch.append(m)
                 self._pending_ids.add(m.id)
                 added = True
+            if skipped_while_frozen:
+                self._remember_retry_ids(skipped_while_frozen, deferred=True)
+                log.info(
+                    "冻结重试期间跳过新消息 chat=%s ids=%s（已记 deferred，恢复后不会因 stale 被丢）",
+                    chat.id,
+                    skipped_while_frozen,
+                )
             if added:
                 self._pending[chat.id] = batch
                 self._pending_at[chat.id] = now

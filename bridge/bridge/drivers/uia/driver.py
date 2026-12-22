@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
+from functools import wraps
 from pathlib import Path
 
 from bridge.database.reader import WeChatDBReader
@@ -48,6 +50,23 @@ _SCAN_ENTER = 0x001C0001
 _SCAN_BACK = 0x000E0001
 
 
+def _serialized(method):
+    """会碰微信窗口/输入框的入口必须串行（C-34）。
+
+    Outbox 每个会话一个 worker 线程，但所有会话共用同一个微信窗口、同一个
+    输入框。两个线程同时 open_chat/打字会互相切会话：A 过了「当前会话=A」
+    的闸之后 B 切到 B，A 的字就落进 B 的输入框（串台/丢消息/草稿污染）。
+    这里用可重入锁把发送路径串起来（RLock 允许方法内部再次调用被装饰方法）。
+    """
+
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._send_lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class UiaDriverNotReady(RuntimeError):
     """pywin32 没装 / 窗口没找到 / 物化失败。"""
 
@@ -56,6 +75,8 @@ class UiaDriver:
     OPEN_CHAT_RETRIES = 2
     # 打字只打一次：打不进去就报，不反复清空重打——用户看到的就是「字反复消失」
     TYPE_RETRIES = 1
+    # C-41：会话名缓存有效期（联系人改备注/群改名后最终能刷新）
+    NAME_CACHE_TTL_S = 600.0
 
     def __init__(
         self,
@@ -85,7 +106,13 @@ class UiaDriver:
         self._uia = None
         self._gui = None
         self._downloader = None
-        self._name_cache: dict[str, str] = {}
+        # chat_id -> (微信搜索框认的名字, 解析时间戳)。C-41：带 TTL，不再永不失效
+        self._name_cache: dict[str, tuple[str, float]] = {}
+        # C-34：所有发送入口共用一把可重入锁（Outbox 每会话一个 worker 线程）
+        self._send_lock = threading.RLock()
+        # C-40：清框失败时留下的「桥接自己敲进去的残字」，按 chat_id 记着，
+        # 下次发送可识别并尝试清掉，避免会话永久卡在 input_not_empty
+        self._own_residue: dict[str, str] = {}
 
     # ---- 账号 / 窗口 ----
     def account(self) -> Account:
@@ -103,15 +130,37 @@ class UiaDriver:
         handles = find_main_windows()
         if not handles:
             raise UiaDriverNotReady("没找到微信主窗口（微信没开？）")
+        hwnd = int(handles[0])
+        if self._hwnd and hwnd != self._hwnd:
+            # C-37：微信重启/重开换了句柄。旧 UIA、GUI 都绑在死窗口上，
+            # 不清掉的话后续发送会一直「看起来活着」但 chat_input_not_found。
+            log.info(
+                "wechat main window changed: hwnd %s -> %s（清掉 UIA/GUI/名称缓存）",
+                self._hwnd,
+                hwnd,
+            )
+            self._uia = None
+            self._gui = None
+            self._name_cache.clear()
+            self._own_residue.clear()
         # 记住找到的句柄：附件收尾要用它判断该最小化哪个窗口。以前只 return
         # 不落 self._hwnd，导致首次发图时 cleanup 拿到 hwnd=0、微信无法收尾。
-        self._hwnd = int(handles[0])
+        self._hwnd = hwnd
         log.info("wechat main window: hwnd=%s title=%r", self._hwnd, window_title(self._hwnd))
         return self._hwnd
 
     def _ensure_uia(self):
         if self._uia is not None:
-            return self._uia
+            # 真机 UIA 一定会挂 _win；纯单测的假 UIA 没有，直接信任缓存。
+            win = getattr(self._uia, "_win", None)
+            if win is None or (self._hwnd and window_alive(self._hwnd)):
+                return self._uia
+            # C-37：缓存的 UIA 绑的窗口已经没了（微信重启），重建
+            log.info("uia 缓存窗口已失效（hwnd=%s），重建", self._hwnd)
+            self._hwnd = 0
+            self._uia = None
+            self._gui = None
+            self._name_cache.clear()
         try:
             from wechatauto.uia_driver import WeChatUIA
         except ImportError as exc:  # noqa: BLE001
@@ -188,7 +237,10 @@ class UiaDriver:
         """
         cached = self._name_cache.get(chat_id)
         if cached:
-            return cached
+            cached_name, cached_at = cached
+            if time.time() - cached_at < self.NAME_CACHE_TTL_S:
+                return cached_name
+            self._name_cache.pop(chat_id, None)
         name = ""
         try:
             for chat in self.sessions():
@@ -203,7 +255,7 @@ class UiaDriver:
                 name = fallback
         if not name or name == chat_id:
             return None
-        self._name_cache[chat_id] = name
+        self._name_cache[chat_id] = (name, time.time())
         return name
 
     def _nickname(self, chat_id: str) -> str:
@@ -217,12 +269,42 @@ class UiaDriver:
 
     @staticmethod
     def _current_title(uia) -> str:
-        """当前打开的会话标题；读不到返回空串（不拦）。"""
+        """当前打开的会话标题；读不到返回空串（由调用方决定怎么处理）。"""
         try:
             return str(uia.current_chat() or "").strip()
         except Exception as exc:  # noqa: BLE001
             log.debug("current_chat 读不到: %r", exc)
             return ""
+
+    def _chat_guard(self, uia, name: str, chat_id: str, prefix: str = "wrong_chat") -> str | None:
+        """切会话/点聚焦后的强守卫（C-36）：标题必须读得到且是目标才许打字。
+
+        以前是 ``if current and not _same_chat(...)``：`current_chat()` 偶发
+        返回 None 或抛异常时标题为空，守卫被直接绕过，字会打进当时显示的
+        任意会话（12-13 已发生过的 P0）。宁可不发，也不能串台。
+        返回 None=通过；否则返回拒绝原因。
+        """
+        current = self._current_title(uia)
+        for _ in range(2):
+            if current:
+                break
+            time.sleep(0.15)
+            current = self._current_title(uia)
+        if not current:
+            log.warning(
+                "send 拒绝：会话标题读不到（%s）期望=%r chat=%s", prefix, name, chat_id
+            )
+            return f"{prefix}:unreadable"
+        if not _same_chat(current, name):
+            log.warning(
+                "send 拒绝：会话不对（%s）期望=%r 当前=%r chat=%s",
+                prefix,
+                name,
+                current,
+                chat_id,
+            )
+            return f"{prefix}:{current}"
+        return None
 
     def _open_chat_with_retry(self, uia, name: str) -> bool:
         for attempt in range(1, self.OPEN_CHAT_RETRIES + 1):
@@ -236,6 +318,7 @@ class UiaDriver:
         log.warning("open_chat 全部失败 name=%r（%d 次）", name, self.OPEN_CHAT_RETRIES)
         return False
 
+    @_serialized
     def send_text(self, chat_id: str, text: str, *, quote: str | None = None) -> SendResult:
         if not text:
             return SendResult(ok=False, state="failed", reason="empty_text")
@@ -268,15 +351,20 @@ class UiaDriver:
         else:
             reopened = True
             if not self._open_chat_with_retry(uia, name):
-                return SendResult(ok=False, state="failed", reason=f"open_chat_failed:{name}")
+                # C-41：联系人改备注/群改名后缓存还是旧名。清掉该会话的缓存
+                # 重新解析一次；只有真的拿到不同名字才值得再搜一次。
+                self._name_cache.pop(chat_id, None)
+                fresh = self._chat_name(chat_id)
+                if fresh and fresh != name and self._open_chat_with_retry(uia, fresh):
+                    log.info("open_chat 用新会话名重试成功 chat=%s %r -> %r", chat_id, name, fresh)
+                    name = fresh
+                else:
+                    return SendResult(ok=False, state="failed", reason=f"open_chat_failed:{name}")
             time.sleep(0.3)
-            # 会话闸：切过去之后确认当前会话就是目标（拿不到标题就跳过，不改 vendor）
-            current = self._current_title(uia)
-            if current and not _same_chat(current, name):
-                log.warning(
-                    "send 拒绝：wrong_chat 期望=%r 当前=%r chat=%s", name, current, chat_id
-                )
-                return SendResult(ok=False, state="failed", reason=f"wrong_chat:{current}")
+            # 会话闸（C-36 强化）：切过去后标题必须读得到且是目标；读不到/不对都拒绝
+            guard_reason = self._chat_guard(uia, name, chat_id, "wrong_chat")
+            if guard_reason:
+                return SendResult(ok=False, state="failed", reason=guard_reason)
 
         box = uia._chat_input()
         if box is None:
@@ -341,18 +429,15 @@ class UiaDriver:
                         )
                         focused_by_click = False
                     else:
-                        current = self._current_title(uia)
-                        if current and not _same_chat(current, name):
-                            log.warning(
-                                "send 拒绝：后台点击聚焦后会话变了 期望=%r 当前=%r chat=%s",
-                                name,
-                                current,
-                                chat_id,
-                            )
+                        # C-36：点完聚焦同样要求标题读得到且是目标（以前读不到就放行）
+                        guard_reason = self._chat_guard(
+                            uia, name, chat_id, "wrong_chat_after_focus"
+                        )
+                        if guard_reason:
                             return SendResult(
                                 ok=False,
                                 state="failed",
-                                reason=f"wrong_chat_after_focus:{current}",
+                                reason=guard_reason,
                             )
                         try:
                             _read_box_strict(box)
@@ -404,7 +489,27 @@ class UiaDriver:
 
         before = _read_box(box)
         if before.strip():
-            return SendResult(ok=False, state="draft_dirty", reason="input_not_empty")
+            own = self._own_residue.get(chat_id)
+            if own and _looks_like_own_residue(own, before):
+                # C-40：输入框里是上一次桥接自己没清干净的残字（不是主人的草稿）。
+                # 只有确认是自己的才尝试清掉；清不掉就继续拒绝，绝不动主人的草稿。
+                if _box_has_keyboard_focus(box):
+                    cleared_own = _clear_box_with_backspace(self._hwnd, box, own, before)
+                    if cleared_own:
+                        log.info("send 清掉上次桥接残留的字 chat=%s", chat_id)
+                        self._own_residue.pop(chat_id, None)
+                        before = _read_box(box)
+                if before.strip():
+                    log.warning(
+                        "send 拒绝：input_not_empty（自己残留清不掉）chat=%s 残字=%r",
+                        chat_id,
+                        before[:40],
+                    )
+                    return SendResult(ok=False, state="draft_dirty", reason="input_not_empty")
+            else:
+                return SendResult(ok=False, state="draft_dirty", reason="input_not_empty")
+        else:
+            self._own_residue.pop(chat_id, None)
 
         import win32api  # 延迟导入
 
@@ -451,6 +556,17 @@ class UiaDriver:
                 _write_box(box, "")
             time.sleep(0.2)
             if attempt >= self.TYPE_RETRIES:
+                # C-40：记下我们没清干净、留在输入框里的残字，下次发送可识别并清掉
+                leftover = _read_box(box).strip()
+                if leftover:
+                    self._own_residue[chat_id] = leftover
+                    log.warning(
+                        "send 留下自己敲的残字，已记录待下次清理 chat=%s 残字=%r",
+                        chat_id,
+                        leftover[:40],
+                    )
+                else:
+                    self._own_residue.pop(chat_id, None)
                 return SendResult(ok=False, state="draft_dirty", reason="content_mismatch")
 
         win32api.PostMessage(self._hwnd, WM_KEYDOWN, VK_RETURN, _SCAN_ENTER)
@@ -463,6 +579,7 @@ class UiaDriver:
             return SendResult(ok=False, state="unconfirmed", reason="composer_not_cleared")
         return SendResult(ok=True, state="submitted")
 
+    @_serialized
     def send_attachment(
         self, chat_id: str, path: Path, kind: AttachmentKind
     ) -> SendResult:
@@ -630,11 +747,13 @@ class UiaDriver:
         )
         return result
 
+    @_serialized
     def read_composer(self, chat_id: str) -> str:
         uia = self._ensure_uia()
         box = uia._chat_input()
         return _read_box(box) if box is not None else ""
 
+    @_serialized
     def clear_composer(self, chat_id: str) -> None:
         uia = self._ensure_uia()
         box = uia._chat_input()
@@ -766,6 +885,14 @@ def _same_chat(current: str, target: str) -> bool:
     if not a or not b:
         return True  # 拿不到名称就不拦
     return a in b or b in a
+
+
+def _looks_like_own_residue(recorded: str, current: str) -> bool:
+    """输入框现内容是不是桥接上次自己留下的残字（C-40）。"""
+    r = re.sub(r"\s+", "", recorded or "")
+    c = re.sub(r"\s+", "", current or "")
+    # 只认「一模一样」：残字是短前缀时，用包含判断会把主人自己写的草稿误清理
+    return bool(r) and r == c
 
 
 def _composer_text_matches(expected: str, typed: str) -> bool:

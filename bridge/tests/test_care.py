@@ -44,15 +44,31 @@ def test_sends_and_records(tmp_path):
         CareDecision(chat_id="wxid_x", name="02", kind="private"), "下午好"
     )
     ob = FakeOutbox()
-    assert care_tick(tr, ob, st, now=1797317000) == "sent"
+    assert care_tick(tr, ob, st, now=1797317000) == "queued"
     assert len(ob.items) == 1
     reply = ob.items[0]
     assert isinstance(reply, OutboundReply)
     assert reply.chat_id == "wxid_x"
     assert reply.bubbles == ("下午好",)
+    # C-39：入队时还没记账，发送结果回调成功后才记
+    assert tr.sent == []
+    assert not st.exists()
+    assert reply.on_result is not None
+    reply.on_result(True, "")
     assert tr.sent == [("wxid_x", "02", "下午好", "private")]
     saved = json.loads(st.read_text(encoding="utf-8"))
     assert saved["count"] == 1
+
+
+def test_failed_send_does_not_consume_quota(tmp_path):
+    """C-39：发送失败时不回执 relay、不写 care-state，下次还能再搭话。"""
+    st = tmp_path / "care-state.json"
+    tr = FakeTransport(CareDecision(chat_id="wxid_x", name="02", kind="private"))
+    ob = FakeOutbox()
+    care_tick(tr, ob, st, now=1797317000)
+    ob.items[0].on_result(False, "draft_dirty")
+    assert tr.sent == []
+    assert not st.exists()
 
 
 def test_sent_today_is_passed_back(tmp_path):
@@ -60,6 +76,7 @@ def test_sent_today_is_passed_back(tmp_path):
     tr = FakeTransport(CareDecision(chat_id="wxid_x"))
     ob = FakeOutbox()
     care_tick(tr, ob, st, now=1797317000)
+    ob.items[0].on_result(True, "")  # C-39：成功后才记账
     care_tick(tr, ob, st, now=1797317001)
     assert tr.due_args[-1][1] == 1  # 同一天第二次：sentToday=1
 

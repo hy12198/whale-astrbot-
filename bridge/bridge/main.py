@@ -156,24 +156,41 @@ def care_tick(
     text = transport.care_generate(decision.chat_id)
     if not text:
         return "no_text"
-    outbox.enqueue(OutboundReply(chat_id=decision.chat_id, bubbles=(text,)))
-    try:
-        transport.care_sent(decision.chat_id, decision.name, text, decision.kind)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("care 记账失败: %r", exc)
-    try:
-        state_file.parent.mkdir(parents=True, exist_ok=True)
-        state_file.write_text(
-            _json.dumps(
-                {"lastTs": now, "day": today, "count": sent + 1},
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-    except OSError as exc:
-        log.warning("care 状态保存失败: %r", exc)
-    log.info("主动搭话 → %s：%s", decision.name or decision.chat_id, text[:40])
-    return "sent"
+
+    def _record_sent(ok: bool, error: str) -> None:
+        """C-39：只有 outbox 确认发送成功后才回执 relay 并落盘状态。
+
+        以前在 enqueue 后立刻 care_sent + 写 care-state.json：发送失败
+        （draft_dirty/chat_not_found/unconfirmed）时主人没收到，但 relay 和
+        本地都记成已搭话，当天的次数也被消耗掉。
+        """
+        if not ok:
+            log.warning(
+                "主动搭话发送失败，不记账 chat=%s err=%s", decision.chat_id, error
+            )
+            return
+        try:
+            transport.care_sent(decision.chat_id, decision.name, text, decision.kind)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("care 记账失败: %r", exc)
+        try:
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            state_file.write_text(
+                _json.dumps(
+                    {"lastTs": now, "day": today, "count": sent + 1},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            log.warning("care 状态保存失败: %r", exc)
+        log.info("主动搭话已发送 → %s：%s", decision.name or decision.chat_id, text[:40])
+
+    outbox.enqueue(
+        OutboundReply(chat_id=decision.chat_id, bubbles=(text,), on_result=_record_sent)
+    )
+    log.info("主动搭话入队 → %s：%s", decision.name or decision.chat_id, text[:40])
+    return "queued"
 
 
 def reminder_tick(transport, outbox) -> int:

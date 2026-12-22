@@ -183,6 +183,34 @@ def test_new_message_does_not_change_a_retry_batch_message_id(tmp_path):
     assert [m.text for m in transport.delivered] == ["第一句", "第二句"]
 
 
+def test_message_arriving_while_frozen_is_not_lost_to_stale(tmp_path):
+    """C-35：冻结重试期间来的新消息，恢复后超过 stale_after_s 也要能送达。"""
+    clock = FakeClock(start=1000.0)
+    driver = _driver_with_chat()
+    transport = _FailOnceTransport()
+    inbox = _inbox(tmp_path, driver, transport, clock)
+
+    driver.add_message(_msg("m1", 1, "第一句", at=999.0))
+    asyncio.run(inbox.run_once())
+    clock.advance(3.1)
+    assert asyncio.run(inbox.run_once()) == 0  # 第一次投递失败，m1 批次冻结
+
+    # 冻结期间主人又发了一条
+    driver.add_message(_msg("m2", 2, "第二句", at=clock.now() - 0.1))
+    assert asyncio.run(inbox.run_once()) == 1  # 只重试 m1，m2 被跳过但记入 deferred
+    assert [m.id for m in transport.delivered] == ["m1"]
+    assert "m2" in inbox._deferred_ids
+    assert "m2" not in inbox._retry_ids  # 不是失败批，恢复后仍要走安静期
+
+    # 很久以后（m2 早已超过 stale_after_s=120）才轮到它：deferred 放行，不静默丢
+    clock.advance(300.0)
+    assert asyncio.run(inbox.run_once()) == 0  # 进 pending，等安静期
+    clock.advance(3.1)
+    assert asyncio.run(inbox.run_once()) == 1
+    assert [m.id for m in transport.delivered] == ["m1", "m2"]
+    assert "m2" not in inbox._deferred_ids
+
+
 def test_retry_batch_stays_isolated_after_restart(tmp_path):
     clock = FakeClock(start=1000.0)
     driver = _driver_with_chat()

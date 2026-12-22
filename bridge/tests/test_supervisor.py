@@ -9,7 +9,6 @@ from bridge.config import SupervisorConfig
 from bridge.database.watermark import Watermark
 from bridge.drivers.base import Account
 from bridge.drivers.fake import FakeDriver
-from bridge.models import Message, MessageKind
 from bridge.runtime.health import read_heartbeat, write_heartbeat
 from bridge.runtime.supervisor import Supervisor
 from bridge.transport.base import HealthStatus
@@ -30,13 +29,6 @@ class FlakyWindowDriver(FakeDriver):
         return 1
 
 
-def _msg(at: float, seq: int = 1) -> Message:
-    return Message(
-        id="m", chat_id="c1", sender_id="u", kind=MessageKind.TEXT,
-        text="x", created_at=at, seq=seq,
-    )
-
-
 class TestSupervisor:
     def test_relocate_on_dead_window(self):
         clock = FakeClock(start=1000.0)
@@ -48,27 +40,21 @@ class TestSupervisor:
         assert driver.relocated == 1
         assert r.window_alive is True
 
-    def test_stale_recovery(self):
+    def test_tick_never_resets_watermark(self):
+        """C-38：假活检测已删除。tick 只做窗口定位/心跳，绝不动水位。
+
+        旧实现在这里会 reset('c1')；在同步轮询架构下那会让 Inbox 的
+        「since == 0 → 跳到最新」分支把未处理消息跳过，所以整条路径被删。
+        """
         clock = FakeClock(start=1000.0)
         driver = FlakyWindowDriver(Account(wxid="me", name="me"))
         wm = Watermark(Path("y.json"))
         wm.set("c1", 5)
         sup = Supervisor(driver, wm, SupervisorConfig(stall_threshold_s=180), clock)
-        sup.note_dispatch()  # 1000.0
-        clock.advance(200)  # 1200.0，超过 180 秒
-        r = sup.tick(latest_message=_msg(at=1100.0))
-        assert r.stale_recovered is True
-        assert wm.get("c1") == 0
-
-    def test_no_stale_when_recent(self):
-        clock = FakeClock(start=1000.0)
-        driver = FlakyWindowDriver(Account(wxid="me", name="me"))
-        wm = Watermark(Path("z.json"))
-        sup = Supervisor(driver, wm, SupervisorConfig(stall_threshold_s=180), clock)
-        sup.note_dispatch()  # 1000.0
-        clock.advance(30)
-        r = sup.tick(latest_message=_msg(at=1010.0))
-        assert r.stale_recovered is False
+        clock.advance(200)
+        r = sup.tick()
+        assert r.window_alive is True
+        assert wm.get("c1") == 5
 
     def test_heartbeat_throttled(self):
         clock = FakeClock(start=1000.0)
