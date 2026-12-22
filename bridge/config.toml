@@ -21,6 +21,8 @@ max_retries = 2
 [inbox]
 poll_interval_s = 1.0
 merge_window_ms = 1500
+# C-28: 同会话连发按 R4 的 15 秒口径等安静期，连发/表情包合成一轮
+debounce_ms = 15000
 stale_after_s = 120
 
 [supervisor]

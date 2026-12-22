@@ -82,3 +82,32 @@ def test_retry_ids_survive_restart(tmp_path):
     inbox2 = _inbox(tmp_path, driver, second, clock, retry)
     assert asyncio.run(inbox2.run_once()) == 1
     assert inbox2._watermark.get("c1") == 7
+
+
+class RecordingFlakyTransport(FakeTransport):
+    def __init__(self, fail_times=1):
+        super().__init__()
+        self.fail_times = fail_times
+        self.calls = 0
+        self.ids = []
+
+    async def deliver(self, message):
+        self.calls += 1
+        self.ids.append(message.id)
+        if self.calls <= self.fail_times:
+            raise RuntimeError("relay read timeout")
+        return await super().deliver(message)
+
+
+def test_retry_resends_same_message_id(tmp_path):
+    """C-26：超时重投必须带同一个 message_id，relay 才能认出是同一轮。"""
+    clock = FakeClock(start=1000.0)
+    driver = FakeDriver(Account(wxid="me", name="me"))
+    driver.add_chat(Chat(id="c1", name="c1"))
+    driver.add_message(_msg("m3", 8))
+    transport = RecordingFlakyTransport(fail_times=1)
+    inbox = _inbox(tmp_path, driver, transport, clock, Path(tmp_path) / "retry.json")
+    assert asyncio.run(inbox.run_once()) == 0
+    clock.advance(200)
+    assert asyncio.run(inbox.run_once()) == 1
+    assert transport.ids == ["m3", "m3"]

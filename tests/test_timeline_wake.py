@@ -230,11 +230,23 @@ class TimelineCompressionTest(T1Base):
         self.assertIn("10:00–12:00 系统停过，这段时间是空的", out)
         self.assertIn("12:00 你醒着", out)
         self.assertIn("22:00 你睁过一下眼", out)
+        # C-29：自述要按时间线逐条说，记了的不能漏
+        self.assertIn("按上面记的逐条说", out)
+        self.assertIn("记了的不能漏", out)
         self.assertLessEqual(len(out), timeline.DAY_MAX_CHARS)
         out2 = timeline.compress_day_for_chat(
             now_ms=_ts(23, 30), since_ms=_ts(22, 0)
         )
         self.assertIn("你刚不在的 1 小时 30 分", out2)
+
+    def test_care_entry_is_recorded_and_rendered(self):
+        """C-29：主动搭话也要进时间线，她自述时才不会漏掉 20:00 的 care。"""
+        timeline.append_entry(_ts(19, 58), "深醒", "系统叫醒｜读 12 行时间线")
+        timeline.append_entry(_ts(20, 0), "搭话", "主动发了一条消息")
+        out = timeline.compress_day_for_chat(now_ms=_ts(20, 30))
+        self.assertIn("19:58 你醒着", out)
+        self.assertIn("20:00 你主动找主人 · 主动发了一条消息", out)
+        self.assertEqual(len(timeline.parse_day("2026-12-15")), 2)
 
     def test_blank_gap_is_explicit(self):
         """验收 3：11:00 到 14:00 没记录 → 明确写这段是空的。"""

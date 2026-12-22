@@ -20,6 +20,21 @@
 - 不放进 `docs\` 根目录，也不放进插件目录。
 - 写完在 `docs\工作计划.md` 的「5 · 文档地图」里加一行指针。
 
+## 验收探针
+
+- 凡是要问她一句话的验收，默认走 `.\venv\Scripts\python.exe scripts\ask_her.py "……"`（独立 session，不经过微信；跑完自动删这几次问话的记忆）。
+- 只有真机验证发送路径时才走真实微信；一条就够，别在真实聊天里留「XXX测试」这类探针句（C-29）。
+
+## 上下文换窗（dsh-smart-compact）
+
+- 本机 smart-compact 接管压缩槽：到线（0.3×窗口 ≈ 31.5 万 tok）自动无损换窗，不做 LLM 摘要；旧内容用 `ctx_history` 回查。
+- 它自带的简报 / 25·50·75% / grace 提醒在 DSH 0.2.x 注入失效（只写日志，C-31）——所以**靠自己执行**：
+  - 每个任务收尾、每有结论、以及换窗前，写 `ctx_notes`（目标、已定决策、下一步、细节在哪）。
+  - 新窗口开工前先 `ctx_notes list/read`；看到锚点带 ⚠️ STALE 时先 `ctx_history` 核对，不要把旧笔记当现状。
+  - 长任务开始前、话题切换时，先写笔记再调 `new_context`（零模型调用换窗）。
+  - 长任务前看一眼 `get_context_remaining`。
+- 锚点的 `Task:` / `Last action:` 是机械推导（本会话取到了会话标题和工具输出首行），别当任务说明用。
+
 ## 代码与运行
 
 - 桥接（`D:\whale-bridge`）跑的是 `D:\whale-astrbot\python\python.exe`，**不是 venv**——装包别装错。

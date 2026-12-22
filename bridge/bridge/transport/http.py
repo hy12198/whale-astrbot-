@@ -70,6 +70,7 @@ class HttpRelay:
                 "text": message.text,
                 "chat_id": message.chat_id,
                 "user_id": message.sender_id,
+                "message_id": message.id,
                 "nickname": "",
                 "chat_type": "group" if message.chat_id.endswith("@chatroom") else "private",
             },

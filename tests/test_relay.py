@@ -6,8 +6,13 @@
 
 import importlib.util
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import requests
 
 RELAY = Path(r"D:\whale-astrbot\whale-relay.py")
 
@@ -80,6 +85,19 @@ class TestCareDue(unittest.TestCase):
         # 是否 due 取决于当前时间窗口，至少结构要对
         self.assertIn("due", due)
 
+    def test_blocked_after_fabrication_stops_retry_loop(self):
+        saved = dict(relay.CARE_STATE)
+        try:
+            relay.CARE_STATE["blockedUntil"] = relay.time.time() + 60
+            due = relay._care_due(0, 0)
+            self.assertFalse(due["due"])
+            self.assertEqual(due["reason"], "blocked_after_fabrication")
+            relay.CARE_STATE["blockedUntil"] = 0
+            self.assertIn("due", relay._care_due(0, 0))
+        finally:
+            relay.CARE_STATE.clear()
+            relay.CARE_STATE.update(saved)
+
 
 class TestStickerJobTTL(unittest.TestCase):
     """C-19：没被领的表情包任务不能一直堆在 gate 里。"""
@@ -147,6 +165,349 @@ class TestInboundDedupe(unittest.TestCase):
         self.assertFalse(relay._inbound_is_duplicate("wxid_a", "你好", 1000.0))
         later = 1000.0 + relay.INBOUND_DEDUPE_TTL_S + 0.1
         self.assertFalse(relay._inbound_is_duplicate("wxid_a", "你好", later))
+
+
+class TestCarePromptAndGuard(unittest.TestCase):
+    """C-25：主动搭话只有首页标题，不能编「点进去看完」。"""
+
+    def test_share_prompt_says_titles_only_and_forbids_watching_claims(self):
+        prompt = relay._care_prompt(["恭喜 OpenAI，重回陆地神仙境！", "第二个标题"])
+        self.assertIn("恭喜 OpenAI", prompt)
+        self.assertIn("只是首页标题", prompt)
+        self.assertIn("没点进去", prompt)
+        self.assertIn("不许说", prompt)
+        self.assertIn("别像报菜名", prompt)
+
+    def test_plain_prompt_allows_only_actions_really_done(self):
+        prompt = relay._care_prompt([])
+        self.assertIn("只准说你这轮真做过的事", prompt)
+        self.assertIn("没点进去就不能说", prompt)
+        self.assertIn("只能聊标题本身", prompt)
+
+    def test_incident_sentence_is_flagged(self):
+        # 12-21 20:00 原话
+        self.assertTrue(relay._care_claims_watched("笑死，点进去又没耐心看完了"))
+        self.assertTrue(relay._care_claims_watched("我看了那个视频，讲的挺有意思"))
+        self.assertTrue(relay._care_claims_watched("那条视频我看过了"))
+
+    def test_honest_title_only_lines_are_not_flagged(self):
+        for line in (
+            "这个标题笑死，我没点进去，一条都没看",
+            "只看到标题，没看完",
+            "首页一条都没点，只看了标题",
+            "只把标题看完了，还没点进去",
+            "我看了首页标题，觉得挺有意思",
+            "B站我都没打开，更别说点进去了",
+            "标题看过了，还没点进去",
+        ):
+            self.assertFalse(relay._care_claims_watched(line), line)
+
+    def test_generate_care_rewrites_watch_claim_once(self):
+        prompts = []
+
+        def ask(prompt, session_id):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                return "笑死，点进去又没耐心看完了"
+            return "这标题挺好笑，我没点进去"
+
+        with mock.patch.object(relay, "log", lambda *_a, **_k: None):
+            text, error = relay._generate_care(ask, ["恭喜 OpenAI"], now=1)
+        self.assertEqual(error, "")
+        self.assertIn("没点进去", text)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("重写", prompts[1])
+
+    def test_generate_care_drops_when_still_claiming_watch(self):
+        prompts = []
+
+        def ask(prompt, session_id):
+            prompts.append(prompt)
+            return "我点进去看完这条视频了"
+
+        with mock.patch.object(relay, "log", lambda *_a, **_k: None):
+            text, error = relay._generate_care(ask, ["恭喜 OpenAI"], now=1)
+        self.assertEqual(text, "")
+        self.assertEqual(error, "fabricated_action")
+        self.assertEqual(len(prompts), 2)
+
+    def test_generate_care_keeps_honest_reply_without_retry(self):
+        prompts = []
+
+        def ask(prompt, session_id):
+            prompts.append(prompt)
+            return "这标题笑死，我没点进去"
+
+        with mock.patch.object(relay, "log", lambda *_a, **_k: None):
+            text, error = relay._generate_care(ask, ["恭喜 OpenAI"], now=1)
+        self.assertEqual(error, "")
+        self.assertIn("没点进去", text)
+        self.assertEqual(len(prompts), 1)
+
+
+class TestIdempotentReplies(unittest.TestCase):
+    """C-26：bridge→relay 超时重投，同一 message_id 只跑一轮、复用首答。"""
+
+    def setUp(self):
+        self._saved = (
+            relay.IDEM_FILE,
+            dict(relay._IDEM_DONE),
+            dict(relay._IDEM_INFLIGHT),
+            relay._IDEM_LOADED,
+            relay.log,
+            relay.ask_astrobot,
+            dict(relay._INBOUND_SEEN),
+        )
+        self._tmp = tempfile.TemporaryDirectory()
+        relay.IDEM_FILE = Path(self._tmp.name) / "replies.json"
+        relay._IDEM_DONE.clear()
+        relay._IDEM_INFLIGHT.clear()
+        relay._IDEM_LOADED = False
+        relay.log = lambda *_a, **_k: None
+        relay._INBOUND_SEEN.clear()
+
+    def tearDown(self):
+        (IDEM_FILE, done, inflight, loaded, log_fn, ask, seen) = self._saved
+        relay._IDEM_DONE.clear()
+        relay._IDEM_DONE.update(done)
+        relay._IDEM_INFLIGHT.clear()
+        relay._IDEM_INFLIGHT.update(inflight)
+        relay._IDEM_LOADED = loaded
+        relay.IDEM_FILE = IDEM_FILE
+        relay.log = log_fn
+        relay.ask_astrobot = ask
+        relay._INBOUND_SEEN.clear()
+        relay._INBOUND_SEEN.update(seen)
+        self._tmp.cleanup()
+
+    def test_same_key_runs_compute_once(self):
+        calls = []
+
+        def compute():
+            calls.append(1)
+            return {"ok": True, "action": "reply", "bubbles": ["first"]}
+
+        first = relay._idempotent_call("chat|m1", compute)
+        second = relay._idempotent_call("chat|m1", compute)
+        self.assertEqual(first, second)
+        self.assertEqual(calls, [1])
+
+    def test_concurrent_retry_waits_for_first_without_second_compute(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+        results = []
+
+        def compute():
+            calls.append(1)
+            started.set()
+            release.wait(timeout=5)
+            return {"ok": True, "action": "reply", "bubbles": ["first"]}
+
+        t1 = threading.Thread(
+            target=lambda: results.append(relay._idempotent_call("chat|m2", compute))
+        )
+        t1.start()
+        self.assertTrue(started.wait(timeout=2))
+        t2 = threading.Thread(
+            target=lambda: results.append(relay._idempotent_call("chat|m2", compute))
+        )
+        t2.start()
+        deadline = time.time() + 2
+        while len(relay._IDEM_INFLIGHT) < 1 and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(calls, [1])
+        release.set()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertEqual(calls, [1])
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0], results[1])
+
+    def test_text_reply_survives_restart_via_disk(self):
+        relay._idempotent_call(
+            "chat|m3", lambda: {"ok": True, "action": "reply", "bubbles": ["first"]}
+        )
+        # 模拟 relay 重启：内存清空，重新从 IDEM_FILE 读
+        relay._IDEM_DONE.clear()
+        relay._IDEM_LOADED = False
+        calls = []
+
+        def compute():
+            calls.append(1)
+            return {"ok": True, "action": "reply", "bubbles": ["second"]}
+
+        out = relay._idempotent_call("chat|m3", compute)
+        self.assertEqual(out["bubbles"], ["first"])
+        self.assertEqual(calls, [])
+
+    def test_real_http_timeout_retry_gets_first_answer(self):
+        """模拟 23:18 事故：客户端读超时后重投，第二次拿到第一轮回答，模型只跑一次。"""
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def fake_ask(text, username, session_id):
+            calls.append(text)
+            started.set()
+            release.wait(timeout=5)
+            return "第一份回答，内容比较长"
+
+        relay.ask_astrobot = fake_ask
+        body = {
+            "text": "同一句话",
+            "chat_id": "c1",
+            "user_id": "u1",
+            "message_id": "m1",
+            "chat_type": "private",
+        }
+        server = relay.ThreadingHTTPServer(("127.0.0.1", 0), relay.Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{port}/webhook/wechat"
+        first_errors = []
+        try:
+            with mock.patch.object(relay, "_inbound_is_duplicate", lambda *_a, **_k: False):
+                def first_call():
+                    try:
+                        requests.post(url, json=body, timeout=(2, 0.2))
+                    except Exception as exc:  # 读超时正是事故的触发条件
+                        first_errors.append(exc)
+
+                t1 = threading.Thread(target=first_call)
+                t1.start()
+                self.assertTrue(started.wait(timeout=3))
+                second = []
+
+                def second_call():
+                    second.append(requests.post(url, json=dict(body), timeout=5).json())
+
+                t2 = threading.Thread(target=second_call)
+                t2.start()
+                time.sleep(0.4)
+                release.set()
+                t1.join(timeout=5)
+                t2.join(timeout=5)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(len(first_errors), 1)
+        self.assertEqual(calls, ["同一句话"])
+        self.assertEqual(len(second), 1)
+        self.assertEqual(second[0]["bubbles"], ["第一份回答，内容比较长"])
+
+    def test_sticker_reply_not_written_to_disk(self):
+        relay._idempotent_call(
+            "chat|m4",
+            lambda: {
+                "ok": True,
+                "action": "reply",
+                "bubbles": ["hi"],
+                "sticker": {"id": "s1"},
+            },
+        )
+        self.assertNotIn("sticker", relay.IDEM_FILE.read_text(encoding="utf-8"))
+
+
+class _FakeWebhookHandler(relay.Handler):
+    def __init__(self, body):
+        self._test_body = body
+        self.sent = []
+
+    def _body(self):
+        return self._test_body
+
+    def _json(self, obj, status=200):
+        self.sent.append((status, obj))
+
+
+class TestWebhookIdempotency(unittest.TestCase):
+    def setUp(self):
+        self._saved = (
+            relay.IDEM_FILE,
+            dict(relay._IDEM_DONE),
+            dict(relay._IDEM_INFLIGHT),
+            relay._IDEM_LOADED,
+            relay.log,
+            relay.ask_astrobot,
+            dict(relay._INBOUND_SEEN),
+        )
+        self._tmp = tempfile.TemporaryDirectory()
+        relay.IDEM_FILE = Path(self._tmp.name) / "replies.json"
+        relay._IDEM_DONE.clear()
+        relay._IDEM_INFLIGHT.clear()
+        relay._IDEM_LOADED = False
+        relay.log = lambda *_a, **_k: None
+        relay._INBOUND_SEEN.clear()
+
+    def tearDown(self):
+        (IDEM_FILE, done, inflight, loaded, log_fn, ask, seen) = self._saved
+        relay._IDEM_DONE.clear()
+        relay._IDEM_DONE.update(done)
+        relay._IDEM_INFLIGHT.clear()
+        relay._IDEM_INFLIGHT.update(inflight)
+        relay._IDEM_LOADED = loaded
+        relay.IDEM_FILE = IDEM_FILE
+        relay.log = log_fn
+        relay.ask_astrobot = ask
+        relay._INBOUND_SEEN.clear()
+        relay._INBOUND_SEEN.update(seen)
+        self._tmp.cleanup()
+
+    def test_two_webhooks_with_same_message_id_call_model_once(self):
+        calls = []
+
+        def fake_ask(text, username, session_id):
+            calls.append(text)
+            return "第一份回答"
+
+        relay.ask_astrobot = fake_ask
+        body = {
+            "text": "同一句话",
+            "chat_id": "c1",
+            "user_id": "u1",
+            "message_id": "m1",
+            "chat_type": "private",
+        }
+        with mock.patch.object(relay, "_inbound_is_duplicate", lambda *_a, **_k: False):
+            h1 = _FakeWebhookHandler(body)
+            h1.webhook_wechat()
+            h2 = _FakeWebhookHandler(dict(body))
+            h2.webhook_wechat()
+        self.assertEqual(calls, ["同一句话"])
+        self.assertEqual(h1.sent[0][1], h2.sent[0][1])
+        self.assertEqual(h1.sent[0][1]["bubbles"], ["第一份回答"])
+
+
+class TestCareTimeline(unittest.TestCase):
+    """C-29：主动搭话发出后要写进「她的一天」时间线。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old = (relay.TIMELINE_DIR, dict(relay.CARE_STATE), relay.log)
+        relay.TIMELINE_DIR = Path(self._tmp.name) / "timeline"
+        relay.CARE_STATE.clear()
+        relay.CARE_STATE.update({"lastTs": 0, "day": "", "count": 0, "blockedUntil": 0.0})
+        relay.log = lambda *_a, **_k: None
+
+    def tearDown(self):
+        relay.TIMELINE_DIR, state, log_fn = self._old
+        relay.CARE_STATE.clear()
+        relay.CARE_STATE.update(state)
+        relay.log = log_fn
+        self._tmp.cleanup()
+
+    def test_care_sent_appends_timeline_line(self):
+        h = _FakeWebhookHandler({"chatId": "c", "name": "主人", "text": "hi"})
+        h.path = "/api/care/sent"
+        h.do_POST()
+        day = time.strftime("%Y-%m-%d")
+        path = relay.TIMELINE_DIR / f"{day}.md"
+        text = path.read_text(encoding="utf-8")
+        self.assertEqual(h.sent[0][0], 200)
+        self.assertTrue(text.startswith(f"# {day} 时间线"))
+        self.assertIn("搭话｜主动发了一条消息", text)
 
 
 if __name__ == "__main__":

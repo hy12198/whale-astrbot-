@@ -2,6 +2,7 @@
 
 红线（2026-12-15 主人拍板）：
   - 每 30 分钟一行，只记状态：时间 / 未读数 / 新标题（前 12 字）；
+  - 主动搭话也写一行 `搭话`（C-29，由 relay 的 /api/care/sent 调 append 同格式），只记事实；
   - **不存消息正文**，也不调模型（浅醒 0 token）；
   - 对话桥最多注入 300 字，最近的时间优先；
   - 时间线里超过 1 小时的空白必须显式写「系统停过，这段时间是空的」，
@@ -28,7 +29,7 @@ BLANK_GAP_MIN = 60        # 空白达到 1 小时 → 显式标空白（记到�
 TITLE_CHARS = 12          # B 站标题只留前 12 字
 DAY_MAX_CHARS = 1500      # 一整天时间线（含重复浅醒按时间合并）的上限
 
-_ENTRY_RE = re.compile(r"^-\s+(\d{1,2}):(\d{2})\s+(浅醒|深醒)｜(.*)$")
+_ENTRY_RE = re.compile(r"^-\s+(\d{1,2}):(\d{2})\s+(浅醒|深醒|搭话)｜(.*)$")
 
 
 def _day(now_ms: int) -> str:
@@ -181,7 +182,10 @@ def _duration_text(ms: int) -> str:
 
 
 def _render(e: dict) -> str:
-    label = "你睁过一下眼" if e.get("kind") == "浅醒" else "你醒着"
+    label = {
+        "浅醒": "你睁过一下眼",
+        "搭话": "你主动找主人",
+    }.get(e.get("kind"), "你醒着")
     summary = str(e.get("summary") or "").replace("｜", " · ")
     return f"· {e['hhmm']} {label} · {summary}"
 
@@ -235,7 +239,10 @@ def compress_for_chat(
     since = int(since_ms) if since_ms else (entries[0]["ts"] if entries else window_start)
     since = max(since, window_start)
     header = f"【你刚不在的 {_duration_text(now_ms - since)}】"
-    footer = "（这段时间你只有上面这些记录；如实说“没醒”或“醒过一下”，不要编“在等你”。）"
+    footer = (
+        "（这段时间你只有上面这些记录；如实说“没醒”或“醒过一下”，不要编“在等你”；"
+        "说到这段时间干了什么时逐条按上面说，记了的不能漏。）"
+    )
     budget = max_chars - len(header) - len(footer) - 2
     if budget <= 0:
         return (header + "\n" + footer)[:max_chars]
@@ -331,6 +338,7 @@ def compress_day_for_chat(
     )
     footer = (
         "（上面是今天的事实记录：醒没醒、未读几条以它为准；"
+        "说到自己今天做了什么、醒来过几次、有没有主动找过主人，按上面记的逐条说，记了的不能漏；"
         "感受和意义看日记，不要编没记录的时段。）"
     )
     budget = max_chars - len(header) - len(footer) - 2

@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -75,6 +76,122 @@ def _inbound_is_duplicate(chat_key: str, text: str, now: float | None = None) ->
         _INBOUND_SEEN[key] = now
         return prev is not None and now - prev <= INBOUND_DEDUPE_TTL_S
 
+
+# C-26（2026-12-22）：bridge→relay 读超时（180s）后会用同一条消息 id 重投。
+# 同一 chat+message_id 只能跑一轮模型：第一次处理完把结果留在这里，
+# 重投直接复用（正在跑就等它跑完）。笔记同时落盘，relay 重启后也能补。
+IDEM_TTL_S = 30 * 60
+IDEM_MAX = 200
+IDEM_WAIT_S = 35 * 60
+IDEM_FILE = Path(r"D:\whale-astrbot\state\relay-replies.json")
+_IDEM_LOCK = threading.Lock()
+_IDEM_DONE: "OrderedDict[str, dict]" = OrderedDict()
+_IDEM_INFLIGHT: dict[str, threading.Event] = {}
+_IDEM_LOADED = False
+
+
+class _StillProcessing(Exception):
+    """首轮还在跑且等太久；webhook 回 503 让桥接下次再取，不推进水位。"""
+
+
+def _idem_purge_locked(now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    stale = [
+        k
+        for k, entry in _IDEM_DONE.items()
+        if now - float(entry.get("at") or 0) > IDEM_TTL_S
+    ]
+    for k in stale:
+        _IDEM_DONE.pop(k, None)
+    while len(_IDEM_DONE) > IDEM_MAX:
+        _IDEM_DONE.popitem(last=False)
+
+
+def _idem_load_locked() -> None:
+    global _IDEM_LOADED
+    if _IDEM_LOADED:
+        return
+    _IDEM_LOADED = True
+    try:
+        raw = json.loads(IDEM_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    if isinstance(raw, dict):
+        for key, entry in raw.items():
+            if not isinstance(entry, dict):
+                continue
+            payload = entry.get("payload")
+            if not isinstance(payload, dict) or payload.get("sticker"):
+                # 表情包任务（PENDING）只活在内存里，不落盘，免得重启后指向空任务
+                continue
+            _IDEM_DONE[str(key)] = {
+                "payload": payload,
+                "at": float(entry.get("at") or 0),
+            }
+    _idem_purge_locked()
+
+
+def _idem_save_locked() -> None:
+    try:
+        IDEM_FILE.parent.mkdir(parents=True, exist_ok=True)
+        data = {
+            k: v
+            for k, v in _IDEM_DONE.items()
+            if not v.get("payload", {}).get("sticker")
+        }
+        tmp = IDEM_FILE.with_suffix(IDEM_FILE.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(IDEM_FILE)
+    except OSError as exc:
+        log(f"幂等缓存落盘失败: {exc}")
+
+
+def _idempotent_call(key: str, compute):
+    """同一 key 只跑一次 compute；重投等待并复用第一次的 payload。"""
+    with _IDEM_LOCK:
+        _idem_load_locked()
+        _idem_purge_locked()
+        entry = _IDEM_DONE.get(key)
+        if entry is not None:
+            log(f"重复投递复用首次回复：{key[:100]}")
+            return entry["payload"]
+        event = _IDEM_INFLIGHT.get(key)
+        owner = event is None
+        if owner:
+            event = threading.Event()
+            _IDEM_INFLIGHT[key] = event
+    if owner:
+        try:
+            payload = compute()
+        except BaseException:
+            with _IDEM_LOCK:
+                _IDEM_INFLIGHT.pop(key, None)
+            event.set()
+            raise
+        if not isinstance(payload, dict):
+            payload = {"ok": False, "error": "compute must return dict"}
+        with _IDEM_LOCK:
+            _IDEM_DONE[key] = {"payload": payload, "at": time.time()}
+            _IDEM_DONE.move_to_end(key)
+            _idem_purge_locked()
+            _idem_save_locked()
+            _IDEM_INFLIGHT.pop(key, None)
+        event.set()
+        return payload
+    event.wait(timeout=IDEM_WAIT_S)
+    with _IDEM_LOCK:
+        _idem_load_locked()
+        _idem_purge_locked()
+        entry = _IDEM_DONE.get(key)
+        if entry is not None:
+            log(f"重投等待到首次回复：{key[:100]}")
+            return entry["payload"]
+        if key in _IDEM_INFLIGHT:
+            raise _StillProcessing(key)
+    # 第一轮异常退出（没有缓存）：由这次重投自己来跑
+    return _idempotent_call(key, compute)
+
+
 OLD_CFG = r"D:\whale-girl\config.json"
 
 # 视觉：复用 AstrBot 里配好的多模态 provider（手机发图要她看得懂）
@@ -116,7 +233,7 @@ def _vision_key() -> str:
     return _vision_resolve()[2]
 MASTER_WXID = "wxid_c5jpthmgpy6222"
 MASTER_NAME = "02"
-CARE_STATE = {"lastTs": 0, "day": "", "count": 0}
+CARE_STATE = {"lastTs": 0, "day": "", "count": 0, "blockedUntil": 0.0}
 PENDING_SHARE: dict = {}
 
 # 提醒存储：桥接的 reminder_watch 会轮询 /api/reminders/due，到点发微信
@@ -388,6 +505,9 @@ def _in_windows(minutes: int, windows: list[tuple[int, int]]) -> bool:
 
 
 def _care_due(last_ms: int, sent_today: int) -> dict:
+    if float(CARE_STATE.get("blockedUntil") or 0) > time.time():
+        # 上一轮生成全是编造动作、已被丢弃；别让桥接每分钟重试烧模型。
+        return {"due": False, "reason": "blocked_after_fabrication"}
     care = _care_cfg()
     if not care.get("enabled", True):
         return {"due": False, "reason": "disabled"}
@@ -417,6 +537,94 @@ def _care_due(last_ms: int, sent_today: int) -> dict:
             "kind": "private",
         },
     }
+
+def _care_prompt(share_videos: list[str] | None = None) -> str:
+    """主动搭话 prompt（C-25）。
+
+    分到的素材只有首页标题，必须写明「没点进去」，否则模型会把标题
+    写成看过的内容（12-21 20:00 的「点进去又没耐心看完了」）。
+    """
+    if share_videos:
+        titles = "；".join(str(v)[:36] for v in share_videos[:4])
+        return (
+            "（这是你主动发起的对话，不是对方先说话。）你刚在 B 站首页看到这些标题"
+            f"（只是首页标题，你没点进去，也没看过正文、字幕或视频）：{titles}。"
+            "挑一个你最想聊的标题，用一两句自然的话分享给主人，带一点你自己的判断或吐槽。"
+            "只准聊标题本身：不许说「点进去」「看完」「看过」「看了视频/正文/字幕」这类没做过的动作；"
+            "别像报菜名，别解释你为什么发消息。"
+        )
+    return (
+        "（这是你主动发起的对话，不是对方先说话。）你现在没什么特别的事，"
+        "想找主人说句话。用一两句自然的话开头，别问「在吗」，别解释自己为什么发消息。"
+        "只准说你这轮真做过的事；B 站首页标题只是标题，"
+        "没点进去就不能说看完/看过/点进去了，只能聊标题本身。"
+    )
+
+
+# /api/care 是纯文字回合，从没给过视频正文；出现这些「完成态」就是把标题当看过了。
+_CARE_WATCHED_RE = re.compile(
+    r"点进去"
+    r"|点开[^，。！？\s]{0,4}(?:看|视频|正文|字幕)"
+    r"|看完"
+    r"|看过(?:了)?(?:那个|这条|那条|这个)?(?:视频|正文|字幕|内容|简介|评论|画面)"
+    r"|看了[^，。！？；\n]{0,8}(?:视频|字幕|正文|简介|评论|画面|内容)"
+    r"|(?:视频|字幕|正文|简介|内容)[^，。！？；\n]{0,6}(?:看|读)(?:了|过|完)"
+)
+_CARE_NEGATED_BEFORE_RE = re.compile(
+    r"(?:没|没有|未|还没|并未|没来得及|不打算|不准备|不去|更别说|更别提)\s*$"
+)
+_CARE_NEGATED_INSIDE_RE = re.compile(
+    r"(?:没|没有|未|还没|并未|没来得及|不打算|不准备|不去)\s*(?:看|点|读)"
+)
+
+
+def _care_claims_watched(text: str) -> bool:
+    """主动搭话是否声称看过/点进去。否定说法（没点进去/没看完）不算。"""
+    raw = str(text or "")
+    for m in _CARE_WATCHED_RE.finditer(raw):
+        before = raw[max(0, m.start() - 6):m.start()]
+        if _CARE_NEGATED_BEFORE_RE.search(before):
+            continue
+        if _CARE_NEGATED_INSIDE_RE.search(m.group(0)):
+            continue
+        seg = m.group(0)
+        after = raw[m.end():m.end() + 6]
+        before8 = raw[max(0, m.start() - 8):m.start()]
+        # 「只看完了标题/标题看完了/看完首页」是实话，别误拦
+        if seg.startswith("看完") and (
+            re.match(r"\s*了?\s*(?:标题|题目|题|名字|首页|列表)", after)
+            or re.search(r"(?:标题|题目|名字|首页|列表)[^，。！？\n]{0,4}$", before8)
+        ):
+            continue
+        return True
+    return False
+
+
+def _generate_care(ask, share_videos: list[str] | None = None, now: float | None = None) -> tuple[str, str]:
+    """生成主动搭话：编造「看过」就重写一次，仍编就丢弃（返回 error）。
+
+    ask(prompt, session_id) -> text，便于单测注入假模型。
+    """
+    now = time.time() if now is None else now
+    prompt = _care_prompt(share_videos)
+    text = STICKER_STRIP.sub("", ask(prompt, f"care:{int(now)}") or "").strip()
+    if not _care_claims_watched(text):
+        return text, ""
+    log(f"主动搭话写了没做过的动作，重写一次：{text[:80]}")
+    retry_prompt = (
+        "你上一版把「只看到标题」写成了「点进去/看完」。重写下面这段开场白："
+        "只能聊标题本身，必须明确你没点进去、没看过视频或正文，"
+        "不许出现点进去/看完/看过/看了视频这类说法；也别解释你在改稿。\n"
+        + prompt
+    )
+    text = STICKER_STRIP.sub(
+        "", ask(retry_prompt, f"care-r:{int(now)}") or ""
+    ).strip()
+    if _care_claims_watched(text):
+        log(f"主动搭话两次都在编动作，丢弃不发：{text[:80]}")
+        return "", "fabricated_action"
+    return text, ""
+
 
 with open(KEY_FILE, encoding="utf-8") as f:
     API_KEY = f.read().strip()
@@ -450,6 +658,31 @@ def log(msg: str) -> None:
             f.write(line + "\n")
     except OSError:
         pass
+
+
+TIMELINE_DIR = Path(r"D:\DeepSeekHarness\memory\timeline")
+
+
+def _append_timeline(kind: str, summary: str, now: float | None = None) -> bool:
+    """C-29：主动搭话也写进「她的一天」时间线，自述时才不会漏。
+
+    只记事实（什么时间、搭过话），不记消息正文；行格式与
+    whale_alive.timeline.append_entry 一致（`- HH:MM 搭话｜...`）。
+    """
+    try:
+        now = time.time() if now is None else now
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        path = TIMELINE_DIR / f"{day}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_text(f"# {day} 时间线\n\n", encoding="utf-8")
+        stamp = time.strftime("%H:%M", time.localtime(now))
+        text = " ".join(str(summary or "").split()) or kind
+        with path.open("a", encoding="utf-8") as f:
+            f.write(f"- {stamp} {kind}｜{text}\n")
+        return True
+    except OSError:
+        return False
 
 
 ALERT_FILE = Path(r"D:\whale-astrbot\ALERT.txt")
@@ -654,6 +887,51 @@ def plan_sticker(category: str, chat: str, chat_username: str) -> dict | None:
     }
 
 
+def _wechat_reply_payload(
+    text: str, chat_id: str, user_id: str, session_id: str
+) -> dict:
+    """跑一轮 AstrBot 并拼成桥接要的 payload（C-26：只算一次，重投走缓存）。"""
+    username = user_id or "wechat_unknown"
+    with _session_lock(session_id):  # 只锁同一会话，不再全局串行
+        try:
+            reply = ask_astrobot(text, username, session_id)
+        except Exception as exc:  # noqa: BLE001
+            log(f"转述失败: {exc}")
+            # 静默丢弃最伤：你只会看到「她不回」。宁可发一句系统提示，
+            # 让你知道是卡住了、可以再说一遍，而不是以为她不理你。
+            return {
+                "ok": True,
+                "action": "reply",
+                "reply": "（刚才卡了一下，你再说一遍？）",
+                "bubbles": ["（刚才卡了一下，你再说一遍？）"],
+                "reason": "relay_error",
+                "error": str(exc)[:200],
+            }
+
+    # 解析模型写的 [[sticker:分类]]，从正文里剥干净
+    match = STICKER_MARK.search(reply or "")
+    category = match.group(1).strip() if match else ""
+    reply = STICKER_STRIP.sub("", reply or "").strip()
+    sticker = plan_sticker(category, chat_id, user_id) if category else None
+
+    if not reply and not sticker:
+        return {"ok": True, "action": "ignore", "reason": "empty_reply"}
+
+    payload = {
+        "ok": True,
+        "action": "reply",
+        "reply": reply or "……",
+        "bubbles": [reply] if reply else [],
+        "mention": "",
+        "reason": "relayed",
+    }
+    if sticker:
+        payload["sticker"] = sticker
+        if not reply:
+            payload["stickerOnly"] = True
+    return payload
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "WhaleRelay/0.1"
 
@@ -812,24 +1090,19 @@ class Handler(BaseHTTPRequestHandler):
             chat = (parse_qs(urlparse(self.path).query).get("chat") or [""])[0]
             # 有分享素材就优先用它，否则走普通搭话
             share = PENDING_SHARE.get("videos") or []
-            if share:
-                titles = "；".join(str(v)[:36] for v in share[:4])
-                prompt = (
-                    "（这是你主动发起的对话，不是对方先说话。）你刚在 B 站刷到这些："
-                    f"{titles}。挑一个你最想说的，用一两句自然的话分享给主人，"
-                    "带一点你自己的判断或吐槽，别像报菜名，别解释你为什么发消息。"
-                )
-            else:
-                prompt = (
-                    "（这是你主动发起的对话，不是对方先说话。）你现在没什么特别的事，"
-                    "想找主人说句话。用一两句自然的话开头，别问「在吗」，别解释自己为什么发消息。"
-                )
             try:
-                text = ask_astrobot(prompt, MASTER_WXID, f"care:{int(time.time())}")
+                text, error = _generate_care(
+                    lambda p, sid: ask_astrobot(p, MASTER_WXID, sid),
+                    share,
+                    now=time.time(),
+                )
             except Exception as exc:  # noqa: BLE001
                 log(f"主动搭话生成失败: {exc}")
                 return self._json({"ok": False, "error": str(exc)[:200]})
-            text = STICKER_STRIP.sub("", text or "").strip()
+            if error:
+                if error == "fabricated_action":
+                    CARE_STATE["blockedUntil"] = time.time() + 30 * 60
+                return self._json({"ok": False, "error": error})
             if share:
                 PENDING_SHARE.pop("videos", None)
                 log(f"主动分享生成 {len(text)} 字（素材 {len(share)} 条）")
@@ -884,6 +1157,7 @@ class Handler(BaseHTTPRequestHandler):
                 CARE_STATE["count"] = 0
             CARE_STATE["lastTs"] = now
             CARE_STATE["count"] += 1
+            _append_timeline("搭话", "主动发了一条消息", now=now)
             log(f"主动搭话已发 → {body.get('name')}（今日第 {CARE_STATE['count']} 次）")
             return self._json({"ok": True})
         if path == "/api/reminders/ack":
@@ -977,48 +1251,21 @@ class Handler(BaseHTTPRequestHandler):
         # D1（2026-12-13）：带上 chat_id。以前只记 nickname/user_id，
         # 同一条消息被两个会话各推一次时（一个 02、一个 wxid）完全看不出是重复。
         log(f"收到 [{chat_type}] chat={chat_id or '-'} from={nickname or user_id} → {text[:80]}")
-        username = user_id or "wechat_unknown"
+        message_id = str(body.get("message_id") or "").strip()
         session_id = f"wechat:{chat_type}:{chat_id or user_id}"
+        compute = lambda: _wechat_reply_payload(text, chat_id, user_id, session_id)  # noqa: E731
 
-        with _session_lock(session_id):  # 只锁同一会话，不再全局串行
+        # C-26：桥接超时重投会带同一个 message_id。第一次的模型结果留下，
+        # 重投直接复用；不再跑第二轮，也不会把首答丢在断掉的连接上。
+        idem_key = f"{chat_key}|{message_id}" if chat_key and message_id else ""
+        if idem_key:
             try:
-                reply = ask_astrobot(text, username, session_id)
-            except Exception as exc:  # noqa: BLE001
-                log(f"转述失败: {exc}")
-                # 静默丢弃最伤：你只会看到「她不回」。宁可发一句系统提示，
-                # 让你知道是卡住了、可以再说一遍，而不是以为她不理你。
-                return self._json(
-                    {
-                        "ok": True,
-                        "action": "reply",
-                        "reply": "（刚才卡了一下，你再说一遍？）",
-                        "bubbles": ["（刚才卡了一下，你再说一遍？）"],
-                        "reason": "relay_error",
-                        "error": str(exc)[:200],
-                    }
-                )
-
-        # 解析模型写的 [[sticker:分类]]，从正文里剥干净
-        match = STICKER_MARK.search(reply or "")
-        category = match.group(1).strip() if match else ""
-        reply = STICKER_STRIP.sub("", reply or "").strip()
-        sticker = plan_sticker(category, chat_id, user_id) if category else None
-
-        if not reply and not sticker:
-            return self._json({"ok": True, "action": "ignore", "reason": "empty_reply"})
-
-        payload = {
-            "ok": True,
-            "action": "reply",
-            "reply": reply or "……",
-            "bubbles": [reply] if reply else [],
-            "mention": "",
-            "reason": "relayed",
-        }
-        if sticker:
-            payload["sticker"] = sticker
-            if not reply:
-                payload["stickerOnly"] = True
+                payload = _idempotent_call(idem_key, compute)
+            except _StillProcessing:
+                log(f"首轮仍在处理，让桥接稍后重试：{idem_key[:80]}")
+                return self._json({"ok": False, "error": "still_processing"}, 503)
+        else:
+            payload = compute()
         return self._json(payload)
 
 

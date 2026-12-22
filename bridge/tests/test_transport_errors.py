@@ -102,6 +102,15 @@ class TestDeliverErrors:
         assert out is not None
         assert out.bubbles == ("a", "b")
 
+    def test_deliver_sends_stable_message_id_for_retry(self):
+        """C-26：重投时 relay 要靠 message_id 幂等，桥接必须带稳定的消息 id。"""
+        sess = FakeSession(
+            lambda u, b: FakeResp(200, {"action": "reply", "bubbles": ["ok"]})
+        )
+        relay = HttpRelay(RelayConfig(), session=sess)
+        asyncio.run(relay.deliver(_msg()))
+        assert sess.calls[0][1]["message_id"] == "m1"
+
     def test_reply_fallback_to_single_text(self):
         relay = HttpRelay(
             RelayConfig(),

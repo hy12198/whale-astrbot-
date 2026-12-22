@@ -34,6 +34,9 @@ class InboxConfig:
     poll_interval_s: float = 0.5
     merge_window_ms: int = 1500
     stale_after_s: int = 120
+    # C-28：同会话连发时先等一小段安静期再调 relay，连发合成一轮。
+    # 0 = 关闭（旧行为）；生产 config.toml 已设为 15000（R4 的连发口径）。
+    debounce_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +98,7 @@ class Settings:
                 poll_interval_s=float(inbox.get("poll_interval_s", 0.5)),
                 merge_window_ms=int(inbox.get("merge_window_ms", 1500)),
                 stale_after_s=int(inbox.get("stale_after_s", 120)),
+                debounce_ms=int(inbox.get("debounce_ms", 0)),
             ),
             supervisor=SupervisorConfig(
                 heartbeat_s=float(sup.get("heartbeat_s", 20.0)),

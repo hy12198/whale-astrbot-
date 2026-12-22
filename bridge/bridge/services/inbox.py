@@ -100,6 +100,14 @@ class Inbox:
         self._retry_ids: set[str] = set()
         self._load_retry_ids()
         self.shadow_log: list[dict] = []
+        # C-28：还没到安静期的连发消息（按 chat 存），以及它们最后一次被看到的时间。
+        self._pending: dict[str, list[Message]] = {}
+        self._pending_ids: set[str] = set()
+        self._pending_at: dict[str, float] = {}
+        # 失败等重试的批次：期间新消息不能并进来，否则 C-26 的 message_id 变了会再跑一轮。
+        self._pending_frozen: dict[str, bool] = {}
+        if self._config.debounce_ms > 0:
+            log.info("C-28 连发去抖已启用 debounce_ms=%s", self._config.debounce_ms)
 
     # ---------- 分派失败后的重试保护 ----------
     def _load_retry_ids(self) -> None:
@@ -273,9 +281,81 @@ class Inbox:
             merged.append(msg)
         return merged
 
+    def _ack_batch(self, chat_id: str, batch: list[Message], seq: int) -> None:
+        """这批消息已完成（送达/确认不触发/shadow 记录）：记已见并推水位。"""
+        removed = False
+        for m in batch:
+            self._mark_seen(m)
+            if m.id in self._retry_ids:
+                self._retry_ids.discard(m.id)
+                removed = True
+        if removed:
+            self._save_retry_ids()
+        self._forget_pending(chat_id, batch)
+        self._watermark.set(chat_id, seq)
+
+    def _forget_pending(self, chat_id: str, batch: list[Message]) -> None:
+        for m in batch:
+            self._pending_ids.discard(m.id)
+        self._pending.pop(chat_id, None)
+        self._pending_at.pop(chat_id, None)
+        self._pending_frozen.pop(chat_id, None)
+
+    def _coalesce(self, msgs: list[Message]) -> Message | None:
+        """把同一轮连发并成一次交付。
+
+        C-28：表情包是「用户发了个表情」这个上下文，不单独触发一轮；
+        全是表情包时返回 None（只记已读，不回）。有文字/图片/语音时，
+        表情包并入同一条输入，避免「去睡觉 + 表情包」回两次。
+        """
+        ordered = sorted(msgs, key=lambda m: (m.created_at, m.seq))
+        if not ordered:
+            return None
+        if all(m.kind is MessageKind.EMOJI for m in ordered):
+            return None
+        pieces = self._merge(ordered)
+        if len(pieces) == 1 and pieces[0].kind is not MessageKind.EMOJI:
+            return pieces[0]
+        text = "\n".join(m.text for m in pieces if m.text.strip())
+        if not text:
+            return None
+        return Message(
+            id="|".join(m.id for m in ordered),
+            chat_id=ordered[0].chat_id,
+            sender_id=ordered[0].sender_id,
+            kind=MessageKind.TEXT,
+            text=text,
+            created_at=ordered[-1].created_at,
+            seq=max(m.seq for m in ordered),
+        )
+
+    def _enqueue_reply(self, msg: Message, reply: OutboundReply | None) -> None:
+        """把 relay 的回复交给 outbox；没回复也留一行分派完成日志。"""
+        if reply is None:
+            log.info("分派完成 chat=%s seq=%s → 无回复", msg.chat_id, msg.seq)
+            return
+        # 2026-12-13：这里以前只写日志，reply 直接扔掉——桥接 full 跑着、
+        # relay 也转述了，但没人发送，用户看到的就是「她不回」。
+        if self._outbox is not None:
+            if reply.sticker_id and reply.on_result is None:
+                reply = replace(reply, on_result=self._sticker_callback(reply))
+            self._outbox.enqueue(reply)
+        log.info(
+            "分派完成 chat=%s seq=%s → %d 条气泡",
+            msg.chat_id,
+            msg.seq,
+            len(reply.bubbles),
+        )
+
     # ---------- 主流程 ----------
     async def run_once(self) -> int:
         """扫一轮所有会话，返回成功分派的条数。"""
+        if self._config.debounce_ms > 0:
+            return await self._run_once_debounced()
+        return await self._run_once_immediate()
+
+    async def _run_once_immediate(self) -> int:
+        """debounce_ms=0 时的旧路径：同一轮扫到的消息立刻合并/分派。"""
         dispatched = 0
         for chat in self._driver.sessions():
             if not chat.id:
@@ -340,22 +420,108 @@ class Inbox:
                     self._save_retry_ids()
                 self._watermark.set(chat.id, msg.seq)
                 dispatched += 1
-                if reply is not None:
-                    # 2026-12-13：这里以前只写日志，reply 直接扔掉——桥接 full 跑着、
-                    # relay 也转述了，但没人发送，用户看到的就是「她不回」。
-                    if self._outbox is not None:
-                        if reply.sticker_id and reply.on_result is None:
-                            reply = replace(
-                                reply, on_result=self._sticker_callback(reply)
-                            )
-                        self._outbox.enqueue(reply)
+                self._enqueue_reply(msg, reply)
+        self._watermark.save()
+        return dispatched
+
+    async def _run_once_debounced(self) -> int:
+        dispatched = 0
+        for chat in self._driver.sessions():
+            if not chat.id:
+                continue
+            # 2026-12-13 线上 P0：机器人自己的会话（发给文件传输助手/自己）也在
+            # sessions 里，被当成"主人发来的"转给 relay，回复再拿自己的 wxid 去
+            # 微信搜索框里搜——搜不到，还把输入框占了。这里直接跳过。
+            if chat.id == self._self_wxid:
+                log.debug("跳过自己的会话 chat=%s", chat.id)
+                continue
+            if chat.id in SYSTEM_CHATS:
+                log.debug("跳过系统会话 chat=%s", chat.id)
+                continue
+            since = self._watermark.get(chat.id)
+            if since == 0 and self._skip_history:
+                # 首次启动：跳到最新，不重放历史（vendor 的 new_messages 从 since 起
+                # 只返回最老的一批，从 0 开始会先处理几周前的消息）
+                latest = self._driver.messages(chat.id, limit=1)
+                if latest:
+                    self._watermark.set(chat.id, latest[-1].seq)
                     log.info(
-                        "分派完成 chat=%s seq=%s → %d 条气泡",
-                        msg.chat_id,
-                        msg.seq,
-                        len(reply.bubbles),
+                        "首启跳到最新 chat=%s seq=%s（不重放历史）",
+                        chat.id,
+                        latest[-1].seq,
                     )
-                else:
-                    log.info("分派完成 chat=%s seq=%s → 无回复", msg.chat_id, msg.seq)
+                    continue
+            fresh = [m for m in self._driver.new_messages(chat.id, since) if self._accept(m)]
+            now = self._clock.now()
+            batch = self._pending.get(chat.id, [])
+            frozen = self._pending_frozen.get(chat.id, False)
+            if not batch and not frozen and fresh:
+                # 进程重启后 rediscover 上次失败的那批：只重试它们，别掺进新消息。
+                retry = [m for m in fresh if m.id in self._retry_ids]
+                if retry:
+                    batch = retry
+                    frozen = True
+                    self._pending[chat.id] = batch
+                    self._pending_ids.update(m.id for m in batch)
+                    self._pending_frozen[chat.id] = True
+                    # 重试不再等安静期（失败前已经等过了）
+                    self._pending_at[chat.id] = now - self._config.debounce_ms / 1000.0
+            added = False
+            for m in fresh:
+                # 失败的批次冻结重试：新消息等它送完再处理，别改掉 C-26 的 message_id。
+                if frozen or m.id in self._pending_ids:
+                    continue
+                batch.append(m)
+                self._pending_ids.add(m.id)
+                added = True
+            if added:
+                self._pending[chat.id] = batch
+                self._pending_at[chat.id] = now
+            if not batch:
+                continue
+            # 还没安静下来：等下一轮再看；期间新消息会续上这个窗口。
+            if (
+                self._config.debounce_ms > 0
+                and (now - self._pending_at.get(chat.id, now)) * 1000
+                < self._config.debounce_ms
+            ):
+                continue
+
+            enriched = [self._enrich(m) for m in batch]
+            msg = self._coalesce(enriched)
+            if msg is None:
+                # 只有表情包：当上下文留白，不启动模型，也不回。
+                self._ack_batch(chat.id, batch, max(m.seq for m in batch))
+                log.info("只收到表情包 chat=%s → 不触发", chat.id)
+                continue
+            # 2026-12-13：以前收消息全静默，出事只能靠水位反推。
+            log.info(
+                "收到 chat=%s seq=%s 合并后 %d 字（%d 条）",
+                chat.id,
+                msg.seq,
+                len(msg.text),
+                len(batch),
+            )
+            if self._rollout is not None and not should_handle(self._rollout, chat.id):
+                # shadow：只记录「本来会分派什么」，不调 relay
+                self.shadow_log.append(
+                    {"chat_id": chat.id, "seq": msg.seq, "text": msg.text[:120]}
+                )
+                log.info("shadow 跳过 chat=%s seq=%s", chat.id, msg.seq)
+                self._ack_batch(chat.id, batch, msg.seq)
+                continue
+            try:
+                reply: OutboundReply | None = await self._transport.deliver(msg)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("deliver failed chat=%s: %r", chat.id, exc)
+                # C-16：记下这些 id，下一轮即使超过 stale_after_s 也允许重读。
+                # C-28：冻结这批，重试期间新消息不并进来（message_id 要稳定）。
+                # 水位仍不推进（保持「分派成功才推水位」的既有契约）。
+                self._pending_frozen[chat.id] = True
+                self._remember_retry_ids([m.id for m in batch])
+                continue
+            self._ack_batch(chat.id, batch, msg.seq)
+            dispatched += 1
+            self._enqueue_reply(msg, reply)
         self._watermark.save()
         return dispatched

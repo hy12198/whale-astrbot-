@@ -58,6 +58,35 @@ REPLY_RULES = (
 )
 BODY_COOLDOWN_H = 2.0
 
+# 2026-12-22（C-27）：情绪题是只读回合。
+# 她答「有几种情绪」时如果系统照常吃她自己回复里的情绪词，
+# 「平静」就会被答成「心里还留着委屈」，自述反而把底色改掉。
+EMOTION_PROBE = re.compile(
+    r"(?:有几|有多少|多少|几)种(?:情绪|心情)"
+    r"|(?:情绪|心情).{0,6}(?:什么样|怎么样|怎样|咋样|如何|是什么|有什么)"
+    r"|(?:你|鲸鲸).{0,10}(?:什么|啥|哪种)(?:情绪|心情)"
+    r"|(?:你|鲸鲸).{0,10}(?:是不是|有没有|是否).{0,4}(?:委屈|难过|生气|伤心|烦躁|焦虑|开心|高兴)"
+    r"|(?:你|鲸鲸).{0,8}(?:委屈|难过|生气|伤心|烦躁|焦虑|开心|高兴|心情|情绪).{0,4}[吗呢？?]"
+)
+# 用户哄她会把强度往下带；一次足够把中等强度带回默认。
+COMFORT_RE = re.compile(
+    r"(?:别|不要|不用|甭)(?:再)?(?:难过|委屈|生气|气|伤心|难受|烦|哭)"
+    r"|(?:不|没)(?:再)?(?:委屈|生气|难过|伤心|难受)(?:了|啦|哦|哈)"
+    r"|抱抱|抱一下|摸摸(?:头|你)?|拍拍|哄哄|乖(?:乖|啦|了)?"
+    r"|辛苦了|我错了|对不起|别怕|没事了?|没关系的?|好了好了|不哭了?"
+)
+COMFORT_RELIEF = 0.3
+
+
+def is_emotion_probe(text: str) -> bool:
+    """这一轮是不是在问她情绪本身（只读回答，不记账）。"""
+    return bool(text) and EMOTION_PROBE.search(str(text)) is not None
+
+
+def is_comfort(text: str) -> bool:
+    """用户在哄她/替她否定坏情绪。"""
+    return bool(text) and COMFORT_RE.search(str(text)) is not None
+
 
 def ambient_event(local_now) -> dict | None:
     """按钟点给一个身体事件（跨零点的时段也认）。"""
@@ -80,7 +109,11 @@ def reply_event(text: str) -> dict | None:
     if not t:
         return None
     for pattern, emotion, why in REPLY_RULES:
-        if re.search(pattern, t):
+        for m in re.finditer(pattern, t):
+            # 「我不委屈了」「别难过了」是否定/哄人，不是她此刻的情绪。
+            before = t[max(0, m.start() - 3):m.start()]
+            if re.search(r"[不没别]", before):
+                continue
             return {
                 "type": f"reply:{emotion}",
                 "emotion": emotion,
@@ -219,6 +252,7 @@ class EmotionState:
             float(h.get("delta") or 0)
             for h in state.get("history") or []
             if h.get("switched")
+            and not h.get("voided")
             and now - int(h.get("at") or 0) < 24 * 3600000
         )
 
@@ -290,6 +324,40 @@ class EmotionState:
         state["history"] = state["history"][-MAX_HISTORY:]
         return {"switched": True, "reaction": {"emotion": emotion, "delta": accumulated, "why": why}, "state": self.save()}
 
+    def settle(self, now: int | None = None) -> dict | None:
+        """被哄之后回落；掉到回落阈值就回默认底色。
+
+        回落不算「切过底色」，所以 delta 记 0，不占当天的切换额度。
+        """
+        now = now or int(time.time() * 1000)
+        state = self.load()
+        self._decay(state, now)
+        if state["baseline"] == self.atlas()["default"]:
+            return None
+        if self._same_source_recently(state, "settle", now):
+            return None
+
+        state["intensity"] = clamp(state["intensity"] - COMFORT_RELIEF, 0.05, 1)
+        fell = state["intensity"] <= DEFAULT_INTENSITY + 0.08
+        if fell:
+            state["baseline"] = self.atlas()["default"]
+            state["intensity"] = DEFAULT_INTENSITY
+            state["since"] = now
+        state["updatedAt"] = now
+        state["history"].append(
+            {
+                "at": now,
+                "type": "settle",
+                "emotion": state["baseline"],
+                "delta": 0,
+                "why": "被哄好了",
+                "switched": fell,
+            }
+        )
+        state["history"] = state["history"][-MAX_HISTORY:]
+        self.save()
+        return state
+
     def current(self, now: int | None = None) -> dict:
         now = now or int(time.time() * 1000)
         state = self.load()
@@ -312,6 +380,25 @@ class EmotionState:
             "lexicon": [str(x) for x in (meta.get("lexicon") or [])],
             "avoid": str(meta.get("avoid") or ""),
         }
+
+
+def format_emotion_block(cur: dict) -> str:
+    """系统注入块。第二行是 C-27 的护栏：状态只有这一条，别再编第二种。"""
+    lines = [
+        f"【当前情绪：{cur['baseline']}（{cur['word']} {cur['intensity']:.2f}，已持续 {cur['sinceHours']} 小时）】",
+        "这是你此刻唯一的情绪底色。被问有几种情绪、强度多少时，只照这一行回答，不要另编第二种情绪或另一个数值。",
+    ]
+    if cur["core"]:
+        lines.append(cur["core"])
+    if cur["tone"]:
+        lines.append(f"说话方式：{cur['tone']}")
+    if cur["lexicon"]:
+        lines.append("可以用：" + "、".join(cur["lexicon"][:4]))
+    if cur["action"]:
+        lines.append(f"动作感：{cur['action']}")
+    if cur["avoid"]:
+        lines.append(f"注意：{cur['avoid']}")
+    return "\n".join(lines)
 
 
 def _seed_data() -> None:
@@ -346,42 +433,36 @@ class Main(star.Star):
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
         text = (req.prompt or "")[:500]
+        user_text = str(getattr(event, "message_str", "") or "")
         now = int(time.time() * 1000)
 
-        # 身体节律先走：这个点该困就是困，与聊了什么无关
-        amb = ambient_event(time.localtime())
-        if amb and _due_for(self.emotion.load(), amb["type"], now, BODY_COOLDOWN_H):
-            self.emotion.apply_event(amb, now)
+        # 情绪题整轮只读：问「你现在有几种情绪」时，别让问题里的情绪词、
+        # 钟点事件或她随后的回答改动状态。被哄是唯一会主动往下走的输入。
+        if is_emotion_probe(user_text):
+            pass
+        elif is_comfort(user_text):
+            self.emotion.settle(now)
+        else:
+            # 身体节律先走：这个点该困就是困，与聊了什么无关
+            amb = ambient_event(time.localtime())
+            if amb and _due_for(self.emotion.load(), amb["type"], now, BODY_COOLDOWN_H):
+                self.emotion.apply_event(amb, now)
 
-        # 按 triggers 关键词匹配，做一轮事件注入
-        emotions = self.emotion.atlas()["emotions"]
-        for name, meta in emotions.items():
-            triggers = [str(t) for t in (meta.get("triggers") or [])]
-            if any(t and t in text for t in triggers):
-                kind = str(meta.get("kind") or "reaction")
-                delta = 0.3 if kind == "baseline" else 0.2
-                self.emotion.apply_event(
-                    {"type": f"chat:{name}", "emotion": name, "delta": delta, "why": "聊天里被戳到"},
-                    now,
-                )
-                break  # 一轮最多注入一个情绪事件
+            # 按 triggers 关键词匹配，做一轮事件注入
+            emotions = self.emotion.atlas()["emotions"]
+            for name, meta in emotions.items():
+                triggers = [str(t) for t in (meta.get("triggers") or [])]
+                if any(t and t in text for t in triggers):
+                    kind = str(meta.get("kind") or "reaction")
+                    delta = 0.3 if kind == "baseline" else 0.2
+                    self.emotion.apply_event(
+                        {"type": f"chat:{name}", "emotion": name, "delta": delta, "why": "聊天里被戳到"},
+                        now,
+                    )
+                    break  # 一轮最多注入一个情绪事件
 
         cur = self.emotion.current(now)
-        lines = [
-            f"【当前情绪：{cur['baseline']}（{cur['word']} {cur['intensity']:.2f}，已持续 {cur['sinceHours']} 小时）】"
-        ]
-        if cur["core"]:
-            lines.append(cur["core"])
-        if cur["tone"]:
-            lines.append(f"说话方式：{cur['tone']}")
-        if cur["lexicon"]:
-            lines.append("可以用：" + "、".join(cur["lexicon"][:4]))
-        if cur["action"]:
-            lines.append(f"动作感：{cur['action']}")
-        if cur["avoid"]:
-            lines.append(f"注意：{cur['avoid']}")
-        block = "\n".join(lines)
-        req.system_prompt += f"\n\n{block}\n"
+        req.system_prompt += f"\n\n{format_emotion_block(cur)}\n"
 
     @filter.on_decorating_result()
     async def feel_reply(self, event: AstrMessageEvent) -> None:
@@ -390,6 +471,9 @@ class Main(star.Star):
             res = event.get_result()
             text = (res.get_plain_text() if res else "") or ""
         except Exception:  # noqa: BLE001
+            return
+        # 她答「有几种情绪」时，答案里的情绪词不能反过来当证据（C-27）。
+        if is_emotion_probe(str(getattr(event, "message_str", "") or "")):
             return
         ev = reply_event(text)
         if not ev:

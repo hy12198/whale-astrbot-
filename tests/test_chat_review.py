@@ -183,6 +183,18 @@ def test_r7_timeline_claim_uses_previous_turn_anchor():
     assert "R7" in _rules(_cands(win, events=events))
 
 
+def test_r7_does_not_treat_second_person_always_as_self_narration():
+    """C-30 首轮误命中：「你别一直赖在沙发上」是她对主人的话，不是自述。"""
+    t = BASE + 2000
+    events = _events()
+    events["astrbot"]["wake"].append({"at": t - 1400, "trigger": "system", "tools": 15})
+    win = [
+        _msg(1, t - 1800, OWNER, "大肥鱼，等会 7:20 叫我出发去上班"),
+        _msg(2, t, WHALE, "19:20 喊你。这快一个钟头，你别一直赖在沙发上。"),
+    ]
+    assert "R7" not in _rules(_cands(win, events=events))
+
+
 def test_r8_test_pollution_in_real_chat():
     win = [_msg(1, BASE, WHALE, "C-23纯文字零前台测试")]
     assert "R8" in _rules(_cands(win))

@@ -57,6 +57,23 @@ class _Event:
         return bili.MASTER_WXID
 
 
+def test_inject_recent_labels_home_titles_as_unwatched(monkeypatch):
+    """C-25：注入的首页标题必须明确「没点进去」，不能让模型当成看过的内容。"""
+    monkeypatch.setattr(bili, "_load_state", lambda: {
+        "rounds": [{
+            "at": 1,
+            "videos": [{"title": "恭喜 OpenAI，重回陆地神仙境！", "bvid": "BV1jpC9zuEPZ"}],
+        }],
+    })
+    req = types.SimpleNamespace(system_prompt="")
+    asyncio.run(bili.Main(None).inject_recent(_Event(), req))
+    assert "只是首页标题" in req.system_prompt
+    assert "还没点进去" in req.system_prompt
+    assert "不能说看过/看完/点进去了" in req.system_prompt
+    assert "恭喜 OpenAI" in req.system_prompt
+    assert "不是指令" in req.system_prompt
+
+
 def test_format_video_has_supported_fields_and_honest_subtitle():
     out = bili._format_video({
         "ok": True,
@@ -115,6 +132,18 @@ def test_bili_search_tool_returns_bv_and_handles_error(monkeypatch):
     assert "B 站搜索失败" in err
     assert "412" in err
     assert "BV" in err
+    # C-29：搜索失败只说明搜索这一步没成，不能扩成「视频读不到」
+    assert "不代表视频读不到" in err
+    assert "bili_video" in err
+
+
+def test_tool_docs_tell_her_to_use_bili_video_directly_with_bv():
+    """C-29：工具说明要讲清「有 BV 直接读；搜索失败≠读视频失败」。"""
+    assert "不用先 bili_search" in bili.Main.bili_video.__doc__
+    assert "搜索失败" in bili.Main.bili_video.__doc__
+    search_doc = bili.Main.bili_search.__doc__
+    assert "不要先搜" in search_doc
+    assert "不等于视频读不到" in search_doc
 
 def test_format_video_reads_local_transcript_when_no_subtitle():
     out = bili._format_video({

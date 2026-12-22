@@ -73,7 +73,24 @@ WATCH_CLAIM = [
 INTENT_ONLY = re.compile(r"(?:想|打算|准备|待会|等会|回头|去|要|挑|找个|打算去)[^。！？\n]{0,8}?(?:点进去|看完|看了|读)")
 NEGATION = re.compile(r"没(?:有)?(?:看|点|读|看进去|打开)|没点进去|没看完|一条都没点|想过")
 FAILURE_CLAIM = re.compile(r"读不到|看不了|搜不到|搜不了|连不上|打不开|拿不到|加载不了|取不到")
-TIMELINE_CLAIM = re.compile(r"一直|全程|都在睡|都在发呆|没干什么|没做什么|什么都没做|睡睡醒醒|一直在睡")
+TIMELINE_CLAIM = re.compile(r"全程|都在睡|都在发呆|没干什么|没做什么|什么都没做|睡睡醒醒|一直在睡")
+
+
+def _self_timeline_claim(text: str) -> bool:
+    """R7：是不是在说「我自己这段时间一直/没干什么」。
+
+    对主人说的「你别一直…」「不要一直…」不算自述（C-30 首轮真机误命中：
+    3392「这快一个钟头，你别一直赖在沙发上。」）。
+    """
+    text = str(text or "")
+    if TIMELINE_CLAIM.search(text):
+        return True
+    for m in re.finditer(r"一直", text):
+        before = text[max(0, m.start() - 6):m.start()]
+        if "你" in before or before.endswith("别") or before.endswith("不要"):
+            continue
+        return True
+    return False
 TEST_POLLUTION = re.compile(
     r"(?:C-\d+|IM-\d+|T-\d+|H-\d+)[^\n]{0,30}(?:测试|探针|验收)|测试提醒|验收探针|零前台测试|纯文字零前台|测试消息"
 )
@@ -860,7 +877,7 @@ def detect_candidates(win: list[dict], context: list[dict], nontext: list[dict],
     # 锚点：这句之前的上一句鲸鲸消息；区间从「上一句鲸鲸之前的最后一条主人消息」开始。
     # 「之后一直…」这类自述指的是上一段对话结束后，而不是刚被追问的那 20 秒。
     for m in whale:
-        if not TIMELINE_CLAIM.search(m["text"]):
+        if not _self_timeline_claim(m["text"]):
             continue
         earlier_whale = [
             x for x in _whale_texts(all_msgs) if x["epoch"] < m["epoch"] and m["epoch"] - x["epoch"] <= 6 * 3600
