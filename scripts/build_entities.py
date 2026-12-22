@@ -7,7 +7,10 @@
 
 用法：
     python scripts/build_entities.py --dry-run     # 只看会写什么
-    python scripts/build_entities.py               # 真写（先备份 memory.db）
+    python scripts/build_entities.py --rebuild     # 清空 entities/relations 后重建
+    python scripts/build_entities.py               # 增量写（先备份 memory.db）
+
+2026-12-23 C-60：只从主人私聊会话的 memory_units 构建，排除 care/ask/probe/测试行。
 """
 
 from __future__ import annotations
@@ -21,6 +24,12 @@ from pathlib import Path
 ROOT = Path(r"D:\whale-astrbot")
 DB = ROOT / "AstrBot" / "data" / "plugins" / "astrbot_plugin_whale_diary" / "data" / "memory.db"
 BACKUP = ROOT / "backup"
+MASTER_WXID = "wxid_c5jpthmgpy6222"
+OWNER_PRIVATE_TAIL = f"wechat:private:{MASTER_WXID}"
+OWNER_SESSION_LIKE = f"%!{OWNER_PRIVATE_TAIL}"
+OWNER_MIGRATED_SESSION = f"migrated:{MASTER_WXID}"
+OWNER_SESSION_COND = "(session LIKE ? OR session = ? OR session = ?)"
+OWNER_SESSION_ARGS = (OWNER_SESSION_LIKE, OWNER_PRIVATE_TAIL, OWNER_MIGRATED_SESSION)
 
 # 已知称呼 → 规范名。别名之间互相关联。
 # 注意别放「你」这种泛称：它每句话都有，会把 mentions 刷成假数据（实测 808 次）。
@@ -65,10 +74,18 @@ def backup_db() -> Path:
     return target
 
 
-def build(con: sqlite3.Connection, known: dict[str, list[str]]) -> dict:
+def build(
+    con: sqlite3.Connection, known: dict[str, list[str]], rebuild: bool = False
+) -> dict:
     con.executescript(DDL)
+    if rebuild:
+        con.execute("DELETE FROM relations")
+        con.execute("DELETE FROM entities")
     rows = con.execute(
-        "SELECT id, day, user_msg, reply FROM memory_units ORDER BY at"
+        "SELECT id, day, user_msg, reply FROM memory_units WHERE "
+        + OWNER_SESSION_COND
+        + " ORDER BY at",
+        OWNER_SESSION_ARGS,
     ).fetchall()
 
     stats: dict[str, dict] = {}
@@ -144,20 +161,24 @@ def find_entities(query: str, limit: int = 5) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--rebuild", action="store_true")
     args = ap.parse_args(argv)
     if not DB.exists():
         print("memory.db 不存在")
         return 2
     if args.dry_run:
         con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
-        n = con.execute("SELECT COUNT(*) FROM memory_units").fetchone()[0]
+        n = con.execute(
+            "SELECT COUNT(*) FROM memory_units WHERE " + OWNER_SESSION_COND,
+            OWNER_SESSION_ARGS,
+        ).fetchone()[0]
         con.close()
-        print(f"[dry] 会扫 {n} 条记忆单元，建 {len(KNOWN)} 个实体")
+        print(f"[dry] 会扫 {n} 条主人私聊记忆单元，建 {len(KNOWN)} 个实体")
         return 0
     bak = backup_db()
     con = sqlite3.connect(DB)
     try:
-        out = build(con, KNOWN)
+        out = build(con, KNOWN, rebuild=args.rebuild)
     finally:
         con.close()
     print(f"备份：{bak.name}")

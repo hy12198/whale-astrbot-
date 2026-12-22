@@ -83,3 +83,12 @@ C-57/C-58 之后继续扫所有 `memory_units` 读取点，还剩 4 处：
 - `whale_dashboard._build()`：面板「记忆单元：N 条」；内部行会抬高计数。
 
 均加上与 C-57 相同的精确 owner 私聊条件。活体只读：7 天 226 行 owner 203/非 owner 23；`total>=6` 的 7 天行 102/84（18 条内部）；当日暂无新行。测试 `test_alive_memory_queries_filter_owner_sessions`、`test_whale_self_material_filters_internal_sessions`、`test_dashboard_memory_count_filters_internal_sessions`；全量 `pytest -q` **798 passed**（原 795，新增 3）。sync 备份 `state\sync-backups\20261223-013112`；AstrBot 01:31 重启加载 whale_alive/whale_self/whale_dashboard，无 ERROR/Traceback。边界：历史内部行未删除；`scripts\build_entities.py` 建的实体表仍从全量 `memory_units` 构建，未在本轮改（另开后续）。
+
+## 8. 附：实体表构建源过滤与重建（C-60）
+
+C-59 继续搜 `memory_units` 的离线读取点，发现 `scripts\build_entities.py` 的 `build()` 扫全量 705 行（owner 462/非 owner 243）来建 `entities`/`relations`；care/ask/probe/测试行会抬高 known 实体 mentions/最近日期，甚至成为关系证据。旧实体表还停在 12-13，增量重跑不会清掉旧关系。
+
+- 修复：加与 C-57 相同的精确 owner 私聊条件；新增 `--rebuild`（清空 entities/relations 后重算）；`--dry-run` 也只数 owner 行。
+- 测试：`tests\test_build_entities.py::test_build_entities_owner_only_and_rebuild`；全量 `pytest -q` **799 passed**（原 798，新增 1）。
+- live 重建：备份 `backup\pre-entities-20261223-013424`；重建前 entities 02/鲸鲸/deepseek = 237/243/4（last_seen 12-13），重建后 185/287/3（last_seen 12-22），relations 3 条且证据单元 0 条非 owner；`find_entities("大肥鱼")` → ['鲸鲸']；`memory.db` `pragma integrity_check` = ok。
+- 未重启 AstrBot（脚本离线；星汐每次检索读库，新表立即生效）。raw `memory_units` 历史内部行仍未删除，本次只清派生表。
