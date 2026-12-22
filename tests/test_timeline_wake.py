@@ -85,7 +85,11 @@ def _ts(hh: int, mm: int, day: str = "2026-12-15") -> int:
 
 class _Event:
     def __init__(self, mid: str = "turn-1", text: str = "在吗"):
-        self.unified_msg_origin = "test:umo"
+        # C-62：主人私聊钩子会校验会话是否真的是主人私聊，测试用真实格式。
+        self.unified_msg_origin = (
+            "webchat:FriendMessage:webchat!wxid_c5jpthmgpy6222!"
+            "wechat:private:wxid_c5jpthmgpy6222"
+        )
         self.message_str = text
         self.message_obj = SimpleNamespace(message_id=mid)
 

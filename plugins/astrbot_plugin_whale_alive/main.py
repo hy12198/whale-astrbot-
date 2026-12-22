@@ -75,11 +75,33 @@ def _is_owner_event(event) -> bool:
         return str(event.get_sender_id() or "") == MASTER_WXID
     except Exception:  # noqa: BLE001
         return False
+
+
+def _is_group_event(event) -> bool:
+    """C-62：群聊事件不注入私人草稿/时间线，也不写主人私聊草稿。"""
+    try:
+        return "GroupMessage" in str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return False
 OWNER_PRIVATE_TAIL = f"wechat:private:{MASTER_WXID}"
 OWNER_SESSION_LIKE = f"%!{OWNER_PRIVATE_TAIL}"
 OWNER_MIGRATED_SESSION = f"migrated:{MASTER_WXID}"
 OWNER_SESSION_COND = "(session LIKE ? OR session = ? OR session = ?)"
 OWNER_SESSION_ARGS = (OWNER_SESSION_LIKE, OWNER_PRIVATE_TAIL, OWNER_MIGRATED_SESSION)
+
+
+def _is_owner_private_umo(umo: str) -> bool:
+    """C-62：只有主人自己的私聊会话才能改 lastUmo / 草稿 / 深醒上下文。
+
+    主人身份跑验收脚本的 v_* 会话仍可拿到私人注入（内容核对要用），但不得
+    覆盖持久状态。
+    """
+    s = str(umo or "")
+    return (
+        s == OWNER_PRIVATE_TAIL
+        or s.endswith("!" + OWNER_PRIVATE_TAIL)
+        or s == OWNER_MIGRATED_SESSION
+    )
 
 WAKE_GAP_HOURS = 3      # 默认两次系统叫醒至少隔 3 小时（C-14：她可改，见 wake.rhythm_of）
 MAX_LIVES_PER_DAY = 3   # 默认一天系统叫醒最多 3 次（同上）
@@ -921,25 +943,31 @@ class Main(star.Star):
     # ---------- 主人的话进草稿 + 草稿回灌对话 ----------
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
-        # A5：记住主人最近一次会话的 umo，醒着时才发得出去
-        try:
-            umo = str(event.unified_msg_origin or "")
-            if umo:
-                st = _state()
-                if st.get("lastUmo") != umo:
-                    st["lastUmo"] = umo
-                    _save_state(st)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[whale-alive] 记 umo 失败: {exc}")
         try:
             uid = str(event.get_sender_id() or "")
         except Exception:  # noqa: BLE001
             return
         if uid != MASTER_WXID:
             return
-        # C-18：留住主人最近一次消息的事件对象，深醒工具循环沿用它做
-        # 权限/平台上下文（不给自主行动开新权限）。
-        self._last_master_event = event
+        # C-62：主人的群聊消息也不当私聊上下文：不更新 lastUmo、不写草稿、
+        # 不注入私人草稿/时间线/取舍，也不把群会话留给自主深醒。
+        if _is_group_event(event):
+            return
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        is_owner_private = _is_owner_private_umo(umo)
+        if is_owner_private:
+            # A5：记住主人最近一次私聊会话的 umo，醒着时才发得出去
+            try:
+                if umo:
+                    st = _state()
+                    if st.get("lastUmo") != umo:
+                        st["lastUmo"] = umo
+                        _save_state(st)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[whale-alive] 记 umo 失败: {exc}")
+            # C-18：留住主人最近一次消息的事件对象，深醒工具循环沿用它做
+            # 权限/平台上下文（不给自主行动开新权限）。
+            self._last_master_event = event
         # C-14：把作息放最前面——她答得出「现在多久醒一次」，也看得见自己改了什么
         try:
             block = "【你现在的作息】\n" + wake.rhythm_summary() + "\n"
@@ -948,7 +976,7 @@ class Main(star.Star):
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[whale-alive] 注入作息失败: {exc}")
         text = (req.prompt or "").strip()
-        if text and not text.startswith("/"):
+        if is_owner_private and text and not text.startswith("/"):
             try:
                 _append_owner_message(text, sender=uid)
             except Exception as exc:  # noqa: BLE001

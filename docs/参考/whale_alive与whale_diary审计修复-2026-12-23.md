@@ -108,3 +108,18 @@ C-60 之后继续扫 `memory_vectors`/`build_embeddings.py`，发现：
 - live `--prune`：425 → 212 条；清 213 条（非 owner/孤儿）；备份 `backup\pre-vectors-20261223-014139`；`memory_vectors` 现 212 条，JOIN 非 owner=0；`integrity_check` ok。已有的 owner 向量未动；仍有约 250 条 owner 行缺向量，补算需调用 embedding API，本次未执行。
 - 部署：sync 备份 `state\sync-backups\20261223-014154`；AstrBot 01:42 加载 whale_diary，无 ERROR/Traceback。
 - 边界：当前本文件内没有 `_search`/`_search_keyword`/`_vector_hits` 的调用点（保留为检索 helper，已修过滤）；raw `memory_units` 历史内部行未删。
+
+## 10. 附：whale_alive 私聊状态隔离（C-62）
+
+C-59/C-61 的 owner 过滤之后继续查状态污染，发现 `whale_alive.on_llm_request`：
+
+- 在 sender 校验之前就更新 `state.lastUmo`，陌生人/群聊/验收探针都能改它；`_maybe_share` 会往 `lastUmo` 主动发消息，可能发去群或探针。
+- 主人身份的群聊消息仍会写私聊草稿、注入私人草稿/时间线/取舍，并把群会话记为 `_last_master_event`（自主深醒的工具循环上下文）。
+- 活体实锤：每次 verify-all 后 `state.lastUmo` 都变成 `...!v_meme_<ts>`；修前是 `v_meme_1797961530`，第一次修复后一次 verify-all 又变成 `v_meme_1797962001`。
+
+修复：sender 先校验；群聊直接早退（不注入/不写/不记）；只有精确 owner 私聊会话才更新 `lastUmo`、记录 `_last_master_event` 和写主人草稿；**主人身份的非私聊会话仍保留内容注入**（供 verify-all/ask_her 核对内容），但不再改持久私聊状态。新增 `_is_owner_private_umo` 和 `_is_group_event`。
+
+- 测试：`test_alive_group_and_stranger_events_do_not_touch_owner_state`、`test_alive_owner_private_event_updates_state_and_injects`、`test_alive_probe_master_session_gets_injection_but_not_owner_state`；`test_timeline_wake.py` 的测试事件改成真实 owner UMO。全量 `pytest -q` **805 passed**（原 802，新增 3）。
+- live：sync 备份 `20261223-015242`、`20261223-015621`；state 备份 `state\whale-alive-state-pre-c62-20261223.json`、`whale-alive-state-pre-c62b-20261223.json`；AstrBot 01:52:55 / 01:56:33 加载 whale_alive，无 ERROR/Traceback。
+- live verify-all：复跑 11/11 PASS（清理 0）；修后 `lastUmo` 保持 owner 私聊，不再变成 `v_meme_*`。第一次修后验证曾出现 10/11（「02」子串检查偶发不中），复跑通过。
+- 待验收：真实群聊/陌生人消息，以及主动分享的下一次实际发送路径；其他插件的群聊内容注入（如 whale_memory 等）未在本轮统一处理，可另开 C-63。

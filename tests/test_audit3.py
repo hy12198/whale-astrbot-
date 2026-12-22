@@ -709,3 +709,95 @@ def test_diary_vector_search_filters_owner_sessions(monkeypatch):
     text = str(inst._vector_hits("向量", limit=1))
     assert "主人向量" in text
     assert "care 向量" not in text
+
+
+# ---------- C-62：群聊/陌生人不能更新主人私聊上下文 ----------
+
+
+def test_alive_group_and_stranger_events_do_not_touch_owner_state(monkeypatch):
+    inst = alive.Main.__new__(alive.Main)
+    calls = []
+    monkeypatch.setattr(alive, "_state", lambda: calls.append("state") or {})
+    monkeypatch.setattr(alive, "_save_state", lambda st: calls.append("save"))
+    group_ev = types.SimpleNamespace(
+        unified_msg_origin="webchat:GroupMessage:webchat!wxid_c5jpthmgpy6222!group:1",
+        get_sender_id=lambda: alive.MASTER_WXID,
+    )
+    assert alive._is_group_event(group_ev) is True
+    req = types.SimpleNamespace(system_prompt="SYS", prompt="hello")
+    asyncio.run(inst.on_llm_request(group_ev, req))
+    assert req.system_prompt == "SYS"
+    assert calls == []
+    stranger_ev = types.SimpleNamespace(
+        unified_msg_origin=_BASE,
+        get_sender_id=lambda: "wxid_stranger",
+    )
+    req2 = types.SimpleNamespace(system_prompt="SYS2", prompt="hello")
+    asyncio.run(inst.on_llm_request(stranger_ev, req2))
+    assert req2.system_prompt == "SYS2"
+    assert calls == []
+
+
+def test_alive_owner_private_event_updates_state_and_injects(monkeypatch):
+    inst = alive.Main.__new__(alive.Main)
+    inst._last_master_event = None
+    owner_umo = _BASE + "wechat:private:wxid_c5jpthmgpy6222"
+    state = {"lastUmo": "old", "lastLiveAt": 0}
+    saved = []
+    monkeypatch.setattr(alive, "_state", lambda: state)
+    monkeypatch.setattr(alive, "_save_state", lambda st: saved.append(dict(st)))
+    monkeypatch.setattr(alive.wake, "rhythm_summary", lambda: "作息摘要")
+    appended = []
+    monkeypatch.setattr(
+        alive,
+        "_append_owner_message",
+        lambda text, sender="": appended.append((text, sender)),
+    )
+    monkeypatch.setattr(alive, "_read_draft", lambda day: "")
+    monkeypatch.setattr(alive.timeline, "compress_day_for_chat", lambda **kw: "")
+    monkeypatch.setattr(alive.timeline, "compress_for_chat", lambda **kw: "")
+    ev = types.SimpleNamespace(
+        unified_msg_origin=owner_umo,
+        get_sender_id=lambda: alive.MASTER_WXID,
+    )
+    req = types.SimpleNamespace(system_prompt="SYS", prompt="hello")
+    asyncio.run(inst.on_llm_request(ev, req))
+    assert state["lastUmo"] == owner_umo
+    assert saved and saved[0]["lastUmo"] == owner_umo
+    assert appended == [("hello", alive.MASTER_WXID)]
+    assert "作息摘要" in req.system_prompt
+    assert inst._last_master_event is ev
+
+
+def test_alive_probe_master_session_gets_injection_but_not_owner_state(monkeypatch):
+    inst = alive.Main.__new__(alive.Main)
+    inst._last_master_event = None
+    owner_umo = _BASE + "wechat:private:wxid_c5jpthmgpy6222"
+    probe_umo = _BASE + "v_mem_123"
+    assert alive._is_owner_private_umo(owner_umo) is True
+    assert alive._is_owner_private_umo(probe_umo) is False
+    state = {"lastUmo": "old", "lastLiveAt": 0}
+    saved = []
+    appended = []
+    monkeypatch.setattr(alive, "_state", lambda: state)
+    monkeypatch.setattr(alive, "_save_state", lambda st: saved.append(dict(st)))
+    monkeypatch.setattr(alive.wake, "rhythm_summary", lambda: "作息摘要")
+    monkeypatch.setattr(
+        alive,
+        "_append_owner_message",
+        lambda text, sender="": appended.append((text, sender)),
+    )
+    monkeypatch.setattr(alive, "_read_draft", lambda day: "")
+    monkeypatch.setattr(alive.timeline, "compress_day_for_chat", lambda **kw: "")
+    monkeypatch.setattr(alive.timeline, "compress_for_chat", lambda **kw: "")
+    ev = types.SimpleNamespace(
+        unified_msg_origin=probe_umo,
+        get_sender_id=lambda: alive.MASTER_WXID,
+    )
+    req = types.SimpleNamespace(system_prompt="SYS", prompt="hello")
+    asyncio.run(inst.on_llm_request(ev, req))
+    assert state["lastUmo"] == "old"
+    assert saved == []
+    assert appended == []
+    assert inst._last_master_event is None
+    assert "作息摘要" in req.system_prompt
