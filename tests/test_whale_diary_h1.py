@@ -7,11 +7,13 @@
   3. 情绪余波只在跨天时注入，同一天不重复注入
 """
 
+import asyncio
 import importlib.util
 import json
 import sqlite3
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -540,6 +542,166 @@ class LatestSourceTest(unittest.TestCase):
                 )
             finally:
                 diary.DRAFT_DIR = saved
+
+
+class BackfillTest(unittest.TestCase):
+    """C-57：历史日记补写与 /diary 日期参数。"""
+
+    def setUp(self):
+        self._saved = {
+            "DRAFT_DIR": diary.DRAFT_DIR,
+            "DIARY_ARCHIVE": diary.DIARY_ARCHIVE,
+            "TIMELINE_DIR": diary.TIMELINE_DIR,
+            "BILI_STATE": diary.BILI_STATE,
+            "WANTS_FILE": diary.WANTS_FILE,
+            "SHARE_STATE": diary.SHARE_STATE,
+            "EMOTION_FILE": diary.EMOTION_FILE,
+            "MOOD_FILE": diary.MOOD_FILE,
+            "WAKE_WISH_INBOX": diary.WAKE_WISH_INBOX,
+        }
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.drafts = root / "drafts"
+        self.drafts.mkdir()
+        self.archive = root / "archive"
+        self.archive.mkdir()
+        self.timeline = root / "timeline"
+        self.timeline.mkdir()
+        self.sources = root / "sources"
+        self.sources.mkdir()
+        for name, payload in {
+            "bili.json": {"rounds": []},
+            "wants.json": {"items": []},
+            "share.json": {},
+            "emotion.json": {"history": []},
+        }.items():
+            (self.sources / name).write_text(
+                json.dumps(payload), encoding="utf-8"
+            )
+        diary.DRAFT_DIR = self.drafts
+        diary.DIARY_ARCHIVE = self.archive
+        diary.TIMELINE_DIR = self.timeline
+        diary.BILI_STATE = self.sources / "bili.json"
+        diary.WANTS_FILE = self.sources / "wants.json"
+        diary.SHARE_STATE = self.sources / "share.json"
+        diary.EMOTION_FILE = self.sources / "emotion.json"
+        diary.MOOD_FILE = root / "mood.json"
+        diary.WAKE_WISH_INBOX = root / "wake-wishes.jsonl"
+        self.con = sqlite3.connect(":memory:")
+        self.con.execute(
+            "CREATE TABLE memory_units (id TEXT, at INTEGER, session TEXT, day TEXT,"
+            " user_msg TEXT, reply TEXT, faces TEXT, salience TEXT, total REAL, source TEXT)"
+        )
+        self.con.execute(
+            "CREATE TABLE diary_entries (day TEXT PRIMARY KEY, text TEXT, written_at INTEGER)"
+        )
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            setattr(diary, name, value)
+        self.con.close()
+        self.tmp.cleanup()
+
+    def test_write_historical_day_skips_mood_and_wake_wish(self):
+        self.drafts.joinpath("2020-01-01.md").write_text(
+            "## 10:00 醒着\n补写那天翻到的一个视频。\n", encoding="utf-8"
+        )
+        self.con.execute(
+            "INSERT INTO diary_entries VALUES (?,?,?)",
+            ("2019-12-31", "前一天的最后一句", 1),
+        )
+        self.con.commit()
+
+        class Ctx:
+            async def get_current_chat_provider_id(self, umo=""):
+                return "p"
+
+            async def llm_generate(self, chat_provider_id=None, prompt=None):
+                return types.SimpleNamespace(
+                    completion_text="补写的日记。\n我想 20:30 再醒"
+                )
+
+        inst = diary.Main.__new__(diary.Main)
+        inst.con = self.con
+        inst.context = Ctx()
+        mood_calls = []
+        inst._save_mood = lambda day: mood_calls.append(day)
+        text = asyncio.run(inst._write_diary(day="2020-01-01"))
+        self.assertEqual(text, "补写的日记。")
+        row = self.con.execute(
+            "SELECT text FROM diary_entries WHERE day=?", ("2020-01-01",)
+        ).fetchone()
+        self.assertEqual(row[0], "补写的日记。")
+        self.assertEqual(mood_calls, [])
+        self.assertFalse(diary.WAKE_WISH_INBOX.exists())
+        out = self.archive / "2020-01-01.md"
+        self.assertTrue(out.exists())
+        self.assertIn("补写的日记。", out.read_text(encoding="utf-8"))
+
+    def test_write_today_still_records_wake_wish_and_mood(self):
+        today = time.strftime("%Y-%m-%d")
+        self.drafts.joinpath(f"{today}.md").write_text(
+            "## 10:00 醒着\n今天翻了会儿视频。\n", encoding="utf-8"
+        )
+
+        class Ctx:
+            async def get_current_chat_provider_id(self, umo=""):
+                return "p"
+
+            async def llm_generate(self, chat_provider_id=None, prompt=None):
+                return types.SimpleNamespace(
+                    completion_text="今天的日记。\n我想 2 小时后醒"
+                )
+
+        inst = diary.Main.__new__(diary.Main)
+        inst.con = self.con
+        inst.context = Ctx()
+        mood_calls = []
+        inst._save_mood = lambda day: mood_calls.append(day)
+        text = asyncio.run(inst._write_diary())
+        self.assertEqual(text, "今天的日记。")
+        self.assertEqual(mood_calls, [today])
+        self.assertTrue(diary.WAKE_WISH_INBOX.exists())
+        inbox = diary.WAKE_WISH_INBOX.read_text(encoding="utf-8")
+        self.assertIn("2 小时后", inbox)
+
+    def test_backfill_recent_missing_days_only(self):
+        now_s = time.mktime(time.strptime("2026-12-23 00:45", "%Y-%m-%d %H:%M"))
+        days = [
+            time.strftime("%Y-%m-%d", time.localtime(now_s - off * 86400))
+            for off in range(7, 0, -1)
+        ]
+        missing = [days[3], days[4]]
+        for day in days:
+            if day not in missing:
+                self.con.execute(
+                    "INSERT INTO diary_entries VALUES (?,?,?)", (day, "已有", 1)
+                )
+        inst = diary.Main.__new__(diary.Main)
+        inst.con = self.con
+        called = []
+
+        async def fake_write(day=None):
+            called.append(day)
+            return "补上了" if day == missing[0] else ""
+
+        inst._write_diary = fake_write
+        filled = asyncio.run(inst._backfill_missing_diaries(now_s=now_s))
+        self.assertEqual(called, missing)
+        self.assertEqual(filled, [missing[0]])
+
+    def test_backfill_skips_new_install(self):
+        inst = diary.Main.__new__(diary.Main)
+        inst.con = self.con
+        called = []
+
+        async def fake_write(day=None):
+            called.append(day)
+            return "x"
+
+        inst._write_diary = fake_write
+        self.assertEqual(asyncio.run(inst._backfill_missing_diaries()), [])
+        self.assertEqual(called, [])
 
 
 if __name__ == "__main__":

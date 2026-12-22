@@ -115,6 +115,7 @@ WANTS_FILE = Path(
 EMOTION_FILE = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_emotion\data\emotion-state.json"
 )
+DIARY_ARCHIVE = Path(r"D:\DeepSeekHarness\memory\日记")
 # 日记写完时把当天收尾的情绪留在这一份里，第二天再拿出来（情绪余波）
 MOOD_FILE = DATA_DIR / "diary-mood.json"
 # H-2：稳定事实卡。常例/外号/生日这类事不该靠 2-gram 相似度碰运气——
@@ -130,8 +131,12 @@ _WISH_LINE_RE = re.compile(
 )
 
 
-def _note_wake_wish(text: str, source: str) -> str:
-    """把她顺手写的「我想 X 再醒」交给闹钟，并从正文里去掉这一行。"""
+def _note_wake_wish(text: str, source: str, record: bool = True) -> str:
+    """把她顺手写的「我想 X 再醒」交给闹钟，并从正文里去掉这一行。
+
+    C-57：补写历史日记时 record=False —— 仍然去掉那一行，但不能让几天前的
+    旧愿望现在去定闹钟。
+    """
     found = ""
     kept: list[str] = []
     for line in str(text or "").splitlines():
@@ -144,24 +149,25 @@ def _note_wake_wish(text: str, source: str) -> str:
         kept.append(line)
     if not found:
         return text
-    try:
-        WAKE_WISH_INBOX.parent.mkdir(parents=True, exist_ok=True)
-        with WAKE_WISH_INBOX.open("a", encoding="utf-8") as f:
-            f.write(
-                json.dumps(
-                    {
-                        "when": found,
-                        "text": found,
-                        "source": source,
-                        "why": f"{source}里顺手定的",
-                        "at": int(time.time() * 1000),
-                    },
-                    ensure_ascii=False,
+    if record:
+        try:
+            WAKE_WISH_INBOX.parent.mkdir(parents=True, exist_ok=True)
+            with WAKE_WISH_INBOX.open("a", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "when": found,
+                            "text": found,
+                            "source": source,
+                            "why": f"{source}里顺手定的",
+                            "at": int(time.time() * 1000),
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
                 )
-                + "\n"
-            )
-    except OSError:
-        return text
+        except OSError:
+            return text
     return "\n".join(kept).strip()
 
 EMOTION_WORDS = (
@@ -686,6 +692,12 @@ class Main(star.Star):
     async def _daily_loop(self) -> None:
         import asyncio
 
+        try:
+            filled = await self._backfill_missing_diaries()
+            if filled:
+                logger.info(f"[whale-diary] 启动回填缺失日记：{', '.join(filled)}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[whale-diary] 启动回填失败: {exc}")
         while True:
             try:
                 now = time.localtime()
@@ -706,33 +718,74 @@ class Main(star.Star):
                 logger.warning(f"[whale-diary] 自动日记失败: {exc}")
             await asyncio.sleep(300)
 
-    async def _write_diary(self) -> str:
+    async def _backfill_missing_diaries(self, now_s: float | None = None) -> list[str]:
+        """C-57：启动时补写最近 7 天里缺失、且有素材的日记。
+
+        只补已有日记之后的日子，且只在最近 7 天内；没有 diary_entries（新装）
+        不补。顺序从旧到新，供后一天的 prev_tail 使用。
+        """
+        now = time.time() if now_s is None else float(now_s)
+        try:
+            row = self.con.execute("SELECT MIN(day) FROM diary_entries").fetchone()
+            earliest = str((row[0] if row else "") or "")
+        except Exception:  # noqa: BLE001
+            earliest = ""
+        if not earliest:
+            return []
+        filled: list[str] = []
+        for offset in range(7, 0, -1):
+            day = time.strftime("%Y-%m-%d", time.localtime(now - offset * 86400))
+            if day < earliest:
+                continue
+            try:
+                exists = self.con.execute(
+                    "SELECT 1 FROM diary_entries WHERE day=?", (day,)
+                ).fetchone()
+            except Exception:  # noqa: BLE001
+                exists = None
+            if exists:
+                continue
+            try:
+                text = await self._write_diary(day=day)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[whale-diary] 回填 {day} 失败: {exc}")
+                continue
+            if text:
+                filled.append(day)
+        return filled
+
+    async def _write_diary(self, day: str | None = None) -> str:
         """写「她的一天」，返回正文（可能为空）。
 
         2026-12-14 H-1：以前素材只有 memory_units（今天的对话），写出来的必然
         是「今天对话的总结」。现在素材来自草稿纸 + B 站 + 心愿 + 身体节律；
         对话只是「今天有人来过」这一行。没有对话的一天也能写。
+
+        C-57：`day` 可指定历史日期（启动回填 / `/diary YYYY-MM-DD`）；历史日记
+        不写今天的情绪余波，也不把旧作文里的「我想 X 再醒」现在变成闹钟。
         """
         today = time.strftime("%Y-%m-%d")
+        target = day or today
+        is_today = target == today
         try:
-            draft_text = (DRAFT_DIR / f"{today}.md").read_text(
+            draft_text = (DRAFT_DIR / f"{target}.md").read_text(
                 encoding="utf-8", errors="replace"
             )
         except OSError:
             draft_text = ""
-        timeline, came = build_timeline(today, self.con, draft_text)
+        timeline, came = build_timeline(target, self.con, draft_text)
         prev_tail = ""
         row = self.con.execute(
-            "SELECT text FROM diary_entries WHERE day<? ORDER BY day DESC LIMIT 1", (today,)
+            "SELECT text FROM diary_entries WHERE day<? ORDER BY day DESC LIMIT 1", (target,)
         ).fetchone()
         if row and row[0]:
             lines = [l.strip() for l in str(row[0]).splitlines() if l.strip()]
             prev_tail = lines[-1][:80] if lines else ""
         if not timeline and not came:
-            logger.info(f"[whale-diary] {today} 没有任何素材，不硬写")
+            logger.info(f"[whale-diary] {target} 没有任何素材，不硬写")
             return ""
-        machine_timeline = _machine_timeline_text(today)
-        prompt = _diary_prompt(today, timeline, came, prev_tail, machine_timeline)
+        machine_timeline = _machine_timeline_text(target)
+        prompt = _diary_prompt(target, timeline, came, prev_tail, machine_timeline)
         try:
             umo = ""
             prov_id = await self.context.get_current_chat_provider_id(umo)
@@ -745,23 +798,24 @@ class Main(star.Star):
             return ""
         if not text:
             return ""
-        text = _note_wake_wish(text, "日记")
+        text = _note_wake_wish(text, "日记", record=is_today)
         self.con.execute(
             "INSERT OR REPLACE INTO diary_entries VALUES (?,?,?)",
-            (today, text, int(time.time() * 1000)),
+            (target, text, int(time.time() * 1000)),
         )
         self.con.commit()
-        self._save_mood(today)
+        if is_today:
+            self._save_mood(target)
         # 同步落盘到星汐档案根目录，让「她写的日记」和「微信日记」在一起
         try:
-            out_dir = Path(r"D:\DeepSeekHarness\memory\日记")
+            out_dir = DIARY_ARCHIVE
             out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / f"{today}.md").write_text(
-                f"# {today}\n\n{text}\n", encoding="utf-8"
+            (out_dir / f"{target}.md").write_text(
+                f"# {target}\n\n{text}\n", encoding="utf-8"
             )
         except OSError as exc:
             logger.warning(f"[whale-diary] 落盘失败: {exc}")
-        logger.info(f"[whale-diary] {today} 日记 {len(text)} 字（素材 {len(timeline)} 字）")
+        logger.info(f"[whale-diary] {target} 日记 {len(text)} 字（素材 {len(timeline)} 字）")
         return text
 
     def _save_mood(self, day: str) -> None:
@@ -1239,10 +1293,24 @@ class Main(star.Star):
             yield event.plain_result("\n".join(lines))
             return
 
-        # 生成今天的日记
-        text = await self._write_diary()
+        # C-57：/diary YYYY-MM-DD 可以补/重写指定日期；默认今天
+        target = today
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", arg):
+            try:
+                time.strptime(arg, "%Y-%m-%d")
+            except ValueError:
+                yield event.plain_result("日期格式不对，用 YYYY-MM-DD。")
+                return
+            if arg > today:
+                yield event.plain_result("还没到那天呢。")
+                return
+            target = arg
+        text = await self._write_diary(day=target)
         if not text:
-            yield event.plain_result("今天没什么想说的，不写也行。")
+            if target == today:
+                yield event.plain_result("今天没什么想说的，不写也行。")
+            else:
+                yield event.plain_result(f"{target} 没什么素材，不写也行。")
             return
         yield event.plain_result(text)
 

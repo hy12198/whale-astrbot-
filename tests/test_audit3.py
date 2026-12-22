@@ -307,6 +307,20 @@ def test_diary_command_rejected_in_group():
     assert "只对主人" in "".join(map(str, out))
 
 
+def test_diary_command_accepts_explicit_date():
+    inst = diary.Main.__new__(diary.Main)
+    called = []
+
+    async def fake_write(day=None):
+        called.append(day)
+        return "补写的"
+
+    inst._write_diary = fake_write
+    out = _collect(inst.diary(_ev(diary.MASTER_WXID), "2020-01-01"))
+    assert called == ["2020-01-01"]
+    assert "补写的" in "".join(map(str, out))
+
+
 # ---------- 3/5. whale_self 门禁与版本链 ----------
 
 
