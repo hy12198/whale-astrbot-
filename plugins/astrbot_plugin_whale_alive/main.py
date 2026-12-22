@@ -75,6 +75,11 @@ def _is_owner_event(event) -> bool:
         return str(event.get_sender_id() or "") == MASTER_WXID
     except Exception:  # noqa: BLE001
         return False
+OWNER_PRIVATE_TAIL = f"wechat:private:{MASTER_WXID}"
+OWNER_SESSION_LIKE = f"%!{OWNER_PRIVATE_TAIL}"
+OWNER_MIGRATED_SESSION = f"migrated:{MASTER_WXID}"
+OWNER_SESSION_COND = "(session LIKE ? OR session = ? OR session = ?)"
+OWNER_SESSION_ARGS = (OWNER_SESSION_LIKE, OWNER_PRIVATE_TAIL, OWNER_MIGRATED_SESSION)
 
 WAKE_GAP_HOURS = 3      # 默认两次系统叫醒至少隔 3 小时（C-14：她可改，见 wake.rhythm_of）
 MAX_LIVES_PER_DAY = 3   # 默认一天系统叫醒最多 3 次（同上）
@@ -322,9 +327,9 @@ def _memory_hits(query: str, limit: int = 6) -> str:
     try:
         con = sqlite3.connect(DIARY_DB)
         rows = con.execute(
-            "SELECT day, user_msg, reply FROM memory_units WHERE user_msg LIKE ? "
-            "OR reply LIKE ? ORDER BY at DESC LIMIT ?",
-            (f"%{query}%", f"%{query}%", limit),
+            "SELECT day, user_msg, reply FROM memory_units WHERE (user_msg LIKE ? OR reply LIKE ?) "
+            "AND " + OWNER_SESSION_COND + " ORDER BY at DESC LIMIT ?",
+            (f"%{query}%", f"%{query}%", *OWNER_SESSION_ARGS, limit),
         ).fetchall()
         con.close()
     except Exception:  # noqa: BLE001
@@ -373,7 +378,10 @@ def _owner_spoke_within(minutes: int = 30) -> bool:
     """主人最近说过话没有（刚聊完就别主动插一条）。"""
     try:
         con = sqlite3.connect(DIARY_DB)
-        row = con.execute("SELECT MAX(at) FROM memory_units").fetchone()
+        row = con.execute(
+            "SELECT MAX(at) FROM memory_units WHERE " + OWNER_SESSION_COND,
+            OWNER_SESSION_ARGS,
+        ).fetchone()
         con.close()
         if not row or not row[0]:
             return False

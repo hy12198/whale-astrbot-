@@ -36,6 +36,11 @@ MISTAKES = Path(
 CARD = Path(r"D:\DeepSeekHarness\memory\记忆卡.md")
 
 MASTER_WXID = "wxid_c5jpthmgpy6222"
+OWNER_PRIVATE_TAIL = f"wechat:private:{MASTER_WXID}"
+OWNER_SESSION_LIKE = f"%!{OWNER_PRIVATE_TAIL}"
+OWNER_MIGRATED_SESSION = f"migrated:{MASTER_WXID}"
+OWNER_SESSION_COND = "(session LIKE ? OR session = ? OR session = ?)"
+OWNER_SESSION_ARGS = (OWNER_SESSION_LIKE, OWNER_PRIVATE_TAIL, OWNER_MIGRATED_SESSION)
 
 
 def _is_master(event: AstrMessageEvent) -> bool:
@@ -110,7 +115,8 @@ class Main(star.Star):
                 "SELECT text FROM diary_entries WHERE day=?", (today,)
             ).fetchone()
             units = con.execute(
-                "SELECT COUNT(*) FROM memory_units WHERE day=?", (today,)
+                "SELECT COUNT(*) FROM memory_units WHERE day=? AND " + OWNER_SESSION_COND,
+                (today, *OWNER_SESSION_ARGS),
             ).fetchone()[0]
             con.close()
             lines.append("## 今天")

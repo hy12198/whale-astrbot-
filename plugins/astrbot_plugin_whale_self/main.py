@@ -31,6 +31,12 @@ CHANGES_LOG = DATA_DIR / "changes.log"
 DIARY_DB = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_diary\data\memory.db"
 )
+MASTER_WXID = "wxid_c5jpthmgpy6222"
+OWNER_PRIVATE_TAIL = f"wechat:private:{MASTER_WXID}"
+OWNER_SESSION_LIKE = f"%!{OWNER_PRIVATE_TAIL}"
+OWNER_MIGRATED_SESSION = f"migrated:{MASTER_WXID}"
+OWNER_SESSION_COND = "(session LIKE ? OR session = ? OR session = ?)"
+OWNER_SESSION_ARGS = (OWNER_SESSION_LIKE, OWNER_PRIVATE_TAIL, OWNER_MIGRATED_SESSION)
 EMOTION_STATE = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_emotion\data\emotion-state.json"
 )
@@ -179,7 +185,7 @@ def _dedupe_style_texts(texts: list[str], min_shared: int = 8) -> list[str]:
 def _is_master(event) -> bool:
     """工具/命令是不是主人发的（patch 通道只对主人开）。"""
     try:
-        return str(event.get_sender_id() or "") == "wxid_c5jpthmgpy6222"
+        return str(event.get_sender_id() or "") == MASTER_WXID
     except Exception:  # noqa: BLE001
         return False
 
@@ -386,8 +392,10 @@ class Main(star.Star):
         try:
             con = sqlite3.connect(DIARY_DB)
             rows = con.execute(
-                "SELECT total, user_msg FROM memory_units WHERE day=? AND total>=6 ORDER BY total DESC LIMIT 8",
-                (today,),
+                "SELECT total, user_msg FROM memory_units WHERE day=? AND total>=6 AND "
+                + OWNER_SESSION_COND
+                + " ORDER BY total DESC LIMIT 8",
+                (today, *OWNER_SESSION_ARGS),
             ).fetchall()
             diary = con.execute(
                 "SELECT text FROM diary_entries WHERE day=?", (today,)

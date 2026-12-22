@@ -106,6 +106,20 @@ def _diary_con():
     return con
 
 
+def _diary_file_db(path):
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE memory_units (id TEXT PRIMARY KEY, at INTEGER, session TEXT,"
+        " day TEXT, user_msg TEXT, reply TEXT, faces TEXT, salience TEXT,"
+        " total REAL, source TEXT)"
+    )
+    con.execute(
+        "CREATE TABLE diary_entries (day TEXT PRIMARY KEY, text TEXT,"
+        " written_at INTEGER)"
+    )
+    return con
+
+
 # ---------- 1. capability 只读白名单 ----------
 
 
@@ -561,3 +575,85 @@ def test_other_commands_require_master():
     for inst, attr, extra in cases:
         out = _collect(getattr(inst, attr)(_ev(), *extra))
         assert "只对主人" in "".join(map(str, out)), attr
+
+
+# ---------- C-59：其余 memory_units 读者也按 owner 私聊过滤 ----------
+
+_BASE = "webchat:FriendMessage:webchat!wxid_c5jpthmgpy6222!"
+
+
+def _insert_memory(con, rows):
+    con.executemany(
+        "INSERT INTO memory_units VALUES (?,?,?,?,?,?,?,?,?,?)", rows
+    )
+    con.commit()
+
+
+def test_alive_memory_queries_filter_owner_sessions(tmp_path, monkeypatch):
+    db = tmp_path / "memory.db"
+    con = _diary_file_db(db)
+    now = int(time.time() * 1000)
+    _insert_memory(con, [
+        ("o", now - 2 * 3600 * 1000, _BASE + "wechat:private:wxid_c5jpthmgpy6222",
+         "2026-12-23", "主人记得鲸鱼的事", "嗯", "", "", 1.0, "chat"),
+        ("c", now, _BASE + "care:1", "2026-12-23", "internal care 鲸鱼", "我", "", "", 1.0, "care"),
+        ("a", now, _BASE + "ask_1", "2026-12-23", "ask 鲸鱼", "我", "", "", 1.0, "ask"),
+        ("t", now, _BASE + "wechat:private:perf_test", "2026-12-23", "test 鲸鱼", "我", "", "", 1.0, "test"),
+    ])
+    con.close()
+    monkeypatch.setattr(alive, "DIARY_DB", db)
+    hits = alive._memory_hits("鲸鱼")
+    assert "主人记得鲸鱼的事" in hits
+    assert "internal care" not in hits
+    assert "ask 鲸鱼" not in hits
+    assert "test 鲸鱼" not in hits
+    assert alive._owner_spoke_within(30) is False
+    con = sqlite3.connect(db)
+    con.execute("UPDATE memory_units SET at=? WHERE id='o'", (now,))
+    con.commit()
+    con.close()
+    assert alive._owner_spoke_within(30) is True
+
+
+def test_whale_self_material_filters_internal_sessions(tmp_path, monkeypatch):
+    db = tmp_path / "memory.db"
+    con = _diary_file_db(db)
+    today = time.strftime("%Y-%m-%d")
+    now = int(time.time() * 1000)
+    _insert_memory(con, [
+        ("o", now, _BASE + "wechat:private:wxid_c5jpthmgpy6222", today,
+         "主人高分记忆", "回", "", "", 9.0, "chat"),
+        ("c", now, _BASE + "care:1", today, "内部提示高分", "我", "", "", 10.0, "care"),
+        ("a", now, _BASE + "ask_1", today, "探针高分", "我", "", "", 9.0, "ask"),
+        ("t", now, _BASE + "test:1", today, "测试高分", "我", "", "", 9.0, "test"),
+    ])
+    con.close()
+    monkeypatch.setattr(whale_self, "DIARY_DB", db)
+    inst = whale_self.Main.__new__(whale_self.Main)
+    inst.self_data = {}
+    text = inst._material()
+    assert "主人高分记忆" in text
+    assert "内部提示高分" not in text
+    assert "探针高分" not in text
+    assert "测试高分" not in text
+
+
+def test_dashboard_memory_count_filters_internal_sessions(tmp_path, monkeypatch):
+    db = tmp_path / "memory.db"
+    con = _diary_file_db(db)
+    today = time.strftime("%Y-%m-%d")
+    now = int(time.time() * 1000)
+    _insert_memory(con, [
+        ("o", now, _BASE + "wechat:private:wxid_c5jpthmgpy6222", today,
+         "主人", "回", "", "", 1.0, "chat"),
+        ("c", now, _BASE + "care:1", today, "内部", "我", "", "", 1.0, "care"),
+        ("a", now, _BASE + "ask_1", today, "探针", "我", "", "", 1.0, "ask"),
+    ])
+    con.close()
+    monkeypatch.setattr(dashboard, "DIARY_DB", db)
+    for name in ("SELF", "EMOTION", "WANTS", "MISTAKES", "CARD", "OUT"):
+        monkeypatch.setattr(dashboard, name, tmp_path / f"{name}.missing")
+    monkeypatch.setattr(dashboard, "ASTRBOT_DB", tmp_path / "astrbot-missing.db")
+    inst = dashboard.Main.__new__(dashboard.Main)
+    text = inst._build()
+    assert "记忆单元：1 条" in text

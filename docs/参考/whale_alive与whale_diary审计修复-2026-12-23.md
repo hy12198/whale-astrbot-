@@ -72,3 +72,14 @@
 - 测试：`tests\test_evolve_schedule.py::test_recent_lines_only_counts_owner_private_sessions`；全量 `pytest -q` **795 passed**（原 794，新增 1）。
 - 部署：sync 备份 `state\sync-backups\20261223-012318`；AstrBot 01:23 重启，`astrbot.log` 01:23:24 加载 whale_evolve，无 ERROR。
 - 边界：历史周记/月记文件不重写；只有下一次生成会用新过滤。live 未手工触发 `/evolve weekly|monthly`。
+
+## 7. 附：其余 memory_units 读者同源过滤（C-59）
+
+C-57/C-58 之后继续扫所有 `memory_units` 读取点，还剩 4 处：
+
+- `whale_alive._memory_hits()`：深醒工具「翻记忆」；旧 SQL 只按 `user_msg LIKE ... OR reply LIKE ...`，care/ask/probe/测试行会被搜出来。
+- `whale_alive._owner_spoke_within()`：主动分享前查「主人最近 30 分钟说过话没有」；内部行会让它误判主人刚说过话，从而压下主动分享。
+- `whale_self._material()`：自省素材里的「今天的高分记忆」；内部行会进入自我反思。
+- `whale_dashboard._build()`：面板「记忆单元：N 条」；内部行会抬高计数。
+
+均加上与 C-57 相同的精确 owner 私聊条件。活体只读：7 天 226 行 owner 203/非 owner 23；`total>=6` 的 7 天行 102/84（18 条内部）；当日暂无新行。测试 `test_alive_memory_queries_filter_owner_sessions`、`test_whale_self_material_filters_internal_sessions`、`test_dashboard_memory_count_filters_internal_sessions`；全量 `pytest -q` **798 passed**（原 795，新增 3）。sync 备份 `state\sync-backups\20261223-013112`；AstrBot 01:31 重启加载 whale_alive/whale_self/whale_dashboard，无 ERROR/Traceback。边界：历史内部行未删除；`scripts\build_entities.py` 建的实体表仍从全量 `memory_units` 构建，未在本轮改（另开后续）。
