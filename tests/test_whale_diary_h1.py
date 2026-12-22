@@ -248,7 +248,7 @@ class CareTest(unittest.TestCase):
 
     def _insert(self, day, at, msg, total=5.0):
         self.con.execute(
-            "INSERT INTO memory_units VALUES (?,?, '', ?,?,'','{}','{}',?,'chat')",
+            "INSERT INTO memory_units VALUES (?,?, 'wechat:private:wxid_c5jpthmgpy6222', ?,?,'','{}','{}',?,'chat')",
             (f"id{at}", at, day, msg, total),
         )
         self.con.commit()
@@ -349,7 +349,10 @@ class CommandNotRecordedTest(unittest.TestCase):
                 return reply
 
         class _Event:
-            unified_msg_origin = ""
+            unified_msg_origin = "wechat:private:wxid_c5jpthmgpy6222"
+
+            def get_sender_id(self):
+                return diary.MASTER_WXID
 
             def get_message_str(self):
                 return message

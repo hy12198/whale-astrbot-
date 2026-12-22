@@ -21,6 +21,14 @@ from astrbot.api.provider import ProviderRequest
 
 CIRCLE = Path(r"D:\whale-astrbot\circle.json")
 MAX_PEOPLE = 20
+MASTER_WXID = "wxid_c5jpthmgpy6222"
+
+
+def _is_master(event) -> bool:
+    try:
+        return str(event.get_sender_id() or "") == MASTER_WXID
+    except Exception:  # noqa: BLE001
+        return False
 
 # 常见的关系词，用来从「我老板」「我同事」这类说法里提取
 RELATION_WORDS = (
@@ -139,6 +147,10 @@ class Main(star.Star):
 
     @filter.command("circle")
     async def circle_cmd(self, event: AstrMessageEvent, args: str = ""):
+        # C-52：社交圈是主人的关系信息，只给主人看/改
+        if not _is_master(event):
+            yield event.plain_result("这个只对主人开放。")
+            return
         arg = (args or "").strip()
         if arg.startswith("add"):
             parts = arg[3:].strip().split("|")

@@ -35,6 +35,15 @@ MISTAKES = Path(
 )
 CARD = Path(r"D:\DeepSeekHarness\memory\记忆卡.md")
 
+MASTER_WXID = "wxid_c5jpthmgpy6222"
+
+
+def _is_master(event: AstrMessageEvent) -> bool:
+    try:
+        return str(event.get_sender_id() or "") == MASTER_WXID
+    except Exception:  # noqa: BLE001
+        return False
+
 
 def _read(path: Path, fallback=None):
     try:
@@ -147,8 +156,10 @@ class Main(star.Star):
         try:
             con = sqlite3.connect(ASTRBOT_DB)
             rows = con.execute(
+                # C-52：created_at 存的是 UTC，必须转成本地日期再比
                 "SELECT token_input_other, token_input_cached, token_output "
-                "FROM chat_request_stats WHERE date(created_at)=date('now','localtime')"
+                "FROM chat_request_stats "
+                "WHERE date(created_at,'localtime')=date('now','localtime')"
             ).fetchall()
             con.close()
             if rows:
@@ -167,6 +178,10 @@ class Main(star.Star):
 
     @filter.command("whale")
     async def whale(self, event: AstrMessageEvent):
+        # C-52：面板含日记/自我/心愿/错误，只对主人开放
+        if not _is_master(event):
+            yield event.plain_result("这个只对主人开放。")
+            return
         try:
             OUT.parent.mkdir(parents=True, exist_ok=True)
             OUT.write_text(self._build(), encoding="utf-8")

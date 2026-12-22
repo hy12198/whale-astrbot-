@@ -1147,6 +1147,20 @@ class Main(star.Star):
         """醒一次。返回 (是否真干了实事, 这次做的事)。"""
         if self._running:
             return False, ""
+        # C-52：硬边界在入口统一兜住（旧版只在自动调度 _pick_wake_trigger 里查，
+        # 手动 /alive 能绕过每天 7 次 / 30 分钟间隔）。
+        try:
+            st0 = _state()
+            day0 = _today()
+            if int((st0.get("deepWakes") or {}).get(day0) or 0) >= MAX_DEEP_WAKES_PER_DAY:
+                logger.info("[whale-alive] 今天深醒次数到上限，跳过这次唤醒")
+                return False, ""
+            last0 = int(st0.get("lastLiveAt") or 0)
+            if last0 and int(time.time() * 1000) - last0 < wake.MIN_DEEP_GAP_MIN * 60 * 1000:
+                logger.info("[whale-alive] 距上次深醒不足 30 分钟，跳过这次唤醒")
+                return False, ""
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[whale-alive] 深醒限额检查失败: {exc}")
         self._running = True
         self._decision = None
         self._timeline_rows_read = 0
@@ -1569,5 +1583,29 @@ class Main(star.Star):
     # ---------- 手动触发（验证用）----------
     @filter.command("alive")
     async def alive_cmd(self, event: AstrMessageEvent, args: GreedyStr = ""):
+        # C-52：手动深醒只对主人开放，否则陌生人能借它绕过次数/间隔并
+        # 复用主人的 admin 工具上下文。
+        try:
+            uid = str(event.get_sender_id() or "")
+        except Exception:  # noqa: BLE001
+            uid = ""
+        if uid != MASTER_WXID:
+            yield event.plain_result("这个只对主人开放。")
+            return
+        # 先把硬上限摆明：到了上限/不到 30 分钟就别假装去醒
+        blocked = False
+        try:
+            st = _state()
+            day = _today()
+            last = int(st.get("lastLiveAt") or 0)
+            if int((st.get("deepWakes") or {}).get(day) or 0) >= MAX_DEEP_WAKES_PER_DAY:
+                blocked = True
+            elif last and int(time.time() * 1000) - last < wake.MIN_DEEP_GAP_MIN * 60 * 1000:
+                blocked = True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[whale-alive] 手动唤醒查限额失败: {exc}")
+        if blocked:
+            yield event.plain_result("现在不该再醒了（今天次数到上限，或距上次不到 30 分钟）。")
+            return
         yield event.plain_result("好，我去过一会儿，回来写草稿。")
         await self._live()

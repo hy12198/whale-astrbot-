@@ -219,7 +219,7 @@ class TestInjectDiarySurvivesBadMood:
         today = _time.strftime("%Y-%m-%d")
         yesterday = _time.strftime("%Y-%m-%d", _time.localtime(_time.time() - 86400))
         con.execute(
-            f"INSERT INTO memory_units VALUES ('a', 1000, '', '{today}',"
+            f"INSERT INTO memory_units VALUES ('a', 1000, 'wechat:private:wxid_c5jpthmgpy6222', '{today}',"
             " '九点睡醒了', '嗯', '{}', '{}', 7.0, 'chat')"
         )
         con.execute(
@@ -238,7 +238,7 @@ class TestInjectDiarySurvivesBadMood:
         inst = diary.Main.__new__(diary.Main)
         inst.con = con
         req = types.SimpleNamespace(prompt="你好", system_prompt="")
-        event = types.SimpleNamespace()
+        event = types.SimpleNamespace(get_sender_id=lambda: diary.MASTER_WXID)
 
         asyncio.run(inst.inject_diary(event, req))
 
@@ -285,7 +285,7 @@ class TestDiaryInjectionSplit:
         inst = diary.Main.__new__(diary.Main)
         inst.con = con
         req = types.SimpleNamespace(prompt="你今天日记里写了啥", system_prompt="")
-        event = types.SimpleNamespace()
+        event = types.SimpleNamespace(get_sender_id=lambda: diary.MASTER_WXID)
         asyncio.run(inst.inject_diary(event, req))
         assert "【你昨天的日记" in req.system_prompt
         assert "【你今天写的日记" in req.system_prompt
@@ -320,6 +320,6 @@ class TestOldSearchOwnership:
         inst = diary.Main.__new__(diary.Main)
         inst.con = con
         req = types.SimpleNamespace(prompt="我一周喝几次咖啡？", system_prompt="")
-        event = types.SimpleNamespace()
+        event = types.SimpleNamespace(get_sender_id=lambda: diary.MASTER_WXID)
         asyncio.run(inst.inject_diary(event, req))
         assert "【你翻到的旧事】" not in req.system_prompt

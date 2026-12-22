@@ -27,6 +27,14 @@ from astrbot.api.provider import ProviderRequest
 
 ARCHIVE = Path(r"D:\DeepSeekHarness\memory")
 BUDGET = 1600
+MASTER_WXID = "wxid_c5jpthmgpy6222"
+
+
+def _is_master(event) -> bool:
+    try:
+        return str(event.get_sender_id() or "") == MASTER_WXID
+    except Exception:  # noqa: BLE001
+        return False
 # 分段预算（任务书 C2）：以前固定段先把预算吃满，检索段只剩几十字被整块丢弃，
 # 于是「我一周喝几次咖啡」和「测试」注入的内容一模一样。现在检索命中优先。
 SEARCH_BUDGET = 600  # 检索命中保底
@@ -239,7 +247,7 @@ class Main(star.Star):
                 # 每月 1 日 04:00：2 年以上的归档压年度摘要
                 if now.tm_mday == 1 and now.tm_hour == 21 and 40 <= now.tm_min < 50:
                     await self._do_cold()
-                # 每年 1 月 1 日 05:00：记忆卡重写
+                # 每年 1 月 1 日 21:50：记忆卡重写
                 if now.tm_mon == 1 and now.tm_mday == 1 and now.tm_hour == 21 and 50 <= now.tm_min < 60:
                     await self._rewrite_card()
             except Exception as exc:  # noqa: BLE001
@@ -321,7 +329,9 @@ class Main(star.Star):
     async def _rewrite_card(self) -> bool:
         card_path = ARCHIVE / "记忆卡.md"
         card = self._read(card_path)
-        if "[重写 " in card:
+        # C-52：只认本年的重写标记。旧写法只要见到任何 `[重写 ` 就永久跳过，
+        # 2027 年重写一次后 2028 年起再也不重写。
+        if f"[重写 {time.strftime('%Y')}" in card:
             return False
         prompt = (
             "把下面这张记忆卡重写一遍：保留身份、主人、长期结论，"
@@ -584,6 +594,10 @@ class Main(star.Star):
     async def xingxi_cmd(
         self, event: AstrMessageEvent, args: str = "", extra: str = ""
     ):
+        # C-52：档案维护命令（归档/冷层/重写记忆卡）只对主人开放
+        if not _is_master(event):
+            yield event.plain_result("这个只对主人开放。")
+            return
         arg = f"{args} {extra}".strip()
         if arg == "archive":
             moved = self._do_archive()

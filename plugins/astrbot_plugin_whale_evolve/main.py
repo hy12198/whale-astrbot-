@@ -29,6 +29,14 @@ MISTAKES = DATA / "mistakes.json"
 CHOICES = DATA / "choices.json"
 CORRECTIONS = DATA / "corrections.json"
 EVOLVE_STATE = DATA / "schedule.json"  # C-56：周记/月记已跑周期
+MASTER_WXID = "wxid_c5jpthmgpy6222"
+
+
+def _is_master(event) -> bool:
+    try:
+        return str(event.get_sender_id() or "") == MASTER_WXID
+    except Exception:  # noqa: BLE001
+        return False
 WEEKLY = DATA / "weekly"
 MONTHLY = DATA / "monthly"
 BLIND = DATA / "blindtest"
@@ -612,6 +620,10 @@ class Main(star.Star):
     async def evolve_cmd(
         self, event: AstrMessageEvent, args: str = "", extra: str = ""
     ):
+        # C-52：/evolve 能读她的错误/取舍/周记并耗 LLM，只对主人开放
+        if not _is_master(event):
+            yield event.plain_result("这个只对主人开放。")
+            return
         arg = f"{args} {extra}".strip()
         if arg == "conflicts":
             out = await self._conflicts()

@@ -28,6 +28,17 @@ DATA_DIR = Path(__file__).parent / "data"
 DB_FILE = DATA_DIR / "memory.db"
 PROMISES_FILE = Path(r"D:\whale-astrbot\pending-promises.json")
 
+MASTER_WXID = "wxid_c5jpthmgpy6222"
+OWNER_SESSION_LIKE = "%wxid_c5jpthmgpy6222%"
+
+
+def _is_master(event) -> bool:
+    """C-52：日记/承诺/稳定事实只给主人看，陌生人不许偷看，也不许写进她的日记。"""
+    try:
+        return str(event.get_sender_id() or "") == MASTER_WXID
+    except Exception:  # noqa: BLE001
+        return False
+
 # H-1（2026-12-14）：日记要从「今天聊了什么」改成「她这一天怎么过的」。
 # 素材不在 memory.db 里——在别处：草稿纸（她醒着时自己写的）、B 站首页刷到什么、
 # 心愿（她自己冒出来的「我想…」）、情绪事件、身体节律。
@@ -733,8 +744,9 @@ class Main(star.Star):
         """
         try:
             cnt, first, last = self.con.execute(
-                "SELECT COUNT(*), MIN(at), MAX(at) FROM memory_units WHERE day=?",
-                (today,),
+                "SELECT COUNT(*), MIN(at), MAX(at) FROM memory_units "
+                "WHERE day=? AND session LIKE ?",
+                (today, OWNER_SESSION_LIKE),
             ).fetchone()
         except Exception:  # noqa: BLE001
             return ""
@@ -744,7 +756,8 @@ class Main(star.Star):
             lines.append(f"今天主人来过（{_hhmm(first)}–{_hhmm(last)}，{cnt} 句）。")
         try:
             row = self.con.execute(
-                "SELECT MAX(day) FROM memory_units WHERE day<?", (today,)
+                "SELECT MAX(day) FROM memory_units WHERE day<? AND session LIKE ?",
+                (today, OWNER_SESSION_LIKE),
             ).fetchone()
         except Exception:  # noqa: BLE001
             row = None
@@ -770,9 +783,9 @@ class Main(star.Star):
                 lines.append(f"你已经有 {gap_days} 天没跟主人说话了（上一次是 {prev_day}）。")
             try:
                 tail = self.con.execute(
-                    "SELECT user_msg FROM memory_units WHERE day=? "
+                    "SELECT user_msg FROM memory_units WHERE day=? AND session LIKE ? "
                     "ORDER BY total DESC LIMIT 2",
-                    (prev_day,),
+                    (prev_day, OWNER_SESSION_LIKE),
                 ).fetchall()
             except Exception:  # noqa: BLE001
                 tail = []
@@ -841,6 +854,10 @@ class Main(star.Star):
                 return
         except Exception:  # noqa: BLE001
             pass
+        # C-52：只记主人和她的对话。陌生人的消息不进 memory_units，否则会被
+        # 当成「主人来过」写进日记/时间感，也等于让外人污染她的记忆。
+        if not _is_master(event):
+            return
         try:
             user_msg = (event.get_message_str() or "").strip()
             result = event.get_result()
@@ -1047,6 +1064,9 @@ class Main(star.Star):
         本插件不再注入【你翻到的旧事】，避免同一轮两份旧事。
         没有就什么都不加——不硬凑。
         """
+        # C-52：整块注入只给主人（日记/承诺/稳定事实/情绪余波都是私密内容）。
+        if not _is_master(event):
+            return
         today = time.strftime("%Y-%m-%d")
         blocks: list[str] = []
 
@@ -1100,8 +1120,9 @@ class Main(star.Star):
                 )
 
         rows = self.con.execute(
-            "SELECT total, user_msg FROM memory_units WHERE day=? AND total>=6 ORDER BY total DESC LIMIT 5",
-            (today,),
+            "SELECT total, user_msg FROM memory_units WHERE day=? AND total>=6 "
+            "AND session LIKE ? ORDER BY total DESC LIMIT 5",
+            (today, OWNER_SESSION_LIKE),
         ).fetchall()
         if rows:
             lines = [f"- [{t}] {m[:60]}" for t, m in rows]
@@ -1142,6 +1163,10 @@ class Main(star.Star):
 
     @filter.command("diary")
     async def diary(self, event: AstrMessageEvent, args: str = ""):
+        # C-52：日记是私密内容，只给主人看
+        if not _is_master(event):
+            yield event.plain_result("这个只对主人开放。")
+            return
         arg = (args or "").strip()
         today = time.strftime("%Y-%m-%d")
         if arg == "list":

@@ -244,7 +244,21 @@ class Main(star.Star):
     # ---------- 版本 ----------
     def _save(self, bump: bool = True) -> None:
         if bump:
-            self.self_data["version"] = int(self.self_data.get("version") or 0) + 1
+            cur = int(self.self_data.get("version") or 0)
+            nxt = cur + 1
+            # C-52：回滚会把 version 退回旧值；版本号必须单调递增，
+            # 否则下一次保存会覆盖已有的版本快照（历史链断掉）。
+            try:
+                nums = [
+                    int(p.stem)
+                    for p in VERSIONS_DIR.glob("*.json")
+                    if p.stem.isdigit()
+                ]
+                if nums:
+                    nxt = max(nxt, max(nums) + 1)
+            except Exception:  # noqa: BLE001
+                pass
+            self.self_data["version"] = nxt
         self.self_data["updatedAt"] = int(time.time() * 1000)
         _write(SELF_FILE, self.self_data)
         if bump:
@@ -678,6 +692,9 @@ class Main(star.Star):
         return True, note
 
     async def _patch_cmd(self, event: AstrMessageEvent, arg: str):
+        if not _is_master(event):
+            yield event.plain_result("这个只对主人开放。")
+            return
         """B1/B2：/self patch list|show|apply|reject|rollback。"""
         parts = arg.split()
         sub = parts[1] if len(parts) > 1 else "list"
@@ -925,6 +942,10 @@ class Main(star.Star):
 
     @filter.command("self")
     async def self_cmd(self, event: AstrMessageEvent, args: GreedyStr = ""):
+        # C-52：/self 会改/回滚人设、触发自省，只对主人开放（陌生人命令也要拦）。
+        if not _is_master(event):
+            yield event.plain_result("这个只对主人开放。")
+            return
         # 实测 GreedyStr 只拿到第一个词（`/self patch apply p_xxx` → "patch"），
         # 所以直接从原始消息里切，别依赖框架的参数解析。
         raw = str(getattr(event, "message_str", "") or "").strip()

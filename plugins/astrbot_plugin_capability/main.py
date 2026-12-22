@@ -87,6 +87,59 @@ def _is_master(event: AstrMessageEvent) -> bool:
     return uid == MASTER_WXID
 
 
+# C-52：cap_file_read 的只读白名单。根目录之内也有密钥/配置，不能只看前缀。
+_READ_ROOTS = (
+    Path(r"D:\whale-astrbot"),
+    Path(r"D:\DeepSeekHarness\memory"),
+)
+_SECRET_NAMES = {
+    ".api-key",
+    ".glm-key",
+    ".token",
+    ".env",
+    ".env.local",
+    "cmd_config.json",
+    "memory.db",
+    "credentials",
+}
+_SECRET_SUFFIXES = (".key", ".pem", ".pfx")
+_BLOCKED_DIRS = {
+    "astrbot",
+    "venv",
+    "python",
+    "runtime",
+    "backup",
+    "state",
+    "logs",
+    ".git",
+    "node_modules",
+}
+
+
+def _read_allowed(target: Path, roots=None) -> bool:
+    """target 是否允许 cap_file_read 读（已 resolve）。"""
+    roots = tuple(Path(r).resolve() for r in (roots or _READ_ROOTS))
+    matched = None
+    for root in roots:
+        try:
+            target.relative_to(root)
+            matched = root
+            break
+        except ValueError:
+            continue
+    if matched is None:
+        return False
+    name = target.name.lower()
+    if name in _SECRET_NAMES or name.startswith(".env") or name.endswith(_SECRET_SUFFIXES):
+        return False
+    rel = target.relative_to(matched)
+    if matched == roots[0]:
+        dirs = {p.lower() for p in rel.parts[:-1]}
+        if dirs & _BLOCKED_DIRS:
+            return False
+    return True
+
+
 def _run(cmd: list[str], timeout: int = 120) -> dict:
     try:
         proc = subprocess.run(
@@ -159,20 +212,14 @@ class Main(star.Star):
         """
         if not _is_master(event):
             return "这个能力只对主人开放。"
-        # 只读白名单：限制在项目/档案目录内，防止被提示注入后读 .api-key 或系统文件
-        allowed_roots = (
-            Path(r"D:\whale-astrbot"),
-            Path(r"D:\DeepSeekHarness\memory"),
-        )
+        # 只读白名单：限制在项目/档案目录内，并挡掉密钥/配置/运行态目录
+        # （防止被提示注入后读 .api-key、cmd_config.json 等；C-52）
         try:
             target = Path(path).resolve()
         except OSError:
             return "路径不合法。"
-        if not any(
-            str(target).startswith(str(root.resolve()) + "\\") or str(target) == str(root.resolve())
-            for root in allowed_roots
-        ):
-            return "这个路径不在允许范围内（只读项目与档案目录）。"
+        if not _read_allowed(target):
+            return "这个路径不在允许范围内（只读项目与档案目录，且不含密钥/配置/运行态）。"
         try:
             with target.open("r", encoding="utf-8-sig", errors="replace") as f:
                 text = f.read(8000)

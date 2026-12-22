@@ -242,6 +242,10 @@ class Main(star.Star):
     # ---------- 命令 ----------
     @filter.command("wants")
     async def wants_cmd(self, event: AstrMessageEvent, args: GreedyStr = ""):
+        # C-52：心愿清单与 /wants do 只对主人开放（陌生人不能替她做决定）
+        if not _is_master(event):
+            yield event.plain_result("这个只对主人开放。")
+            return
         raw = str(getattr(event, "message_str", "") or "").strip()
         words = raw.split()
         if words and words[0].lstrip("/").startswith("wants"):

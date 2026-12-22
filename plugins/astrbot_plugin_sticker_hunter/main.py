@@ -152,8 +152,13 @@ def _save(data: bytes, category: str) -> str:
         return ""
     target_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(data).hexdigest()[:12]
-    existing = {p.stem for p in target_dir.glob("*")}
-    if digest in existing:
+    # C-52：文件叫 hunt-<digest>.<ext>，以前拿不带前缀的 digest 去比 p.stem，
+    # 永远匹配不上 → 同一张图重复保存/重复计数。
+    prefix = f"hunt-{digest}"
+    if any(
+        p.stem == prefix or p.stem.startswith(prefix + ".")
+        for p in target_dir.glob(f"{prefix}*")
+    ):
         return ""
     try:
         img = Image.open(io.BytesIO(data))
