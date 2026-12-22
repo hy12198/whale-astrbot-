@@ -50,6 +50,14 @@ def _is_master(event: AstrMessageEvent) -> bool:
         return False
 
 
+def _is_group_event(event) -> bool:
+    """C-66：面板含日记/自我/心愿/错误，不在群里显示。"""
+    try:
+        return "GroupMessage" in str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _read(path: Path, fallback=None):
     try:
         if path.suffix == ".json":
@@ -184,8 +192,8 @@ class Main(star.Star):
 
     @filter.command("whale")
     async def whale(self, event: AstrMessageEvent):
-        # C-52：面板含日记/自我/心愿/错误，只对主人开放
-        if not _is_master(event):
+        # C-52：面板含日记/自我/心愿/错误，只对主人开放；C-66 排群聊
+        if not _is_master(event) or _is_group_event(event):
             yield event.plain_result("这个只对主人开放。")
             return
         try:

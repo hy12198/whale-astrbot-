@@ -1671,7 +1671,7 @@ class Main(star.Star):
             uid = str(event.get_sender_id() or "")
         except Exception:  # noqa: BLE001
             uid = ""
-        if uid != MASTER_WXID:
+        if uid != MASTER_WXID or _is_group_event(event):
             yield event.plain_result("这个只对主人开放。")
             return
         # 先把硬上限摆明：到了上限/不到 30 分钟就别假装去醒

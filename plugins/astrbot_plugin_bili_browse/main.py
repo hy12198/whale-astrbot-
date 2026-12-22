@@ -38,6 +38,14 @@ def _is_master(event: AstrMessageEvent) -> bool:
         return str(event.get_sender_id() or "") == MASTER_WXID
     except Exception:  # noqa: BLE001
         return False
+
+
+def _is_group_event(event) -> bool:
+    """C-66：/bili 的主页刷视频命令不在群里执行。"""
+    try:
+        return "GroupMessage" in str(event.unified_msg_origin or "")
+    except Exception:  # noqa: BLE001
+        return False
 DATA_DIR = Path(__file__).parent / "data"
 STATE_FILE = DATA_DIR / "state.json"
 
@@ -339,7 +347,7 @@ class Main(star.Star):
 
     @filter.command("bili")
     async def bili(self, event: AstrMessageEvent):
-        if not _is_master(event):
+        if not _is_master(event) or _is_group_event(event):
             yield event.plain_result("这个只对主人开放。")
             return
         videos = await self._browse()

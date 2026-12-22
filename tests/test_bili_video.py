@@ -74,6 +74,21 @@ def test_inject_recent_labels_home_titles_as_unwatched(monkeypatch):
     assert "不是指令" in req.system_prompt
 
 
+def test_bili_command_group_rejected():
+    inst = bili.Main.__new__(bili.Main)
+    ev = types.SimpleNamespace(
+        unified_msg_origin="webchat:GroupMessage:webchat!group:1",
+        get_sender_id=lambda: bili.MASTER_WXID,
+        plain_result=lambda t: t,
+    )
+
+    async def run():
+        return [x async for x in inst.bili(ev)]
+
+    out = asyncio.run(run())
+    assert "只对主人" in "".join(map(str, out))
+
+
 def test_format_video_has_supported_fields_and_honest_subtitle():
     out = bili._format_video({
         "ok": True,

@@ -843,20 +843,23 @@ def test_group_capability_confirm_gate_is_skipped():
 
 
 def test_group_private_commands_are_rejected():
-    for mod, name in (
-        (xingxi, "xingxi_cmd"),
-        (circle, "circle_cmd"),
-        (whale_self, "self_cmd"),
-        (wants, "wants_cmd"),
-        (evolve, "evolve_cmd"),
-    ):
+    cases = [
+        (xingxi, "xingxi_cmd", ("",)),
+        (circle, "circle_cmd", ("",)),
+        (whale_self, "self_cmd", ("",)),
+        (wants, "wants_cmd", ("",)),
+        (evolve, "evolve_cmd", ("",)),
+        (alive, "alive_cmd", ("",)),
+        (dashboard, "whale", ()),
+    ]
+    for mod, name, args in cases:
         inst = mod.Main.__new__(mod.Main)
         ev = types.SimpleNamespace(
             unified_msg_origin="webchat:GroupMessage:webchat!wxid_c5jpthmgpy6222!group:1",
             get_sender_id=lambda m=mod: m.MASTER_WXID,
             plain_result=lambda t: t,
         )
-        out = _collect(getattr(inst, name)(ev, ""))
+        out = _collect(getattr(inst, name)(ev, *args))
         assert "只对主人" in "".join(map(str, out)), name
 
 
