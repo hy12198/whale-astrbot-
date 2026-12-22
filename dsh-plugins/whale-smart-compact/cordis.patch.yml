@@ -1,0 +1,17 @@
+# @local/whale-smart-compact bundle patch.
+#
+# Local fork of dsh-smart-compact@0.6.3 (see docs/FORK.md). It is the only
+# active compaction engine on the whale profile: the upstream dsh-smart-compact
+# row is disabled in the profile patch, and both patches must not be enabled at
+# the same time (they contend for the single `compaction` slot).
+#
+# The row id is `whale-smart-compact` so it can never collide with the upstream
+# row. Config stays in the profile patch (thresholdRatio 0.9 on this machine).
+- insert:
+    - id: whale-smart-compact
+      name: '@local/whale-smart-compact'
+      config:
+        enabled: true
+        auto: true
+        thresholdRatio: 0.9
+        minAddedTokens: 100000

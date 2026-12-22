@@ -27,8 +27,10 @@
 
 ## 上下文换窗（dsh-smart-compact）
 
-- 本机 smart-compact 接管压缩槽：到线（0.3×窗口 ≈ 31.5 万 tok）自动无损换窗，不做 LLM 摘要；旧内容用 `ctx_history` 回查。
-- 简报已由 `@local/whale-compact-brief` 补进系统提示（C-31，2026-12-22）；但 25·50·75% / grace 提醒仍到不了模型（原插件那路在 DSH 0.2.x 失效）——所以**靠自己执行**：
+- 本机 smart-compact 已换成本地 fork `@local/whale-smart-compact`（`dsh-plugins\whale-smart-compact`；上游 npm 行 `disabled: true`）：`thresholdRatio=0.9`，但受 256k 回答预留限制，实际强制换窗线 = `min(0.9×1,048,576, 792,576−8192)=784,384`（≈74.8% 窗口）；到线自动无损换窗，不做 LLM 摘要，旧内容用 `ctx_history` 回查。
+- 提醒已修到 DSH 0.2.x：fork 的 `system-prompt/assemble` 监听把 BRIEFING / 25·50·75% / grace / wall 追加进 `PromptPresentation.sections`；静态 `@local/whale-compact-brief` 仍留作中文兜底（会与 fork 的英文简报重复一次）。
+- 外来摘要保险：自上次换窗起累计 2 次非本插件（摘要无 `[smart-compact rollover]` 标记）的 `compaction/summary` → 下一次 pre-step 强制一次无损换窗，trigger 记 `foreign-insurance`。
+- 自己仍要执行：
   - 每个任务收尾、每有结论、以及换窗前，写 `ctx_notes`（目标、已定决策、下一步、细节在哪）。
   - 新窗口开工前先 `ctx_notes list/read`；看到锚点带 ⚠️ STALE 时先 `ctx_history` 核对，不要把旧笔记当现状。
   - 长任务开始前、话题切换时，先写笔记再调 `new_context`（零模型调用换窗）。
@@ -43,7 +45,7 @@
 ## 代码与运行
 
 - 桥接代码已并入本仓库 `bridge\`（旧路径 `D:\whale-bridge` 是 junction，兼容保留）；桥接进程跑的是 `D:\whale-astrbot\python\python.exe`，**不是 venv**——装包别装错。
-- 测试：根目录 `.\venv\Scripts\python.exe -m pytest` 一条命令跑全量（`tests` + `bridge/tests`；当前 772 例，会随修复增加）；根 `pytest.ini` + `conftest.py` 防止误收 `python/`、解决 `bridge` 包名冲突。单跑 `pytest tests` / `pytest bridge/tests` 也可。
+- 测试：根目录 `.\venv\Scripts\python.exe -m pytest` 一条命令跑全量（`tests` + `bridge/tests`；当前 774 例，会随修复增加）；根 `pytest.ini` + `conftest.py` 防止误收 `python/`、解决 `bridge` 包名冲突。单跑 `pytest tests` / `pytest bridge/tests` 也可。
 - 改 `plugins\` 后必须跑 `scripts\sync_plugins.py`，否则不生效。
 - 不改 `AstrBot\astrbot\` 源码（升级即丢）；不改 `python\Lib\site-packages\wechatauto\`（重装即丢）。
 - 用 powershell使用版本7，不要和命令行打架。
