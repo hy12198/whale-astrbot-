@@ -34,6 +34,27 @@ GITHUB_FALLBACK_IPS = (
     "140.82.121.3",
 )
 
+# C-54（audit-ops）：兜底只对连接类失败做，限次数/单次超时/总预算，
+# 别把一次失败放大成 6 次全超时（旧实现 push 6×300s = 30 分钟）。
+NET_RETRY_LIMIT = 3
+NET_RETRY_TIMEOUT_S = 60
+NET_RETRY_BUDGET_S = 120
+NET_RETRY_MARKERS = (
+    "failed to connect",
+    "connection was reset",
+    "connection reset",
+    "could not resolve host",
+    "recv failure",
+    "connection timed out",
+    "operation timed out",
+    "timeout after",
+    "empty reply from server",
+    "rpc failed",
+    "expected flush after ref listing",
+    "early eof",
+    "the remote end hung up unexpectedly",
+)
+
 
 def _log(line: str) -> None:
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -48,7 +69,9 @@ def _log(line: str) -> None:
 def _alert(msg: str) -> None:
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 每日 git 备份失败：{msg}"
     try:
-        ALERT.write_text(line + "\n", encoding="utf-8")
+        # C-54：和其它告警来源共用 ALERT.txt，必须追加，不能覆盖别人的。
+        with ALERT.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
     except OSError:
         pass
     _log("ALERT " + msg)
@@ -73,20 +96,33 @@ def _git(*args: str, timeout: int = 300) -> tuple[int, str]:
     return proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()
 
 
+def _is_retryable_net_error(out: str) -> bool:
+    text = (out or "").lower()
+    return any(m in text for m in NET_RETRY_MARKERS)
+
+
 def _git_net(*args: str, timeout: int = 300) -> tuple[int, str]:
-    """要走网络的 git（fetch/push）：正常跑；失败再用已知 IP 兜底重试一次。"""
+    """要走网络的 git（fetch/push）：直连失败且是连接类错误时，限次用已知 IP 兜底。"""
     code, out = _git(*args, timeout=timeout)
     if code == 0:
         return code, out
+    if not _is_retryable_net_error(out):
+        return code, out
     first_out = out
+    deadline = time.monotonic() + NET_RETRY_BUDGET_S
+    tried = 0
     for ip in GITHUB_FALLBACK_IPS:
+        if tried >= NET_RETRY_LIMIT or time.monotonic() >= deadline:
+            break
+        per = int(min(timeout, NET_RETRY_TIMEOUT_S, max(5, deadline - time.monotonic())))
+        tried += 1
         code2, out2 = _git(
-            "-c", f"http.curloptResolve=github.com:443:{ip}", *args, timeout=timeout
+            "-c", f"http.curloptResolve=github.com:443:{ip}", *args, timeout=per
         )
         if code2 == 0:
             _log(f"直连失败（{args[0]}），用 curloptResolve={ip} 重试成功")
             return code2, out2
-    return 1, f"{first_out}；curloptResolve 兜底（{len(GITHUB_FALLBACK_IPS)} 个 IP）也失败"
+    return code, f"{first_out}；curloptResolve 兜底（尝试 {tried} 次）也失败"
 
 
 def main() -> int:
@@ -114,17 +150,23 @@ def main() -> int:
     # 2026-12-14 补：以前「没有改动」就直接 return 了——**上次推送失败留下的本地
     # 提交永远不会被补推**（今天 43d911a 就被网络卡在本地两小时）。这里改成：
     # 不管有没有新提交，只要本地领先 origin/main 就推。
-    code, out = _git_net("fetch", "origin", timeout=120)
-    if code != 0:
-        _log(f"fetch 失败，用本地 origin/main 判断：{out[:120]}")
+    fetch_code, fetch_out = _git_net("fetch", "origin", timeout=120)
+    if fetch_code != 0:
+        _log(f"fetch 失败，用本地 origin/main 判断：{fetch_out[:120]}")
     code, out = _git("rev-list", "--count", "origin/main..HEAD")
-    ahead = 0
-    if code == 0:
-        try:
-            ahead = int(out.strip().splitlines()[-1])
-        except (ValueError, IndexError):
-            ahead = 0
+    if code != 0:
+        # C-54：以前这里会把 ahead 当 0，然后静默成功返回；现在必须报出来。
+        _alert(f"rev-list 失败：{out[:300]}")
+        return 1
+    try:
+        ahead = int(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        _alert(f"rev-list 输出看不懂：{out[:300]}")
+        return 1
     if ahead <= 0:
+        if fetch_code != 0:
+            _alert(f"fetch 失败，无法确认远端状态：{fetch_out[:300]}")
+            return 1
         _log("与 origin/main 一致，不用推")
         return 0
 
@@ -132,6 +174,8 @@ def main() -> int:
     if code != 0:
         _alert(f"push 失败：{out[:300]}")
         return 1
+    if fetch_code != 0:
+        _log(f"fetch 失败但 push 成功：{fetch_out[:120]}")
     _log(f"已推送 {ahead} 个提交到 origin/main")
     return 0
 

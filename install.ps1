@@ -12,7 +12,7 @@
 #   1. 检查依赖（python / node / ffmpeg / 旧家）
 #   2. 建 venv、装依赖
 #   3. 建数据目录
-#   4. 注册两个计划任务（自启 + 每日备份）
+#   4. 注册 5 个计划任务（自启、数据备份、git 备份、watchdog、微信记忆导出）
 #   5. 打印下一步该做什么（填 API Key、登录微信）
 
 $ErrorActionPreference = 'Stop'
@@ -55,16 +55,27 @@ $venv = Join-Path $root 'venv'
 $venvPy = Join-Path $venv 'Scripts\python.exe'
 if (-not (Test-Path $venvPy)) {
     & $py -m venv $venv
+    if ($LASTEXITCODE -ne 0) { Fail "venv 创建失败（exit $LASTEXITCODE）"; exit 1 }
     Ok 'venv 已创建'
 } else { Ok 'venv 已存在' }
 
-$req = Join-Path $root 'requirements.txt'
-if (Test-Path $req) {
-    & $venvPy -m pip install -q -r $req
-    Ok '依赖已安装'
-} else {
-    Warn '没有 requirements.txt，跳过（AstrBot 自带依赖）'
+# 2026-12-22 audit-ops（C-54）：仓库根没有 requirements.txt；AstrBot 的依赖在
+# AstrBot\requirements.txt，运维/测试依赖在 requirements-ops.txt。少了就装空 venv。
+$req = Join-Path $root 'AstrBot\requirements.txt'
+if (-not (Test-Path $req)) {
+    Fail "找不到 $req，不能装空 venv"
+    exit 1
 }
+& $venvPy -m pip install -q -r $req
+if ($LASTEXITCODE -ne 0) { Fail "AstrBot 依赖安装失败（exit $LASTEXITCODE）"; exit 1 }
+$opsReq = Join-Path $root 'requirements-ops.txt'
+if (-not (Test-Path $opsReq)) {
+    Fail "找不到 $opsReq（monitor/verify/测试需要 requests/pytest）"
+    exit 1
+}
+& $venvPy -m pip install -q -r $opsReq
+if ($LASTEXITCODE -ne 0) { Fail "运维依赖安装失败（exit $LASTEXITCODE）"; exit 1 }
+Ok '依赖已安装'
 
 # ---------- 3. 数据目录 ----------
 Step 3 '准备数据目录'
@@ -94,15 +105,39 @@ $tasks = @(
         Name = 'WhaleAstrBot Backup'
         Action = New-ScheduledTaskAction -Execute $venvPy -Argument 'D:\whale-astrbot\backup.py' -WorkingDirectory $root
         Trigger = New-ScheduledTaskTrigger -Daily -At '22:45'
+    },
+    @{
+        # C-54：全新安装以前只注册上面两个任务，缺 Watchdog / Git Backup / 记忆导出。
+        Name = 'WhaleAstrBot Git Backup'
+        Action = New-ScheduledTaskAction -Execute $venvPy -Argument 'D:\whale-astrbot\scripts\git_backup.py' -WorkingDirectory $root
+        Trigger = New-ScheduledTaskTrigger -Daily -At '03:00'
+    },
+    @{
+        Name = 'WhaleAstrBot Watchdog'
+        Action = New-ScheduledTaskAction -Execute 'C:\Windows\System32\wscript.exe' -Argument '//B //Nologo "D:\whale-astrbot\watchdog-hidden.vbs"'
+        Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Days 365)
+    },
+    @{
+        Name = 'Whale WeChat Memory Export'
+        Action = New-ScheduledTaskAction -Execute (Join-Path $venv 'Scripts\pythonw.exe') -Argument 'D:\whale-astrbot\scripts\export_wechat_memory.py' -WorkingDirectory $root
+        Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 10)
     }
 )
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
+$failedTasks = @()
 foreach ($t in $tasks) {
     try {
         Register-ScheduledTask -TaskName $t.Name -Action $t.Action -Trigger $t.Trigger -Settings $settings -Principal $principal -Force | Out-Null
         Ok "已注册 $($t.Name)"
-    } catch { Fail "注册 $($t.Name) 失败: $($_.Exception.Message)" }
+    } catch {
+        Fail "注册 $($t.Name) 失败: $($_.Exception.Message)"
+        $failedTasks += $t.Name
+    }
+}
+if ($failedTasks.Count -gt 0) {
+    Fail "计划任务未全部注册：$($failedTasks -join ', ')"
+    exit 1
 }
 
 # ---------- 6. 下一步 ----------

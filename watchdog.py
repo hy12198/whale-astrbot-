@@ -270,7 +270,9 @@ def _check_bridge_zstd() -> None:
         )
         log(msg)
         try:
-            Path(r"D:\whale-astrbot\ALERT.txt").write_text(msg + "\n", encoding="utf-8")
+            # C-54：ALERT.txt 多来源共用，追加写；不要覆盖别的告警。
+            with Path(r"D:\whale-astrbot\ALERT.txt").open("a", encoding="utf-8") as f:
+                f.write(msg + "\n")
         except OSError:
             pass
 

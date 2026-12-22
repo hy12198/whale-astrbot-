@@ -1,4 +1,4 @@
-"""C-54：验收探针脚本中途失败/中断时也要清掉已写入的测试记忆并释放锁。"""
+"""C-50：验收探针脚本中途失败/中断时也要清掉已写入的测试记忆并释放锁。"""
 from __future__ import annotations
 
 import importlib.util

@@ -499,7 +499,7 @@ def run_audit() -> tuple[bool, str]:
 
 
 def _snapshot(path: Path):
-    """C-54：写盘前的原文（文件不存在返回 None），失败时按它还原。"""
+    """C-51：写盘前的原文（文件不存在返回 None），失败时按它还原。"""
     try:
         return path.read_bytes()
     except FileNotFoundError:
@@ -613,7 +613,7 @@ def apply(
                 }
                 save_json(cursor_path, cur)
         except BaseException:
-            # C-54：计划表写出去之后任何一步失败（audit 超时/报告写不进/
+            # C-51：计划表写出去之后任何一步失败（audit 超时/报告写不进/
             # registry 或游标写失败）都要把已落盘的四处一起还原，别留下
             # 「计划表有行、去重表没记」的半截状态。
             _restore(plan_path, plan_backup)

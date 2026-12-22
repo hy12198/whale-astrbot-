@@ -6,11 +6,13 @@
 
 import shutil
 import sqlite3
+import sys
 import time
 from pathlib import Path
 
 ROOT = Path(r"D:\whale-astrbot")
 ARCHIVE = ROOT / "backup" / "daily"
+ALERT = ROOT / "ALERT.txt"
 KEEP_DAYS = 7
 
 # SQLite 库：用 backup API，运行中的库也能安全备份
@@ -44,6 +46,17 @@ SINGLE_FILES = [
 PLUGIN_DATA_ROOT = ROOT / "AstrBot" / "data" / "plugins"
 
 
+def _alert(msg: str) -> None:
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 每日备份失败：{msg}"
+    try:
+        # C-54：ALERT.txt 是多来源共用的，追加写，别覆盖 monitor/relay/git_backup 的告警。
+        with ALERT.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+    print(f"ALERT {msg}")
+
+
 def backup_sqlite(src: Path, dst: Path) -> bool:
     if not src.exists():
         return False
@@ -61,27 +74,39 @@ def backup_sqlite(src: Path, dst: Path) -> bool:
         return False
 
 
-def main() -> None:
+def main() -> int:
+    """备份到当天目录；任何一项失败就 ALERT+非零退出，且不删旧备份（C-54）。"""
     stamp = time.strftime("%Y%m%d")
     target = ARCHIVE / stamp
-    target.mkdir(parents=True, exist_ok=True)
+    work = ARCHIVE / f"{stamp}.tmp"
+    if work.exists():
+        shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
 
     ok = 0
+    errors: list[str] = []
     for src in DB_FILES:
-        if backup_sqlite(src, target / src.name):
+        if not src.exists():
+            errors.append(f"{src.name} 不存在")
+            print(f"  ERR {src.name}: 文件不存在")
+            continue
+        if backup_sqlite(src, work / src.name):
             ok += 1
             print(f"  OK {src.name}")
+        else:
+            errors.append(f"{src.name} 备份失败")
 
     for src_dir, name in COPY_DIRS:
         if not src_dir.exists():
             continue
         try:
             shutil.copytree(
-                src_dir, target / name, dirs_exist_ok=True, symlinks=False
+                src_dir, work / name, dirs_exist_ok=True, symlinks=False
             )
             ok += 1
             print(f"  OK {name}/")
         except OSError as exc:
+            errors.append(f"{name}/ 复制失败")
             print(f"  ERR {name}/: {exc}")
 
     # AstrBot 配置 + 各插件 data（D6）
@@ -89,12 +114,13 @@ def main() -> None:
         if not src.is_file():
             continue
         try:
-            dst = target / name
+            dst = work / name
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
             ok += 1
             print(f"  OK {name}")
         except OSError as exc:
+            errors.append(f"{name} 复制失败")
             print(f"  ERR {name}: {exc}")
 
     if PLUGIN_DATA_ROOT.is_dir():
@@ -105,16 +131,46 @@ def main() -> None:
             try:
                 shutil.copytree(
                     data_dir,
-                    target / "plugins" / plugin_dir.name,
+                    work / "plugins" / plugin_dir.name,
                     dirs_exist_ok=True,
                     symlinks=False,
                 )
                 ok += 1
             except OSError as exc:
+                errors.append(f"plugins/{plugin_dir.name} 复制失败")
                 print(f"  ERR plugins/{plugin_dir.name}: {exc}")
 
-    # 清理旧备份
-    keep = {time.strftime("%Y%m%d", time.localtime(time.time() - i * 86400)) for i in range(KEEP_DAYS)}
+    if errors:
+        # 失败：不落成当天备份，也不删旧备份；保留上一份好的。
+        shutil.rmtree(work, ignore_errors=True)
+        _alert("；".join(errors)[:300])
+        return 1
+
+    # 成功：用临时目录 + 原子换名，避免写一半变成「当天备份」。
+    old = ARCHIVE / f"{stamp}.old"
+    try:
+        if old.exists():
+            shutil.rmtree(old, ignore_errors=True)
+        if target.exists():
+            target.rename(old)
+        work.rename(target)
+    except OSError as exc:
+        if old.exists() and not target.exists():
+            try:
+                old.rename(target)
+            except OSError:
+                pass
+        shutil.rmtree(work, ignore_errors=True)
+        _alert(f"落盘失败：{exc}")
+        return 1
+    if old.exists():
+        shutil.rmtree(old, ignore_errors=True)
+
+    # 只有成功才清理旧备份（保留最近 KEEP_DAYS 天）
+    keep = {
+        time.strftime("%Y%m%d", time.localtime(time.time() - i * 86400))
+        for i in range(KEEP_DAYS)
+    }
     removed = 0
     for d in ARCHIVE.iterdir():
         if d.is_dir() and d.name.isdigit() and d.name not in keep:
@@ -125,8 +181,9 @@ def main() -> None:
     print(
         f"[backup] {stamp}: {ok} 项，{size/1024/1024:.1f} MB，清理 {removed} 个旧备份"
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
 

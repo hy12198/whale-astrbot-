@@ -57,9 +57,13 @@ query-*.py
 probe-*.py
 measure.py
 verify-*.py
+# C-54：verify-all.py 是运维验收脚本，且有 tests/test_verify_all.py 依赖，必须进仓库
+!verify-all.py
 migrate-*.py
 clean-*.py
 *.txt
+# C-54：全新安装要用的运维/测试依赖清单（install.ps1 引用）
+!requirements-ops.txt
 provider-request-dump.json
 perf-*.md
 

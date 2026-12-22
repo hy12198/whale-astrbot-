@@ -21,11 +21,19 @@ INTERVAL = 300
 _fail_streak = 0
 
 
+OWN_ALERT_TAG = "[monitor]"
+
+
 def raise_alert(msg: str) -> None:
-    """告警：写文件 + 桌面提示（不依赖微信，微信挂了也能看到）。"""
-    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    """告警：写文件 + 桌面提示（不依赖微信，微信挂了也能看到）。
+
+    C-54：ALERT.txt 是 monitor / relay / watchdog / git_backup / backup 共用的，
+    自己那行带 [monitor] 标记；恢复时只清自己那几行，不能把别人的告警删掉。
+    """
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {OWN_ALERT_TAG} {msg}"
     try:
-        ALERT.write_text(line + "\n", encoding="utf-8")
+        with ALERT.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
     except OSError:
         pass
     try:
@@ -36,6 +44,25 @@ def raise_alert(msg: str) -> None:
             timeout=5,
         )
     except Exception:  # noqa: BLE001
+        pass
+
+
+def clear_own_alert() -> None:
+    """服务恢复时只移除 monitor 自己写的行，其它来源的告警保留。"""
+    try:
+        text = ALERT.read_text(encoding="utf-8")
+    except OSError:
+        return
+    lines = text.splitlines()
+    kept = [ln for ln in lines if OWN_ALERT_TAG not in ln]
+    if len(kept) == len(lines):
+        return
+    try:
+        if kept:
+            ALERT.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        else:
+            ALERT.unlink()
+    except OSError:
         pass
 
 
@@ -176,11 +203,7 @@ def main() -> None:
                 _fail_streak = 0  # 报过就重置，避免每 5 分钟刷一次
         else:
             _fail_streak = 0
-            try:
-                if ALERT.exists():
-                    ALERT.unlink()
-            except OSError:
-                pass
+            clear_own_alert()
         # 消息失败率告警：今天失败 >= 3 条 且 失败率 >= 15%
         if recv > 0 and fail >= 3 and fail / max(recv, 1) >= 0.15:
             raise_alert(f"消息失败偏多：今天失败 {fail}/{recv} 条（{fail*100//recv}%）")

@@ -421,7 +421,7 @@ def test_overflow_blocks_new_rows(tmp_path, monkeypatch):
 
 
 def test_report_write_failure_rolls_back_plan_registry_cursor(tmp_path, monkeypatch):
-    """C-54：计划表写出去之后失败（报告目录建不了）要全部还原，重跑不能重复建行。"""
+    """C-51：计划表写出去之后失败（报告目录建不了）要全部还原，重跑不能重复建行。"""
     pack = _pack([_msg(1, BASE, WHALE, "测试消息")])
     findings = {"date": "2026-12-22", "findings": [_finding(fp="new-fp")]}
     base, plan, reg, cur = _args(tmp_path, pack, findings)

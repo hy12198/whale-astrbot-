@@ -181,6 +181,19 @@ class RetryTest(unittest.TestCase):
                 relay._alert("测试告警")
             self.assertIn("测试告警", target.read_text(encoding="utf-8"))
 
+    def test_alert_appends_shared_file(self):
+        """C-54：ALERT.txt 共用，relay 只能追加，不能盖掉别人的告警。"""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "ALERT.txt"
+            target.write_text("[monitor] 服务不在\n", encoding="utf-8")
+            with patch.object(relay, "ALERT_FILE", target):
+                relay._alert("测试告警")
+            txt = target.read_text(encoding="utf-8")
+            self.assertIn("[monitor] 服务不在", txt)
+            self.assertIn("测试告警", txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -758,7 +758,9 @@ def _alert(msg: str) -> None:
     """写 ALERT.txt（monitor 用同一份），连接类彻底失败时留个能对上的时间点。"""
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     try:
-        ALERT_FILE.write_text(line + "\n", encoding="utf-8")
+        # C-54：monitor/watchdog/git_backup/backup 共用 ALERT.txt，追加写，别覆盖。
+        with ALERT_FILE.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
     except OSError:
         pass
 

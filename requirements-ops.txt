@@ -1,0 +1,4 @@
+# 运维 / 测试脚本依赖（AstrBot\requirements.txt 之外）
+# 全新安装由 install.ps1 一起装进 venv（C-54）。
+requests>=2.31
+pytest>=8
