@@ -37,6 +37,11 @@ def _is_master(event) -> bool:
         return str(event.get_sender_id() or "") == MASTER_WXID
     except Exception:  # noqa: BLE001
         return False
+OWNER_PRIVATE_TAIL = f"wechat:private:{MASTER_WXID}"
+OWNER_SESSION_LIKE = f"%!{OWNER_PRIVATE_TAIL}"
+OWNER_MIGRATED_SESSION = f"migrated:{MASTER_WXID}"
+OWNER_SESSION_COND = "(session LIKE ? OR session = ? OR session = ?)"
+OWNER_SESSION_ARGS = (OWNER_SESSION_LIKE, OWNER_PRIVATE_TAIL, OWNER_MIGRATED_SESSION)
 WEEKLY = DATA / "weekly"
 MONTHLY = DATA / "monthly"
 BLIND = DATA / "blindtest"
@@ -168,14 +173,17 @@ class Main(star.Star):
             return ""
 
     def _recent_lines(self, days: int = 7, limit: int = 30) -> str:
+        """最近的主人私聊对话；C-58：排除 care/ask/probe/测试等内部会话。"""
         import sqlite3
 
         cutoff = int((time.time() - days * 86400) * 1000)
         try:
             con = sqlite3.connect(DIARY_DB)
             rows = con.execute(
-                "SELECT day, user_msg, reply FROM memory_units WHERE at>=? ORDER BY at DESC LIMIT ?",
-                (cutoff, limit),
+                "SELECT day, user_msg, reply FROM memory_units WHERE at>=? AND "
+                + OWNER_SESSION_COND
+                + " ORDER BY at DESC LIMIT ?",
+                (cutoff, *OWNER_SESSION_ARGS, limit),
             ).fetchall()
             con.close()
             return "\n".join(

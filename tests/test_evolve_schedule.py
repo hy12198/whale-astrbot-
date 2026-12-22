@@ -3,7 +3,9 @@
 import asyncio
 import importlib.util
 import json
+import sqlite3
 import sys
+import time
 import types
 from datetime import datetime
 from pathlib import Path
@@ -158,4 +160,36 @@ def test_slots_are_stable_before_and_after_due_time():
     assert ev._weekly_slot(datetime(2026, 12, 20, 21, 50)) == "2026-12-20"
     assert ev._weekly_slot(datetime(2026, 12, 22, 8, 0)) == "2026-12-20"
     assert ev._monthly_slot(datetime(2027, 1, 1, 21, 49)) == "2026-12-01"
+
+
+def test_recent_lines_only_counts_owner_private_sessions(tmp_path, monkeypatch):
+    """C-58：周记/月记/一致性检验不能把 care/ask/测试内部会话当成主人对话。"""
+    db = tmp_path / "memory.db"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE memory_units (id TEXT, at INTEGER, session TEXT, day TEXT,"
+        " user_msg TEXT, reply TEXT)"
+    )
+    now = int(time.time() * 1000)
+    base = "webchat:FriendMessage:webchat!wxid_c5jpthmgpy6222!"
+    rows = [
+        ("o", now, base + "wechat:private:wxid_c5jpthmgpy6222", "2026-12-23",
+         "主人真正说的话", "回复"),
+        ("c", now, base + "care:1", "2026-12-23",
+         "（这是你主动发起的对话，不是对方先说话。）", "我"),
+        ("a", now, base + "ask_123", "2026-12-23", "测试探针问句", "我"),
+        ("t", now, base + "wechat:private:perf_test", "2026-12-23", "性能测试", "我"),
+        ("m", now, "migrated:wxid_c5jpthmgpy6222", "2026-12-23", "迁移旧对话", "我"),
+    ]
+    con.executemany("INSERT INTO memory_units VALUES (?,?,?,?,?,?)", rows)
+    con.commit()
+    con.close()
+    monkeypatch.setattr(ev, "DIARY_DB", db)
+    inst = ev.Main.__new__(ev.Main)
+    text = inst._recent_lines(7, 40)
+    assert "主人真正说的话" in text
+    assert "迁移旧对话" in text
+    assert "主动发起的对话" not in text
+    assert "测试探针问句" not in text
+    assert "性能测试" not in text
     assert ev._monthly_slot(datetime(2027, 1, 1, 21, 50)) == "2027-01-01"

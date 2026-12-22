@@ -63,3 +63,12 @@
 - 回滚代码：从 git 取回改动前的四个文件；用 `sync_plugins.py` 同步回运行目录并重启 AstrBot，重启 relay。
 - 同步备份：`state\sync-backups\20261223-003233\`（alive 2 文件 + diary 1 文件）、`20261223-003708\`（diary 1 文件）、`20261223-004325\`（diary 注释）、`20261223-005838\`（diary 回填）。这些备份保留运行时 `data/` 不覆盖。
 - 历史 diary/memory 数据未清理；如需清理，另开一项，先备份 `memory.db` 与已生成日记。
+
+## 6. 附：whale_evolve 同源过滤（C-58）
+
+`whale_evolve` 的 `_recent_lines()` 是 `/evolve weekly|monthly` 和 `_conflicts` 的唯一对话素材来源。C-57 审计后复查同源查询发现它只按 `at` 读 `memory_units`，care/ask/probe/测试会话也会被标成「主人：」。2026-12-23 01:xx 加与 C-57 相同的精确 owner 私聊条件（`wechat:private:<主人wxid>` 或 `migrated:<主人wxid>`），owner 行不变，内部会话被排除。
+
+- 活体只读：最近 7 天 226 行中 owner 203、非 owner 23；`_recent_lines(7,40)` 取的最近 40 条里 33 条 owner、7 条内部会话（6 care + 1 ask）会被旧版误当主人。
+- 测试：`tests\test_evolve_schedule.py::test_recent_lines_only_counts_owner_private_sessions`；全量 `pytest -q` **795 passed**（原 794，新增 1）。
+- 部署：sync 备份 `state\sync-backups\20261223-012318`；AstrBot 01:23 重启，`astrbot.log` 01:23:24 加载 whale_evolve，无 ERROR。
+- 边界：历史周记/月记文件不重写；只有下一次生成会用新过滤。live 未手工触发 `/evolve weekly|monthly`。
