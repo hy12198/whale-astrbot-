@@ -96,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
     hits = 0
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     LOCK.write_text(f"ask_her {time.strftime('%Y-%m-%d %H:%M:%S')}\n", encoding="utf-8")
+    cleaned = 0
     try:
         for i in range(1, max(1, args.times) + 1):
             reply = ask(args.question)
@@ -107,10 +108,14 @@ def main(argv: list[str] | None = None) -> int:
             print(reply[:400])
             print()
     finally:
-        LOCK.unlink(missing_ok=True)
+        # 超时/网络错误/Ctrl+C 时也要清掉已经写进 memory_units 的探测问答，
+        # 并保证先清理再删锁（锁在，别的流程不会挤进来）。
+        try:
+            cleaned = cleanup(start_ms, [args.question])
+        finally:
+            LOCK.unlink(missing_ok=True)
     if expects:
         print(f"=== 命中 {hits}/{max(1, args.times)}（关键词 {'/'.join(expects)}）===")
-    cleaned = cleanup(start_ms, [args.question])
     print(f"（已删掉这 {max(1, args.times)} 次问话留下的记忆 {cleaned} 条）")
     return 0 if (not expects or hits == max(1, args.times)) else 1
 

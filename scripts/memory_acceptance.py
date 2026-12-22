@@ -142,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     LOCK.write_text(
         f"memory_acceptance {time.strftime('%Y-%m-%d %H:%M:%S')}\n", encoding="utf-8"
     )
+    cleaned = 0
     try:
         for num, question, keywords, evidence in CASES:
             if args.only and num != args.only:
@@ -161,11 +162,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[{mark}] #{num} {question}")
                 print(f"        {reply[:160]}")
     finally:
-        LOCK.unlink(missing_ok=True)
+        # 中途失败/超时/中断也要清掉已经落库的测试问答（先清理记忆，再删锁）。
+        try:
+            cleaned = cleanup_probe_units(start_ms, asked)
+        finally:
+            LOCK.unlink(missing_ok=True)
 
     total = len(CASES) if not args.only else 1
     need = 8 if not args.only else 1
-    cleaned = cleanup_probe_units(start_ms, asked)
     print(f"\n=== 记忆验收 {passed}/{total}（门槛 {need}）===")
     print(f"已清理本次写入的测试记忆 {cleaned} 条")
     for line in failed:

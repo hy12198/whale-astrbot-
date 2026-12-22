@@ -331,6 +331,23 @@ class WakeBoundaryTest(T1Base):
         st = {"lastLiveAt": _ts(2, 0), "deepWakes": {"2026-12-15": 1}}
         self.assertEqual(alive._pick_wake_trigger(_ts(16, 0), st, data), "")
 
+    def test_rest_keeps_queued_own_alarm(self):
+        """先定了自己的闹钟再说「不想醒」：闹钟不能被清掉，到点仍会叫醒。"""
+        now = _ts(8, 0)
+        wake.set_wake("2 小时后", "自己定的", now_ms=now)
+        before = wake.load()
+        self.assertEqual(len(before["pending"]), 1)
+        res = wake.set_wake("不想醒", "今天想歇着", now_ms=now + 60_000)
+        self.assertTrue(res["ok"])
+        data = wake.load()
+        self.assertTrue(data["rest"])
+        self.assertEqual(data["at"], before["at"])
+        self.assertEqual(
+            [p["at"] for p in data["pending"]], [p["at"] for p in before["pending"]]
+        )
+        st = {"lastLiveAt": _ts(7, 30), "deepWakes": {"2026-12-15": 1}}
+        self.assertEqual(alive._pick_wake_trigger(data["at"], st, data), "alarm")
+
     def test_rest_still_allows_her_own_alarm(self):
         """rest 只管系统；她自己定的闹钟仍会叫醒。"""
         data = wake.load()

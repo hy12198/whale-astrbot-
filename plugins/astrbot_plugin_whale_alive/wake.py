@@ -523,15 +523,14 @@ def set_wake(
     reason = str(why or "")[:200]
 
     if kind == "rest":
+        # rest 只静默系统侧（节奏/兜底/保底）；她自己已经定好的闹钟仍要响，
+        # 所以 at / why / pending 一律保留，不能顺手清空。
         data.update(
             {
-                "at": 0,
-                "why": "",
-                "madeAt": now,
+                "at": int(data.get("at") or 0),
                 "madeBy": "her",
                 "rest": True,
                 "restSince": now,
-                "pending": [],
             }
         )
         items.append(

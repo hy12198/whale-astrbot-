@@ -338,14 +338,14 @@ class Main(star.Star):
     async def start_loop(self, *args, **kwargs) -> None:
         if self._task is None:
             self._task = asyncio.create_task(self._loop())
-            logger.info("[whale-self] 自省任务已启动（22:00 + 高情绪）")
+            logger.info("[whale-self] 自省任务已启动（21:35–21:59 定时窗口 + 高情绪）")
 
     async def _loop(self) -> None:
         while True:
             try:
                 now = time.localtime()
-                # 22 点这整个小时都可以补：机器可能 22:11 才开机，
-                # 只认 22:00-22:09 会直接错过（12-09 就因此漏了一次）。
+                # REFLECT_HOUR 的最后 25 分钟（默认 21:35–21:59）都可以补：
+                # 机器可能 21:40 才开机，窗口留宽一点才不会直接错过。
                 if now.tm_hour == REFLECT_HOUR and now.tm_min >= 35 and self._can_reflect():
                     await self._reflect("定时自省")
                 elif self._emotion_intensity() >= 0.7 and self._can_reflect(12):
@@ -436,6 +436,12 @@ class Main(star.Star):
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[whale-self] 自省调用失败: {exc}")
             return
+        # 一次成功的自省尝试就占掉本轮窗口：即便模型回「无变化」/空/解析不出，
+        # 也不该每 5 分钟重复调用。调用本身失败（上面的 return）不算，留给下一拍重试。
+        # 手动 /self reflect 不占窗口（否则定时自省会被跳过）。
+        if reason != "手动触发":
+            self.self_data["lastReflectAt"] = int(time.time() * 1000)
+            _write(SELF_FILE, self.self_data)
         if not raw or raw == "{}":
             return
         m = re.search(r"\{.*\}", raw, re.S)
@@ -525,14 +531,20 @@ class Main(star.Star):
             return True, f"给自己定了个目标：{text}"
 
         if key == "care":
-            # 她自己调主动搭话策略：只允许动窗口和次数，且有上限保护
+            # 她自己调主动搭话策略：只允许动窗口和次数，且有上限保护。
+            # 只合并允许字段（windows/maxPerDay/reason），保留 everyMinutes、
+            # enabled、onlyMaster、history 等其它字段；LLM 传的其它键一律忽略。
             try:
-                policy = json.loads(text)
+                incoming = json.loads(text)
             except json.JSONDecodeError:
                 return False, "care 策略不是合法 JSON"
-            if not isinstance(policy, dict):
+            if not isinstance(incoming, dict):
                 return False, "care 策略格式不对"
-            windows = policy.get("windows")
+            existing = _read(CARE_POLICY_FILE, {})
+            if not isinstance(existing, dict):
+                existing = {}
+            policy = dict(existing)
+            windows = incoming.get("windows")
             if windows is not None:
                 if not isinstance(windows, list) or not windows:
                     return False, "windows 必须是非空数组"
@@ -545,7 +557,7 @@ class Main(star.Star):
                         return False, "时段不能早于 07:00"
                     parsed.append(str(w))
                 policy["windows"] = parsed
-            max_per_day = policy.get("maxPerDay")
+            max_per_day = incoming.get("maxPerDay")
             if max_per_day is not None:
                 try:
                     val = int(max_per_day)
@@ -554,15 +566,17 @@ class Main(star.Star):
                 if not 1 <= val <= 3:
                     return False, "maxPerDay 只能在 1–3 之间"
                 policy["maxPerDay"] = val
-            policy["updatedAt"] = int(time.time() * 1000)
-            policy["lastAdjustAt"] = int(time.time() * 1000)
+            reason = incoming.get("reason")
+            if isinstance(reason, str) and reason.strip():
+                policy["adjustReason"] = reason.strip()
+            now_ms = int(time.time() * 1000)
+            policy["updatedAt"] = now_ms
+            policy["lastAdjustAt"] = now_ms
             try:
-                CARE_POLICY_FILE.write_text(
-                    json.dumps(policy, ensure_ascii=False, indent=2), encoding="utf-8"
-                )
+                _write(CARE_POLICY_FILE, policy)
             except OSError as exc:
                 return False, f"写 care 策略失败：{exc}"
-            return True, f"主动搭话策略已调：{policy.get('reason') or '无理由'}"
+            return True, f"主动搭话策略已调：{reason or '无理由'}"
 
         if key == "traits":
             name = str(change.get("traitName") or "").strip()

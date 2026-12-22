@@ -29,6 +29,10 @@ RELATION_WORDS = (
     "老婆", "老公", "爸", "妈", "父亲", "母亲", "哥", "姐", "弟", "妹",
     "儿子", "女儿", "外公", "外婆", "爷爷", "奶奶", "客户", "甲方",
 )
+# 长词优先：同一位置「女朋友」先于「朋友」被匹配，finditer 不会再回退到短词。
+RELATION_PATTERN = re.compile(
+    "|".join(re.escape(w) for w in sorted(RELATION_WORDS, key=len, reverse=True))
+)
 
 
 def _load() -> dict:
@@ -52,12 +56,17 @@ def _extract(text: str) -> list[tuple[str, str]]:
     """从一句话里找「我老板」「我同事」这类人，返回 [(名字, 关系)]。
 
     只认 RELATION_WORDS 里的词，避免把普通名词当人。
+    用一条「长词优先」的 alternation 匹配，避免「女朋友」又算一个「朋友」；
+    同一条消息里同一个关系词只计一次（「我妈妈」不该算两次「妈」）。
     """
     out: list[tuple[str, str]] = []
-    for word in RELATION_WORDS:
-        # 我老板 / 我的老板 / 老板
-        for m in re.finditer(rf"(?:我的?)?({word})", text):
-            out.append((word, word))
+    seen: set[str] = set()
+    for m in RELATION_PATTERN.finditer(text):
+        word = m.group(0)
+        if word in seen:
+            continue
+        seen.add(word)
+        out.append((word, word))
     return out
 
 

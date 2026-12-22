@@ -335,6 +335,72 @@ class StyleDedupeTest(unittest.TestCase):
         self.assertNotIn("发现帮你分析担心时", req.system_prompt)
 
 
+class ReflectAttemptWindowTest(unittest.TestCase):
+    def _run(self, raw, reason="定时自省"):
+        import tempfile
+
+        main = selfmod.Main.__new__(selfmod.Main)
+        main.self_data = {"lastReflectAt": 0, "items": [], "traits": {}}
+        main._material = lambda: "今天的素材"
+        main._log = lambda *a, **k: None
+        calls = []
+
+        async def provider_id(umo):
+            return "p1"
+
+        async def llm_generate(**kw):
+            calls.append(kw)
+            return types.SimpleNamespace(completion_text=raw)
+
+        main.context = types.SimpleNamespace(
+            get_current_chat_provider_id=provider_id, llm_generate=llm_generate
+        )
+        tmp = Path(tempfile.mkdtemp()) / "self.json"
+        with patch.object(selfmod, "SELF_FILE", tmp):
+            asyncio_run(selfmod.Main._reflect(main, reason))
+        return main.self_data.get("lastReflectAt"), len(calls), tmp
+
+    def test_no_change_response_still_consumes_window(self):
+        at, calls, tmp = self._run("{}")
+        self.assertEqual(calls, 1)
+        self.assertGreater(at, 0)
+        self.assertGreater(json.loads(tmp.read_text(encoding="utf-8"))["lastReflectAt"], 0)
+
+    def test_malformed_response_still_consumes_window(self):
+        at, calls, _ = self._run("今天好像没什么特别的")
+        self.assertEqual(calls, 1)
+        self.assertGreater(at, 0)
+
+    def test_manual_reflect_does_not_consume_window(self):
+        at, calls, tmp = self._run("{}", reason="手动触发")
+        self.assertEqual(calls, 1)
+        self.assertEqual(at, 0)
+        self.assertFalse(tmp.exists())
+
+    def test_llm_call_failure_does_not_consume_window(self):
+        import tempfile
+
+        main = selfmod.Main.__new__(selfmod.Main)
+        main.self_data = {"lastReflectAt": 0, "items": [], "traits": {}}
+        main._material = lambda: "今天的素材"
+        main._log = lambda *a, **k: None
+
+        async def provider_id(umo):
+            return "p1"
+
+        async def llm_generate(**kw):
+            raise RuntimeError("llm down")
+
+        main.context = types.SimpleNamespace(
+            get_current_chat_provider_id=provider_id, llm_generate=llm_generate
+        )
+        tmp = Path(tempfile.mkdtemp()) / "self.json"
+        with patch.object(selfmod, "SELF_FILE", tmp):
+            asyncio_run(selfmod.Main._reflect(main, "定时自省"))
+        self.assertEqual(main.self_data.get("lastReflectAt"), 0)
+        self.assertFalse(tmp.exists())
+
+
 def asyncio_run(coro):
     import asyncio
 

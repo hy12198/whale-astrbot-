@@ -6,8 +6,10 @@
     导出的都是同一份 432 条快照——`微信日记` 最新停在 12-07，之后一片空白。
 
     新家的消息在 `AstrBot/data/data_v4.db` 的 `platform_message_history` 表里
-    （platform_id=webchat，真实会话的 user_id 形如 `wechat:private:wxid_xxx`；
-    其余带 probe/v_/baseline 前缀的是 verify-all 的测试探针，必须排掉）。
+    （platform_id=webchat；真实会话的 user_id 形如 `wechat:private:wxid_xxx`）。
+    只导主人自己的精确 user_id（`OWNER_USER_ID`），测试探针会话
+    （selftest/conc/relay-selftest/c26-test/perf 等）不进长期档案；
+    主人打出的 `/` 命令及其紧跟的机器人回执也跳过（是操作，不是聊天）。
 
 产物（与旧格式逐字对齐）：
     <archive>/微信日记/YYYY-MM-DD.md   按小时分段的摘录（有行数/字数上限）
@@ -23,6 +25,7 @@
     python scripts/export_wechat_memory.py --dry-run
     python scripts/export_wechat_memory.py
     python scripts/export_wechat_memory.py --since 2026-12-08
+    python scripts/export_wechat_memory.py --since 2026-12-09 --rebuild   # 一次性清理历史污染
 """
 
 from __future__ import annotations
@@ -47,6 +50,10 @@ LOG = ROOT / "logs" / "export-wechat-memory.log"
 TZ = timezone(timedelta(hours=8))
 MASTER_NAME = "02"
 BOT_NAME = "小鲸鱼（Whaley）"
+# 只导出主人自己的私聊：DB 里 user_id 形如 `wechat:private:<wxid>`；测试探针会话
+# （selftest/conc/relay-selftest/c26-test/perf 等）不是主人的对话，不能进长期档案。
+MASTER_WXID = "wxid_c5jpthmgpy6222"
+OWNER_USER_ID = f"wechat:private:{MASTER_WXID}"
 MAX_LINES_PER_DAY = 200
 MAX_CHARS_PER_LINE = 240
 # 同一条用户消息会被 AstrBot 每个 turn 重放一次；窗口内相同文本只留第一条
@@ -107,27 +114,31 @@ def parse_content(raw: str) -> tuple[str, str] | None:
     return kind, text
 
 
-def load_lines(since: str = "") -> list[Line]:
-    if not DB.exists():
-        raise SystemExit(f"找不到数据库：{DB}")
-    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+def load_lines(since: str = "", db_path: Path | None = None, owner_user_id: str | None = None) -> list[Line]:
+    db = DB if db_path is None else db_path
+    owner = OWNER_USER_ID if owner_user_id is None else owner_user_id
+    if not db.exists():
+        raise SystemExit(f"找不到数据库：{db}")
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     try:
         rows = con.execute(
             """
             SELECT created_at, sender_id, content, user_id
             FROM platform_message_history
-            WHERE user_id LIKE 'wechat:%'
-              AND user_id NOT LIKE '%perf%'
-              AND user_id NOT LIKE '%probe%'
+            WHERE user_id = ?
             ORDER BY id
-            """
+            """,
+            (owner,),
         ).fetchall()
     finally:
         con.close()
 
     out: list[Line] = []
     last_by_who: dict[str, tuple[str, datetime]] = {}
+    # 主人打出的 `/` 命令（/wants、/reset、/whale …）是操作指令，不是聊天；
+    # 连同它紧跟的机器人回执一起跳过，别让测试/命令回复进长期档案。
+    awaiting_command_reply = False
     for row in rows:
         parsed = parse_content(row["content"] or "")
         if not parsed:
@@ -141,6 +152,13 @@ def load_lines(since: str = "") -> list[Line]:
             continue
         at = ts.astimezone(TZ)
         if since and at.strftime("%Y-%m-%d") < since:
+            continue
+        if kind == "user" and text.startswith("/"):
+            awaiting_command_reply = True
+            continue
+        if kind == "user":
+            awaiting_command_reply = False
+        elif awaiting_command_reply:
             continue
         who = MASTER_NAME if kind == "user" else BOT_NAME
 
@@ -236,6 +254,11 @@ def main(argv: list[str] | None = None) -> int:
         help="允许导出 CUTOVER_DAY 之前的日期（旧家没导过的那些天）",
     )
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="忽略「只增不减」保护，用当前库重写所选日期（清理历史污染时一次性用）",
+    )
     args = parser.parse_args(argv)
 
     lines = load_lines(args.since)
@@ -262,9 +285,10 @@ def main(argv: list[str] | None = None) -> int:
         diary = render_diary(day, day_lines, f"微信原始/{day}.txt")
         raw = render_raw(day, day_lines)
 
-        # 只增不减：旧文件更完整就留着（12-07 及以前是旧家导出的完整版）
+        # 只增不减：旧文件更完整就留着（12-07 及以前是旧家导出的完整版）；
+        # --rebuild 显式绕过（清理探测会话/命令回复造成的历史污染时用）。
         old_diary = diary_path.read_text(encoding="utf-8") if diary_path.exists() else ""
-        if old_diary and count_bullets(old_diary) >= count_bullets(diary):
+        if not args.rebuild and old_diary and count_bullets(old_diary) >= count_bullets(diary):
             skipped += 1
             continue
 
@@ -274,7 +298,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if atomic_write(diary_path, diary):
             written += 1
-        if not raw_path.exists() or len(raw) >= len(raw_path.read_text(encoding="utf-8")):
+        if args.rebuild or not raw_path.exists() or len(raw) >= len(raw_path.read_text(encoding="utf-8")):
             atomic_write(raw_path, raw)
 
     print(

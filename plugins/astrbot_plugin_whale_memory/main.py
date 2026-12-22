@@ -32,12 +32,17 @@ def _load_cards() -> dict[str, list[dict]]:
             data = json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception:
             continue
-        uid = str(data.get("uid") or "")
-        if not uid:
-            continue
+        # 顶层不是对象的坏文件（数组/字符串/数字）直接跳过：以前先 data.get()
+        # 再判 isinstance，坏文件会把整张人物卡表（以及插件加载）带崩。
         if not isinstance(data, dict):
             continue
-        cards.setdefault(uid, []).append(data)
+        try:
+            uid = str(data.get("uid") or "")
+            if not uid:
+                continue
+            cards.setdefault(uid, []).append(data)
+        except Exception:
+            continue
     for items in cards.values():
         items.sort(
             key=lambda c: (

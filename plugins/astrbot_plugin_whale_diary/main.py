@@ -798,10 +798,12 @@ class Main(star.Star):
             yday = ""
         events = _emotion_events_for(yday) if yday else []
         st = _read_json(MOOD_FILE)
+        # 只认「昨天」的收尾快照：如果某天没写日记，diary-mood.json 会停在
+        # 更早的日期；不能把前几天的情绪说成「昨天收尾的时候」。
         snap_ok = (
             bool(st)
-            and bool(st.get("day"))
-            and str(st.get("day")) != today
+            and bool(yday)
+            and str(st.get("day")) == yday
             and bool(st.get("baseline"))
         )
         if not snap_ok and not events:

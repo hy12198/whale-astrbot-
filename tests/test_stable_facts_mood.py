@@ -153,6 +153,15 @@ class TestMoodCarry:
                         encoding="utf-8")
         assert self._main()._mood_carry("2026-12-14") == ""
 
+    def test_older_than_yesterday_not_carried(self, mood):
+        """C-56：没写日记那天快照会停在更早日期，不能当成「昨天收尾」。"""
+        mood.write_text(json.dumps({
+            "day": "2026-12-12", "baseline": "烦躁", "intensity": 0.6, "why": "三天前的事"
+        }, ensure_ascii=False), encoding="utf-8")
+        text = self._main()._mood_carry("2026-12-14")
+        assert "烦躁" not in text
+        assert "三天前的事" not in text
+
     def test_missing_file(self, mood):
         assert self._main()._mood_carry("2026-12-14") == ""
 

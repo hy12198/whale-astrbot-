@@ -102,6 +102,70 @@ class CarePolicyTest(unittest.TestCase):
         self.assertEqual(data["maxPerDay"], 2)
         self.assertEqual(data["windows"], ["09:00-12:00", "20:00-22:30"])
 
+    def test_update_preserves_other_fields_and_ignores_unknown(self):
+        self.tmp.write_text(
+            json.dumps(
+                {
+                    "updatedAt": 1,
+                    "windows": ["09:00-12:00"],
+                    "maxPerDay": 1,
+                    "everyMinutes": 180,
+                    "enabled": True,
+                    "onlyMaster": True,
+                    "adjustReason": "旧理由",
+                    "history": [{"at": 1, "reason": "旧"}],
+                    "lastAdjustAt": 1,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        ok, note = self._apply(
+            {
+                "action": "update",
+                "key": "care",
+                "text": json.dumps(
+                    {
+                        "windows": ["10:00-11:00"],
+                        "maxPerDay": 2,
+                        "reason": "新理由",
+                        # LLM 不该能动这些：应被忽略且保留原值
+                        "everyMinutes": 5,
+                        "enabled": False,
+                        "onlyMaster": False,
+                        "extra": "x",
+                    },
+                    ensure_ascii=False,
+                ),
+            }
+        )
+        self.assertTrue(ok, note)
+        data = json.loads(self.tmp.read_text(encoding="utf-8"))
+        self.assertEqual(data["windows"], ["10:00-11:00"])
+        self.assertEqual(data["maxPerDay"], 2)
+        self.assertEqual(data["adjustReason"], "新理由")
+        self.assertEqual(data["everyMinutes"], 180)
+        self.assertIs(data["enabled"], True)
+        self.assertIs(data["onlyMaster"], True)
+        self.assertEqual(data["history"], [{"at": 1, "reason": "旧"}])
+        self.assertNotIn("extra", data)
+        self.assertGreater(data["updatedAt"], 1)
+        self.assertFalse(self.tmp.with_suffix(".tmp").exists())
+
+    def test_partial_update_keeps_existing_windows(self):
+        self.tmp.write_text(
+            json.dumps({"windows": ["20:00-22:30"], "maxPerDay": 1, "everyMinutes": 180}),
+            encoding="utf-8",
+        )
+        ok, note = self._apply(
+            {"action": "update", "key": "care", "text": json.dumps({"maxPerDay": 3})}
+        )
+        self.assertTrue(ok, note)
+        data = json.loads(self.tmp.read_text(encoding="utf-8"))
+        self.assertEqual(data["windows"], ["20:00-22:30"])
+        self.assertEqual(data["maxPerDay"], 3)
+        self.assertEqual(data["everyMinutes"], 180)
+
     def test_reject_bad_window_format(self):
         ok, _ = self._apply(
             {"action": "update", "key": "care", "text": json.dumps({"windows": ["abc"]})}

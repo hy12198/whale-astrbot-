@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import time
 import types
@@ -138,6 +139,30 @@ class ObservationTimeTest(unittest.TestCase):
         block = memory._build_memory(card)
         self.assertIn("记得发生过（带日期）：", block)
         self.assertNotIn("最近发生：", block)
+
+
+class LoadCardsBadFileTest(unittest.TestCase):
+    def test_non_object_json_is_skipped(self):
+        """C-58：人物卡顶层是数组/字符串/数字时跳过坏文件，不能把加载带崩。"""
+        import tempfile
+
+        root = Path(tempfile.mkdtemp())
+        (root / "people").mkdir()
+        (root / "people" / "bad-array.json").write_text("[1, 2, 3]", encoding="utf-8")
+        (root / "people" / "bad-string.json").write_text('"hello"', encoding="utf-8")
+        (root / "people" / "bad-number.json").write_text("42", encoding="utf-8")
+        (root / "people" / "good.json").write_text(
+            json.dumps({"uid": "u1", "name": "02", "lastSeenAt": 1}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        old = memory.DATA_DIR
+        memory.DATA_DIR = root
+        try:
+            cards = memory._load_cards()
+        finally:
+            memory.DATA_DIR = old
+        self.assertEqual(list(cards), ["u1"])
+        self.assertEqual(len(cards["u1"]), 1)
 
 
 if __name__ == "__main__":
