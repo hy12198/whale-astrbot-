@@ -1,0 +1,7 @@
+# C-31 companion: dsh-smart-compact's own reminder listener appends to
+# `assembled.system`, but DSH 0.2.x PromptPresentation only has sections /
+# contexts / variables, so the briefing never reaches the model. This bundle
+# adds the same briefing through the supported section API instead.
+- insert:
+    - id: whale-compact-brief
+      name: '@local/whale-compact-brief'

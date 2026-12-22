@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Compact window brief",
+    "description": "Adds the dsh-smart-compact rollover briefing (ctx_notes / ctx_history / new_context) as a system prompt section, replacing the briefing that never reaches the model on DSH 0.2.x.",
+    "detail": "docs/DETAIL.md"
+  }
+}

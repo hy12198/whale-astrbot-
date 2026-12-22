@@ -28,12 +28,17 @@
 ## 上下文换窗（dsh-smart-compact）
 
 - 本机 smart-compact 接管压缩槽：到线（0.3×窗口 ≈ 31.5 万 tok）自动无损换窗，不做 LLM 摘要；旧内容用 `ctx_history` 回查。
-- 它自带的简报 / 25·50·75% / grace 提醒在 DSH 0.2.x 注入失效（只写日志，C-31）——所以**靠自己执行**：
+- 简报已由 `@local/whale-compact-brief` 补进系统提示（C-31，2026-12-22）；但 25·50·75% / grace 提醒仍到不了模型（原插件那路在 DSH 0.2.x 失效）——所以**靠自己执行**：
   - 每个任务收尾、每有结论、以及换窗前，写 `ctx_notes`（目标、已定决策、下一步、细节在哪）。
   - 新窗口开工前先 `ctx_notes list/read`；看到锚点带 ⚠️ STALE 时先 `ctx_history` 核对，不要把旧笔记当现状。
   - 长任务开始前、话题切换时，先写笔记再调 `new_context`（零模型调用换窗）。
   - 长任务前看一眼 `get_context_remaining`。
 - 锚点的 `Task:` / `Last action:` 是机械推导（本会话取到了会话标题和工具输出首行），别当任务说明用。
+
+## DSH 插件操作
+
+- 不要在回合进行中禁用/启用或重载 `@xmanrui/dsh-im` / `@local/whale-dsh-im`（以及其它 IM 通道插件）：疑似会把在飞回合的最终答案弄丢（C-33，2026-12-22 19:15 装演练行时重载，19:18 最终答案没进 journal）。这类操作放到回合结束后做；改完等下次 DSH 重启再验证。
+- 改 DSH profile 的插件/配置优先走 `plugin_manager`；直接改 `cordis.patch.yml` 的内容要留 `.bak-*` 备份并做 YAML 解析校验。
 
 ## 代码与运行
 

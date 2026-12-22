@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "换窗提醒（smart-compact）",
+    "description": "把 dsh-smart-compact 的换窗纪律（ctx_notes / ctx_history / new_context）作为系统提示节注入；补 DSH 0.2.x 上原插件提醒失效的那条简报。",
+    "detail": "docs/DETAIL.md"
+  }
+}
