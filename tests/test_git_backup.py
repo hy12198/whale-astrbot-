@@ -122,7 +122,7 @@ def test_push_failure_writes_alert(tmp_path, monkeypatch):
 
 
 def test_push_falls_back_to_curlopt_resolve_when_dns_fails(tmp_path, monkeypatch):
-    """C-53：github.com DNS 被污染时，push 失败后用 curloptResolve 重试成功。"""
+    """C-53：直连失败时，push 失败后用 curloptResolve 重试成功。"""
     mod = _load()
     _prep(tmp_path, monkeypatch, mod)
     calls = []

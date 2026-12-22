@@ -22,9 +22,10 @@ GIT = ROOT / "runtime" / "git" / "cmd" / "git.exe"
 LOG = ROOT / "logs" / "git-backup.log"
 ALERT = ROOT / "ALERT.txt"
 
-# C-53（2026-12-22）：github.com 的 DNS 偶尔被解析成假 IP（实见 57.155.223.240），
-# fetch/push 直连失败（12-14/12-17/12-19 都因此写 ALERT、本地提交滞留）。
-# 失败后用已知 GitHub IP 逐个重试；curloptResolve 只覆盖解析，TLS 仍按 github.com 校验。
+# C-53（2026-12-22）：github.com 直连偶发失败（12-14/12-17/12-19 日志：Failed to connect /
+# Connection was reset → 写 ALERT、本地提交滞留；同一天也有直连成功，属间歇性网络问题）。
+# 失败后换已知可达的 GitHub IP 逐个重试；curloptResolve 只覆盖解析，TLS 仍按 github.com 校验。
+# 说明：2026-12-22 复核 57.155.223.240 有 TLS 200，不是「假 IP」——此前的 DNS 污染猜测作废。
 GITHUB_FALLBACK_IPS = (
     "140.82.112.3",
     "140.82.113.3",
