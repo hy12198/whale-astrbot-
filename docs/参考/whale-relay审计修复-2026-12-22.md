@@ -96,8 +96,17 @@
 
 ## 9 · 部署与验证
 
-- 桥接侧（C-34..C-41）与 relay 侧（C-42..C-49）都需要重启进程加载新代码；`capability` 插件
-  的 `_relay` 改动需要 `scripts\sync_plugins.py` + AstrBot 重启。
-- 生产验证待做（记录进计划表各行）：重启 relay/桥接后看日志、`/healthz`、心跳文件；
-  中文提醒改/取消真机或 HTTP 探针；Docker 无需（无）。
+- 2026-12-22 20:36 `scripts\sync_plugins.py`：`astrbot_plugin_capability` 1 个文件（main.py）已同步。
+- 2026-12-22 20:37:47 重启 relay（PID 26220；`relay.log` 有「whale-relay 启动，监听 127.0.0.1:8787」）。
+- 2026-12-22 20:39:12 重启桥接（PID 22816；`bridge\state\bridge-c34-20261222.log` 有
+  `bridge started (mode=full)`、`C-28 连发去抖已启用 debounce_ms=15000`；心跳
+  `bridge-heartbeat.json` `listener=true inboxLag=0 outboxPending=0`）。
+- 2026-12-22 20:40:09 重启 AstrBot（PID 26872，端口 6185 up 4s，加载新 capability 插件）。
+- HTTP 探针（修复生效后）：
+  - `POST /api/__probe_unknown` → **404** `{"ok": false, "error": "not_found"}`（C-49）
+  - `POST /api/reminders/8/15/cancel` → **404** `{"ok": false, "error": "unknown_reminder_route"}`（C-49）
+  - `GET /healthz` 带 `Origin: https://evil.example` → **403** `browser_origin_not_allowed`（C-48）
+  - `GET /healthz` 正常 → `{"ok": true, "service": "whale-girl", "pid": 26220}`（relay 新进程）
+- 桥接侧（C-34..C-41）与 relay 侧（C-42..C-49）部署后尚无真实业务消息触发自然验证；
+  计划表各行状态保持 `待验收`，等自然消息/提醒验证后再闭环。
 - 已知未修（审计之外也记录）：C-48 残余本机进程无鉴权风险。
