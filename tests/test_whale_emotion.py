@@ -320,6 +320,18 @@ class ProbeTurnTest(unittest.TestCase):
         asyncio.run(main.inject_emotion(ev, req))
         return req
 
+    def test_group_turn_does_not_change_or_inject(self):
+        main, _ = self._fixture("平静", 0.3)
+        before = main.emotion.current()
+        req = types.SimpleNamespace(prompt="哈哈哈", system_prompt="SYS")
+        ev = types.SimpleNamespace(
+            message_str="哈哈哈",
+            unified_msg_origin="webchat:GroupMessage:webchat!group:1",
+        )
+        asyncio.run(main.inject_emotion(ev, req))
+        self.assertEqual(req.system_prompt, "SYS")
+        self.assertEqual(main.emotion.current(), before)
+
     def test_question_turn_is_read_only(self):
         main, _ = self._fixture("平静", 0.3)
         req = self._run(main, "你还委屈吗")

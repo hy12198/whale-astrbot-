@@ -305,6 +305,20 @@ class ToolLifecycleTest(unittest.TestCase):
         self.assertIn("echo", req.system_prompt)
         self.assertIn("用过", req.system_prompt)
 
+    def test_group_injection_is_skipped(self):
+        self._make()
+
+        class Req:
+            system_prompt = "SYS"
+
+        req = Req()
+        ev = types.SimpleNamespace(
+            unified_msg_origin="webchat:GroupMessage:webchat!group:1",
+            get_sender_id=lambda: MASTER,
+        )
+        asyncio.run(self.main.inject_tools(ev, req))
+        self.assertEqual(req.system_prompt, "SYS")
+
 
 if __name__ == "__main__":
     unittest.main()

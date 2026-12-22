@@ -136,6 +136,14 @@ class TruthInjectionTest(unittest.TestCase):
         self.assertNotIn("SECRET_BILI_TITLE", prompt)
         self.assertNotIn("刷到：", prompt)
 
+    def test_group_turn_is_skipped(self):
+        ev = types.SimpleNamespace(
+            unified_msg_origin="webchat:GroupMessage:webchat!group:1"
+        )
+        req = types.SimpleNamespace(prompt="你好", system_prompt="SYS")
+        asyncio.run(truth.Main(None).inject_truth(ev, req))
+        self.assertEqual(req.system_prompt, "SYS")
+
     def test_wish_lists_are_not_injected(self):
         prompt = self._run()
         self.assertNotIn("SECRET_WANT_A", prompt)

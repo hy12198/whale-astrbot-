@@ -125,6 +125,16 @@ class BlockFreshnessTest(unittest.TestCase):
             self.assertNotIn("精神状态：", req.system_prompt)
             self.assertNotIn("健康慢均线：", req.system_prompt)
 
+    def test_group_turn_is_skipped(self):
+        ev = types.SimpleNamespace(
+            unified_msg_origin="webchat:GroupMessage:webchat!group:1"
+        )
+        req = types.SimpleNamespace(system_prompt="SYS")
+        asyncio.run(
+            fish.Main.__new__(fish.Main).inject_reflection(ev, req)
+        )
+        self.assertEqual(req.system_prompt, "SYS")
+
 
 if __name__ == "__main__":
     unittest.main()

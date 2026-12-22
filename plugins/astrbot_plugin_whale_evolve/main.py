@@ -648,8 +648,8 @@ class Main(star.Star):
     async def evolve_cmd(
         self, event: AstrMessageEvent, args: str = "", extra: str = ""
     ):
-        # C-52：/evolve 能读她的错误/取舍/周记并耗 LLM，只对主人开放
-        if not _is_master(event):
+        # C-52：/evolve 能读她的错误/取舍/周记并耗 LLM，只对主人开放；C-64 排群聊
+        if not _is_master(event) or _is_group_event(event):
             yield event.plain_result("这个只对主人开放。")
             return
         arg = f"{args} {extra}".strip()

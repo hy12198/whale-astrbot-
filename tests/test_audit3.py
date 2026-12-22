@@ -814,6 +814,8 @@ def test_group_private_injections_are_skipped():
         (evolve, "inject_conflicts"),
         (evolve, "inject_narrative"),
         (evolve, "inject_corrections"),
+        (whale_self, "inject_self"),
+        (wants, "inject_wants"),
     ]
     for mod, name in cases:
         inst = mod.Main.__new__(mod.Main)
@@ -841,7 +843,13 @@ def test_group_capability_confirm_gate_is_skipped():
 
 
 def test_group_private_commands_are_rejected():
-    for mod, name in ((xingxi, "xingxi_cmd"), (circle, "circle_cmd")):
+    for mod, name in (
+        (xingxi, "xingxi_cmd"),
+        (circle, "circle_cmd"),
+        (whale_self, "self_cmd"),
+        (wants, "wants_cmd"),
+        (evolve, "evolve_cmd"),
+    ):
         inst = mod.Main.__new__(mod.Main)
         ev = types.SimpleNamespace(
             unified_msg_origin="webchat:GroupMessage:webchat!wxid_c5jpthmgpy6222!group:1",
@@ -850,3 +858,17 @@ def test_group_private_commands_are_rejected():
         )
         out = _collect(getattr(inst, name)(ev, ""))
         assert "只对主人" in "".join(map(str, out)), name
+
+
+def test_evolve_auto_detectors_ignore_group():
+    inst = evolve.Main.__new__(evolve.Main)
+    inst._pending_choice = None
+    ev = types.SimpleNamespace(
+        unified_msg_origin="webchat:GroupMessage:webchat!wxid_c5jpthmgpy6222!group:1",
+        get_sender_id=lambda: evolve.MASTER_WXID,
+    )
+    req = types.SimpleNamespace(prompt="A 还是 B？")
+    asyncio.run(inst.note_choice_question(ev, req))
+    assert inst._pending_choice is None
+    asyncio.run(inst.resolve_choice(ev))
+    asyncio.run(inst.detect_mistake(ev))

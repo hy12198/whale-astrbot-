@@ -1,5 +1,6 @@
 """多源检索 + 预算制 + 诚实失败（提示词·工具箱 阶段 1）。"""
 
+import asyncio
 import importlib.util
 import socket
 import sys
@@ -184,6 +185,17 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(search._budget_left(ev1), 0)
         ev2 = self._event(msg_id="m2")
         self.assertEqual(search._budget_left(ev2), search.SEARCH_BUDGET)
+
+
+class InjectGateTest(unittest.TestCase):
+    def test_group_rule_injection_is_skipped(self):
+        ev = types.SimpleNamespace(
+            unified_msg_origin="webchat:GroupMessage:webchat!group:1",
+            get_sender_id=lambda: search.MASTER_WXID,
+        )
+        req = types.SimpleNamespace(system_prompt="SYS")
+        asyncio.run(search.Main.__new__(search.Main).inject_rule(ev, req))
+        self.assertEqual(req.system_prompt, "SYS")
 
 
 class UrlGuardTest(unittest.TestCase):
