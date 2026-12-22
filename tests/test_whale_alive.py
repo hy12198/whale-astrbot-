@@ -152,6 +152,12 @@ class RepeatTopicTest(unittest.TestCase):
     def test_different_topic_is_not_repeat(self):
         self.assertFalse(alive._is_repeat("整理一下今天的心情", ["去 B 站看看新番"]))
 
+    def test_common_two_chars_are_not_repeat(self):
+        # C-56：旧实现按单字重叠，两个不同任务共享「今天/的」就会误判重复。
+        self.assertFalse(
+            alive._is_repeat("整理一下今天的心情", ["去 B 站看看今天的新番"])
+        )
+
     def test_empty_recent_is_not_repeat(self):
         self.assertFalse(alive._is_repeat("随便做点什么", []))
 

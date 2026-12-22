@@ -67,6 +67,15 @@ UA = (
 BING = "https://www.bing.com/search?q={}&setlang=zh-CN"
 MASTER_WXID = "wxid_c5jpthmgpy6222"
 
+
+def _is_owner_event(event) -> bool:
+    """C-56：LLM 工具只允许主人调用（自主深醒的 AgentWakeupEvent 拷贝主人
+    sender，所以也会通过；陌生人在私聊/群聊里让模型调 set_wake 会被挡下）。"""
+    try:
+        return str(event.get_sender_id() or "") == MASTER_WXID
+    except Exception:  # noqa: BLE001
+        return False
+
 WAKE_GAP_HOURS = 3      # 默认两次系统叫醒至少隔 3 小时（C-14：她可改，见 wake.rhythm_of）
 MAX_LIVES_PER_DAY = 3   # 默认一天系统叫醒最多 3 次（同上）
 ACTIVE_START = 9 * 60   # 默认 09:00（同上）
@@ -335,6 +344,11 @@ def _keywords(text: str) -> str:
     t = re.sub(r"[，。！？、：；「」\"'（）()]", " ", t).strip()
     parts = [p for p in t.split() if len(p) >= 2]
     return (parts[0] if parts else t)[:20]
+
+
+def _bigrams(text: str) -> set[str]:
+    t = re.sub(r"\s+", "", text or "")
+    return {t[i : i + 2] for i in range(max(0, len(t) - 1))}
 
 
 def _draft_excerpt(content: str, max_chars: int = 700) -> str:
@@ -669,14 +683,19 @@ def _is_worth_sharing(task: str) -> bool:
 
 
 def _is_repeat(task: str, recent: list[str]) -> bool:
-    """和最近做过的事是不是同一件事（前 20 字相同，或关键词重叠 ≥2）。"""
+    """和最近做过的事是不是同一件事（前 20 字相同，或关键词二元组重叠 ≥3）。
+
+    2026-12-23 C-56：以前按单字集合重叠 ≥2，两个不同任务只要共有「今天」
+    之类的两个字就被当重复跳过；改成二元组并要求至少 3 个（≈4 个连续字），
+    真正的同一件事仍能命中。
+    """
     t = re.sub(r"\s+", "", task or "")[:20]
     if not t:
         return False
-    ka = set(_keywords(task))
+    ka = _bigrams(_keywords(task))
     for old in recent:
         o = re.sub(r"\s+", "", old or "")[:20]
-        if o and (o == t or (ka and len(ka & set(_keywords(old))) >= 2)):
+        if o and (o == t or (ka and len(ka & _bigrams(_keywords(old))) >= 3)):
             return True
     return False
 
@@ -987,9 +1006,12 @@ class Main(star.Star):
         如果今天不想被系统叫醒，when 写「不想醒」。
 
         Args:
-            when(string): 什么时候醒，例如「2 小时后」「20:30」「明天早上」；写「不想醒」表示今天不想被叫醒
+            when(string): 什么时候醒，例如「2 小时后」「20:30」「明天早上」；写「不想醒」表示今天不想被叫醒（主动搭话也会停）
             why(string): 为什么想醒（可选，记下来给以后的自己看）
         """
+        if not _is_owner_event(event):
+            logger.info("[whale-alive] 非主人调用 set_wake，拒绝")
+            return "这个只对主人开放。"
         try:
             res = wake.set_wake(when, why=why)
         except Exception as exc:  # noqa: BLE001
@@ -1030,6 +1052,9 @@ class Main(star.Star):
             fallback_hours(string): 最长多久没醒就兜底叫一次，6–24（可以空着不改）
             extra_today(string): 今天额外多醒几次，1–3；写 0 取消今天的额外（可以空着）
         """
+        if not _is_owner_event(event):
+            logger.info("[whale-alive] 非主人调用 set_rhythm，拒绝")
+            return "这个只对主人开放。"
         try:
             res = wake.set_rhythm(
                 active_from=active_from,
@@ -1079,10 +1104,8 @@ class Main(star.Star):
                 today = _today()
                 trigger = _pick_wake_trigger(now_ms, st, wake.load())
                 if trigger:
-                    # 她的闹钟到点：先取走，避免失败后每 5 分钟重试同一只钟
-                    wake_info = (
-                        wake.consume_alarm(now_ms) if trigger == "alarm" else None
-                    )
+                    # C-56：闹钟不再在这里取走。_live 先过 _running / 限额检查，
+                    # 真正要跑时再 consume；_live_inner 抛异常时写回（wake.restore_alarm）。
                     st = _state()
                     idle = int(st.get("idleStreak") or 0)
                     recent = list(st.get("recentTasks") or [])
@@ -1091,7 +1114,7 @@ class Main(star.Star):
                         idle_streak=idle,
                         recent=recent,
                         trigger=trigger,
-                        wake_info=wake_info,
+                        wake_info=None,
                     )
                     st = _state()
                     lives = dict(st.get("lives") or {})
@@ -1178,6 +1201,16 @@ class Main(star.Star):
             _save_state(st)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[whale-alive] 记深醒次数失败: {exc}")
+        # C-56：闹钟在通过 _running / 限额检查、真正开始这次深醒之后才取走；
+        # 取走后如果 _live_inner 抛异常/被取消，就写回 pending，避免永久丢失。
+        alarm_consumed = False
+        if trigger == "alarm" and wake_info is None:
+            try:
+                wake_info = wake.consume_alarm(int(time.time() * 1000))
+                alarm_consumed = wake_info is not None
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[whale-alive] 取闹钟失败: {exc}")
+        completed = False
         try:
             produced, task = await self._live_inner(
                 idle_streak,
@@ -1185,11 +1218,24 @@ class Main(star.Star):
                 trigger=trigger,
                 wake_info=wake_info,
             )
+            completed = True
         except Exception as exc:  # noqa: BLE001
             _append_wake_log({"at": int(time.time() * 1000), "error": repr(exc)[:200]})
             raise
         finally:
+            if alarm_consumed and not completed:
+                try:
+                    wake.restore_alarm(wake_info)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[whale-alive] 闹钟写回失败: {exc}")
             self._running = False
+        # C-56：手动 /alive 也写 lastLiveAt，否则 30 分钟硬间隔只对主循环生效。
+        try:
+            st = _state()
+            st["lastLiveAt"] = int(time.time() * 1000)
+            _save_state(st)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[whale-alive] 记 lastLiveAt 失败: {exc}")
         try:
             prefix = {
                 "alarm": "自己定的闹钟到点",

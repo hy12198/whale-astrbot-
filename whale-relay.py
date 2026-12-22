@@ -43,6 +43,10 @@ for _stream in (sys.stdout, sys.stderr):
 ASTROBOT = "http://127.0.0.1:6185"
 KEY_FILE = r"D:\whale-astrbot\.api-key"
 LOG_FILE = r"D:\whale-astrbot\relay.log"
+# C-56：她说「不想醒」时，主动搭话也要停（rest 在 whale_alive 的 wake.json 里）
+WAKE_FILE = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_alive\data\wake.json"
+)
 PORT = 8787
 
 # 表情包目录：走新家（whale_sticker 的 33 个分类），不再读旧家 data/stickers。
@@ -570,6 +574,15 @@ def _in_windows(minutes: int, windows: list[tuple[int, int]]) -> bool:
     return False
 
 
+def _is_resting() -> bool:
+    """C-56：wake.json 里 rest=True 时，主动搭话也静默（主人指令：不想醒时彻底静默）。"""
+    try:
+        data = json.loads(WAKE_FILE.read_text(encoding="utf-8-sig"))
+        return bool(isinstance(data, dict) and data.get("rest"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _care_due(last_ms: int, sent_today: int) -> dict:
     if float(CARE_STATE.get("blockedUntil") or 0) > time.time():
         # 上一轮生成全是编造动作、已被丢弃；别让桥接每分钟重试烧模型。
@@ -577,6 +590,8 @@ def _care_due(last_ms: int, sent_today: int) -> dict:
     care = _care_cfg()
     if not care.get("enabled", True):
         return {"due": False, "reason": "disabled"}
+    if _is_resting():
+        return {"due": False, "reason": "rest"}
     windows = [
         w
         for w in (_parse_window(x) for x in (care.get("windows") or ["09:00-23:00"]))

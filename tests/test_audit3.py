@@ -207,6 +207,106 @@ def test_diary_command_requires_master():
     assert "只对主人" in "".join(map(str, out))
 
 
+# ---------- C-57：whale_diary 过滤口径 / 群聊隐私 ----------
+
+
+def test_owner_session_predicate_is_precise():
+    base = "webchat:FriendMessage:webchat!wxid_c5jpthmgpy6222!"
+    assert diary._is_owner_session(base + "wechat:private:wxid_c5jpthmgpy6222")
+    assert diary._is_owner_session("wechat:private:wxid_c5jpthmgpy6222")
+    assert diary._is_owner_session("migrated:wxid_c5jpthmgpy6222")
+    assert not diary._is_owner_session(base + "care:1797901232")
+    assert not diary._is_owner_session(base + "ask_1797850388_78130")
+    assert not diary._is_owner_session(base + "wechat:private:perf_test")
+    assert not diary._is_owner_session(
+        "webchat:GroupMessage:webchat!wxid_c5jpthmgpy6222!group:1"
+    )
+
+
+def test_record_turn_ignores_care_and_group_sessions():
+    con = _diary_con()
+    inst = diary.Main.__new__(diary.Main)
+    inst.con = con
+
+    class Ev:
+        def __init__(self, session):
+            self.unified_msg_origin = session
+
+        def get_extra(self, k):
+            return None
+
+        def get_message_str(self):
+            return "主人说的"
+
+        def get_result(self):
+            return types.SimpleNamespace(get_plain_text=lambda: "回复")
+
+        def get_sender_id(self):
+            return diary.MASTER_WXID
+
+    base = "webchat:FriendMessage:webchat!wxid_c5jpthmgpy6222!"
+    for session in (
+        base + "care:1797901232",
+        base + "ask_1797850388_78130",
+        base + "wechat:private:perf_test",
+        "webchat:GroupMessage:webchat!wxid_c5jpthmgpy6222!group:1",
+    ):
+        asyncio.run(inst.record_turn(Ev(session)))
+    assert con.execute("SELECT COUNT(*) FROM memory_units").fetchone()[0] == 0
+    asyncio.run(inst.record_turn(Ev(base + "wechat:private:wxid_c5jpthmgpy6222")))
+    assert con.execute("SELECT COUNT(*) FROM memory_units").fetchone()[0] == 1
+
+
+def test_diary_injection_filters_internal_sessions():
+    con = _diary_con()
+    today = time.strftime("%Y-%m-%d")
+    base = "webchat:FriendMessage:webchat!wxid_c5jpthmgpy6222!"
+    rows = [
+        (base + "wechat:private:wxid_c5jpthmgpy6222", "主人真正说的话", 9.0),
+        (base + "care:1797901232", "（这是你主动发起的对话，不是对方先说话。）", 9.0),
+        (base + "ask_1797850388_78130", "测试探针问句", 9.0),
+    ]
+    for i, (session, msg, total) in enumerate(rows):
+        con.execute(
+            "INSERT INTO memory_units VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (f"m{i}", 1000 + i, session, today, msg, "r", "{}", "{}", total, "chat"),
+        )
+    inst = diary.Main.__new__(diary.Main)
+    inst.con = con
+    req = types.SimpleNamespace(prompt="你好", system_prompt="PRE")
+    asyncio.run(inst.inject_diary(_ev(diary.MASTER_WXID), req))
+    assert "主人真正说的话" in req.system_prompt
+    assert "主动发起的对话" not in req.system_prompt
+    assert "测试探针问句" not in req.system_prompt
+
+
+def test_inject_diary_skips_group_chat():
+    con = _diary_con()
+    today = time.strftime("%Y-%m-%d")
+    con.execute("INSERT INTO diary_entries VALUES (?,?,1)", (today, "今天的秘密日记"))
+    inst = diary.Main.__new__(diary.Main)
+    inst.con = con
+    ev = types.SimpleNamespace(
+        get_sender_id=lambda: diary.MASTER_WXID,
+        unified_msg_origin="webchat:GroupMessage:webchat!wxid_c5jpthmgpy6222!group:1",
+        plain_result=lambda t: t,
+    )
+    req = types.SimpleNamespace(prompt="今天日记", system_prompt="PRE")
+    asyncio.run(inst.inject_diary(ev, req))
+    assert req.system_prompt == "PRE"
+
+
+def test_diary_command_rejected_in_group():
+    inst = diary.Main.__new__(diary.Main)
+    ev = types.SimpleNamespace(
+        get_sender_id=lambda: diary.MASTER_WXID,
+        unified_msg_origin="webchat:GroupMessage:webchat!wxid_c5jpthmgpy6222!group:1",
+        plain_result=lambda t: t,
+    )
+    out = _collect(inst.diary(ev, ""))
+    assert "只对主人" in "".join(map(str, out))
+
+
 # ---------- 3/5. whale_self 门禁与版本链 ----------
 
 
@@ -281,6 +381,88 @@ def test_live_enforces_daily_cap_and_gap(monkeypatch):
     )
     assert asyncio.run(inst._live()) == (False, "")
     assert called == []
+
+
+# ---------- C-56：whale_alive 审计后续 ----------
+
+
+def test_alive_llm_tools_require_master(monkeypatch):
+    inst = alive.Main.__new__(alive.Main)
+    calls = []
+    monkeypatch.setattr(
+        alive.wake, "set_wake", lambda *a, **k: calls.append("wake") or {"note": "ok"}
+    )
+    monkeypatch.setattr(
+        alive.wake,
+        "set_rhythm",
+        lambda *a, **k: calls.append("rhythm") or {"note": "ok"},
+    )
+    stranger = _ev("wxid_stranger")
+    assert "只对主人" in asyncio.run(inst.set_wake(stranger, "2 小时后"))
+    assert "只对主人" in asyncio.run(inst.set_rhythm(stranger, gap_hours="2"))
+    assert calls == []
+    master = _ev(alive.MASTER_WXID)
+    assert asyncio.run(inst.set_wake(master, "2 小时后")) == "ok"
+    assert asyncio.run(inst.set_rhythm(master, gap_hours="2")) == "ok"
+    assert calls == ["wake", "rhythm"]
+
+
+def test_live_skips_alarm_while_busy_and_marks_last_live(monkeypatch):
+    inst = alive.Main.__new__(alive.Main)
+    inst._running = True
+    inst._decision = None
+    inst._timeline_rows_read = 0
+    inst._live_tool_calls = []
+    state = {"deepWakes": {}, "lastLiveAt": 0}
+    monkeypatch.setattr(alive, "_today", lambda: "2026-12-23")
+    monkeypatch.setattr(alive, "_state", lambda: state)
+    monkeypatch.setattr(alive, "_save_state", lambda *a, **k: None)
+    consumed = []
+    monkeypatch.setattr(
+        alive.wake,
+        "consume_alarm",
+        lambda *a, **k: consumed.append(1) or {"at": 1, "why": "", "madeAt": 0},
+    )
+    assert asyncio.run(inst._live(trigger="alarm")) == (False, "")
+    assert consumed == []
+    inst._running = False
+
+    async def fake_inner(*a, **k):
+        return True, "做了"
+
+    monkeypatch.setattr(inst, "_live_inner", fake_inner, raising=False)
+    monkeypatch.setattr(alive, "_append_wake_log", lambda *a, **k: None)
+    monkeypatch.setattr(alive.timeline, "append_entry", lambda *a, **k: None)
+    assert asyncio.run(inst._live(trigger="alarm")) == (True, "做了")
+    assert consumed == [1]
+    assert state["lastLiveAt"] > 0
+
+
+def test_live_restores_alarm_when_inner_fails(monkeypatch):
+    inst = alive.Main.__new__(alive.Main)
+    inst._running = False
+    inst._decision = None
+    inst._timeline_rows_read = 0
+    inst._live_tool_calls = []
+    state = {"deepWakes": {}, "lastLiveAt": 0}
+    info = {"at": 123, "why": "到点了", "madeAt": 1}
+    restored = []
+    monkeypatch.setattr(alive, "_today", lambda: "2026-12-23")
+    monkeypatch.setattr(alive, "_state", lambda: state)
+    monkeypatch.setattr(alive, "_save_state", lambda *a, **k: None)
+    monkeypatch.setattr(alive, "_append_wake_log", lambda *a, **k: None)
+    monkeypatch.setattr(alive.timeline, "append_entry", lambda *a, **k: None)
+    monkeypatch.setattr(alive.wake, "consume_alarm", lambda *a, **k: info)
+    monkeypatch.setattr(alive.wake, "restore_alarm", lambda i: restored.append(i))
+
+    async def fail_inner(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(inst, "_live_inner", fail_inner, raising=False)
+    with pytest.raises(RuntimeError):
+        asyncio.run(inst._live(trigger="alarm"))
+    assert restored == [info]
+    assert inst._running is False
 
 
 # ---------- 6. sticker_hunter 去重 ----------

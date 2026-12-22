@@ -303,6 +303,19 @@ class WakeBoundaryTest(T1Base):
         self.assertEqual(info["at"], now + 2 * 3600 * 1000)
         self.assertEqual(wake.load()["at"], now + 60_000 + 3 * 3600 * 1000)
 
+    def test_restore_alarm_puts_consumed_item_back(self):
+        """C-56：深醒在真正开始前取了闹钟却失败/被取消时，要能写回 pending。"""
+        now = _ts(9, 0)
+        wake.set_wake("2 小时后", "别丢我", now_ms=now)
+        info = wake.consume_alarm(now_ms=now + 2 * 3600 * 1000)
+        self.assertEqual(info["madeAt"], now)
+        self.assertEqual(wake.load().get("pending"), [])
+        self.assertTrue(wake.restore_alarm(info))
+        data = wake.load()
+        self.assertEqual(len(data["pending"]), 1)
+        self.assertEqual(data["pending"][0]["at"], info["at"])
+        self.assertEqual(data["at"], info["at"])
+
     def test_seventh_alarm_today_is_rejected(self):
         """2026-12-18 主人定：自定醒上限 6 次，第 7 次被拒。"""
         now = _ts(9, 0)

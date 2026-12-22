@@ -5,7 +5,7 @@
   - 最早 30 分钟后（设 10 分钟 → 自动改成 30，并告知她）；
   - 最长 12 小时（设「一周后」→ 截断为 12 小时）；
   - 最多 +6 次/天（总深醒 ≤7）；
-  - 她说「不想醒」：系统不再自动/兜底/保底叫醒；主人消息或她自己定的闹钟仍会醒；
+  - 她说「不想醒」：系统不再自动/兜底/保底叫醒，主动搭话也会停；主人消息或她自己定的闹钟仍会醒；
   - 主人消息永远即时叫醒（这部分在 AstrBot 对话链路里，不经过这里）。
 """
 
@@ -547,7 +547,7 @@ def set_wake(
         return {
             "ok": True,
             "kind": "rest",
-            "note": "记下了，不想醒。系统不会再自动叫醒你（没有 3 小时节奏、12 小时兜底或 9 点保底）；"
+            "note": "记下了，不想醒。系统不会再自动叫醒你，也不会主动搭话（没有 3 小时节奏、12 小时兜底或 9 点保底）；"
             "你说话或自己定闹钟时会醒。想醒的时候再跟我说个时间就行。",
         }
 
@@ -616,7 +616,11 @@ def consume_alarm(now_ms: int | None = None) -> dict | None:
     pending = _pending_of(data)
     if not pending:
         return None
-    info = {"at": pending[0]["at"], "why": pending[0].get("why") or ""}
+    info = {
+        "at": pending[0]["at"],
+        "why": pending[0].get("why") or "",
+        "madeAt": pending[0].get("madeAt") or 0,
+    }
     pending = pending[1:]
     data["pending"] = pending
     if pending:
@@ -629,6 +633,38 @@ def consume_alarm(now_ms: int | None = None) -> dict | None:
     data["lastFiredWhy"] = info["why"]
     save(data)
     return info
+
+
+def restore_alarm(info: dict) -> bool:
+    """C-56：把 consume_alarm 取走的闹钟写回 pending。
+
+    深醒真正开始前不取闹钟；取走后 _live_inner 抛异常/被取消时调用本函数，
+    避免到点的那只钟永久丢失。
+    """
+    if not isinstance(info, dict):
+        return False
+    at = int(info.get("at") or 0)
+    if not at:
+        return False
+    data = load()
+    pending = _pending_of(data)
+    item = {
+        "at": at,
+        "why": str(info.get("why") or ""),
+        "madeAt": int(info.get("madeAt") or _now_ms(None)),
+    }
+    if not any(
+        p.get("at") == item["at"] and (p.get("why") or "") == item["why"]
+        for p in pending
+    ):
+        pending.append(item)
+    pending.sort(key=lambda x: x["at"])
+    data["pending"] = pending
+    data["at"] = pending[0]["at"]
+    data["why"] = pending[0].get("why") or ""
+    data["madeAt"] = pending[0].get("madeAt") or 0
+    save(data)
+    return True
 
 
 def extract_wish(text: str) -> str:

@@ -11,6 +11,7 @@ import importlib.util
 import json
 import sqlite3
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -127,7 +128,7 @@ class TimelineTest(unittest.TestCase):
     def test_timeline_uses_her_own_day_not_chat(self):
         at = 1797214208000  # 2026-12-14 10:10 +08
         self.con.execute(
-            "INSERT INTO memory_units VALUES ('a',?, '', '2026-12-14','九点睡醒了','嗯','{}','{}',5.0,'chat')",
+            "INSERT INTO memory_units VALUES ('a',?, 'webchat:FriendMessage:webchat!wxid_c5jpthmgpy6222!wechat:private:wxid_c5jpthmgpy6222', '2026-12-14','九点睡醒了','嗯','{}','{}',5.0,'chat')",
             (at,),
         )
         self.con.commit()
@@ -165,6 +166,24 @@ class TimelineTest(unittest.TestCase):
         diary.EMOTION_FILE = self._point("emotion2.json", {})
         timeline, came = diary.build_timeline("2026-12-14", self.con, DRAFT)
         self.assertTrue(timeline.strip())
+        self.assertEqual(came, "")
+
+    def test_care_session_is_not_someone_came(self):
+        """C-57：care:/ask_/测试会话不是主人来过，不能进日记的『有人来找你』。"""
+        at = 1797214208000
+        self.con.execute(
+            "INSERT INTO memory_units VALUES ('c',?,"
+            "'webchat:FriendMessage:webchat!wxid_c5jpthmgpy6222!care:123',"
+            " '2026-12-14','（这是你主动发起的对话，不是对方先说话。）','x',"
+            "'{}','{}',7.0,'chat')",
+            (at,),
+        )
+        self.con.commit()
+        diary.BILI_STATE = self._point("bili_care.json", {"rounds": []})
+        diary.WANTS_FILE = self._point("wants_care.json", {"items": []})
+        diary.SHARE_STATE = self._point("share_care.json", {})
+        diary.EMOTION_FILE = self._point("emotion_care.json", {})
+        _, came = diary.build_timeline("2026-12-14", self.con, "")
         self.assertEqual(came, "")
 
     def test_wants_and_body_feed_the_day(self):
@@ -246,10 +265,12 @@ class CareTest(unittest.TestCase):
             self.tmp.unlink()
         self.con.close()
 
-    def _insert(self, day, at, msg, total=5.0):
+    def _insert(
+        self, day, at, msg, total=5.0, session="wechat:private:wxid_c5jpthmgpy6222"
+    ):
         self.con.execute(
-            "INSERT INTO memory_units VALUES (?,?, 'wechat:private:wxid_c5jpthmgpy6222', ?,?,'','{}','{}',?,'chat')",
-            (f"id{at}", at, day, msg, total),
+            "INSERT INTO memory_units VALUES (?,?,?,?,?,'','{}','{}',?,'chat')",
+            (f"id{at}", at, session, day, msg, total),
         )
         self.con.commit()
 
@@ -269,6 +290,18 @@ class CareTest(unittest.TestCase):
         self._insert("2026-12-14", 1797214208000, "九点睡醒了")
         text = self.inst._companion_gap("2026-12-14")
         self.assertIn("今天主人来过", text)
+
+    def test_care_session_is_not_owner_came(self):
+        """C-57：主动搭话的 care 会话不是主人来过，不能算进时间感。"""
+        self._insert(
+            "2026-12-14",
+            1797214208000,
+            "（这是你主动发起的对话，不是对方先说话。）",
+            7.0,
+            session="webchat:FriendMessage:webchat!wxid_c5jpthmgpy6222!care:123",
+        )
+        text = self.inst._companion_gap("2026-12-14")
+        self.assertNotIn("今天主人来过", text)
 
     def test_probe_messages_do_not_become_memory(self):
         self._insert("2026-12-11", 1797100000000, "测试去重")
@@ -408,6 +441,20 @@ class DiaryWindowTest(unittest.TestCase):
 class LatestSourceTest(unittest.TestCase):
     """日记重写判据：草稿的 mtime 也要算（醒着写的东西不产生记忆单元）。"""
 
+    def setUp(self):
+        self._src = {
+            name: getattr(diary, name)
+            for name in ("BILI_STATE", "WANTS_FILE", "SHARE_STATE", "EMOTION_FILE")
+        }
+        self._src_tmp = tempfile.TemporaryDirectory()
+        for name in self._src:
+            setattr(diary, name, Path(self._src_tmp.name) / f"{name}.json")
+
+    def tearDown(self):
+        for name, value in self._src.items():
+            setattr(diary, name, value)
+        self._src_tmp.cleanup()
+
     def _con(self):
         import sqlite3
 
@@ -418,7 +465,7 @@ class LatestSourceTest(unittest.TestCase):
             " total REAL, source TEXT)"
         )
         con.execute(
-            "INSERT INTO memory_units VALUES ('a', 1000, '', '2026-12-14',"
+            "INSERT INTO memory_units VALUES ('a', 1000, 'wechat:private:wxid_c5jpthmgpy6222', '2026-12-14',"
             " 'x', 'y', '{}', '{}', 1.0, 'chat')"
         )
         return con
@@ -451,6 +498,46 @@ class LatestSourceTest(unittest.TestCase):
             diary.DRAFT_DIR = Path(td)
             try:
                 self.assertEqual(diary._latest_source_ms("2026-12-14", con), 1000)
+            finally:
+                diary.DRAFT_DIR = saved
+
+    def test_care_row_does_not_trigger_diary_rewrite(self):
+        """C-57：内部 care/ask 行不是主人对话，不能当成日记素材更新时间。"""
+        import tempfile
+
+        con = self._con()
+        con.execute(
+            "INSERT INTO memory_units VALUES ('c', 999999,"
+            " 'webchat:FriendMessage:webchat!wxid_c5jpthmgpy6222!care:123',"
+            " '2026-12-14','（这是你主动发起的对话）','x','{}','{}',7.0,'chat')"
+        )
+        saved = diary.DRAFT_DIR
+        with tempfile.TemporaryDirectory() as td:
+            diary.DRAFT_DIR = Path(td)
+            try:
+                self.assertEqual(diary._latest_source_ms("2026-12-14", con), 1000)
+            finally:
+                diary.DRAFT_DIR = saved
+
+    def test_bili_state_mtime_counts_on_no_chat_day(self):
+        """C-57：无对话/草稿、只有 B 站等源更新的日子，也要被认为有新素材。"""
+        import os
+        import time as _time
+
+        con = self._con()
+        con.execute("DELETE FROM memory_units")
+        p = diary.BILI_STATE
+        p.write_text("{}", encoding="utf-8")
+        old = _time.time() - 50
+        os.utime(p, (old, old))
+        saved = diary.DRAFT_DIR
+        with tempfile.TemporaryDirectory() as td:
+            diary.DRAFT_DIR = Path(td)
+            try:
+                self.assertEqual(
+                    diary._latest_source_ms("2026-12-14", con),
+                    int(p.stat().st_mtime * 1000),
+                )
             finally:
                 diary.DRAFT_DIR = saved
 

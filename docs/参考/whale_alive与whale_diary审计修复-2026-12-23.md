@@ -1,0 +1,60 @@
+# whale_alive / whale_diary 只读审计与修复 — 2026-12-23
+
+> 来源：两个只读子代理审计（2026-12-23 00:0x）：
+> `audit-alive`（whale_alive，5 条）、`audit-diary`（whale_diary，4 条）。
+> 审计全程只读，未改文件/未发消息/未动运行态；下列修复由本会话落地。
+> 计划表：C-56（alive 5 条）、C-57（diary 4 条）。
+
+## 1. whale_alive（C-56，5 条，全部已修）
+
+| # | 问题 | 修法 | 测试 |
+|---|---|---|---|
+| 1 | `set_wake` / `set_rhythm` 两个 LLM 工具不校验发送者，陌生人能让她 rest 或改作息 | 新增 `_is_owner_event(event)`，工具入口按 `get_sender_id() == MASTER_WXID` 拒绝；自主深醒的 `AgentWakeupEvent` 会拷贝主人 sender（`source_event`），仍可调用 | `test_alive_llm_tools_require_master` |
+| 2 | rest 只阻断深醒调度，relay 主动搭话（care）仍会发；与「不想醒时彻底静默」不符 | relay 新增 `_is_resting()` 读 `AstrBot\data\plugins\astrbot_plugin_whale_alive\data\wake.json` 的 `rest`，`_care_due()` 在 enabled 后返回 `{"due": false, "reason": "rest"}`；`wake.set_wake("不想醒")` 的说明补「主动搭话也会停」 | `test_rest_silences_care`；活体探针见 §4 |
+| 3 | 手动 `/alive` 不写 `lastLiveAt`，30 分钟硬间隔只对主循环生效，可能紧接再触发一次深醒 | 深醒成功完成 `_live_inner` 后由 `_live()` 统一写 `lastLiveAt`，`/alive` 与主循环都走同一条 | `test_live_skips_alarm_while_busy_and_marks_last_live` |
+| 4 | 到点闹钟在 `_live` 前就被 `consume_alarm` 取走；`_running` 为真或 `_live_inner` 抛异常时这只钟永久丢失 | `_loop` 不再提前 consume；`_live()` 先过 `_running` / 每日上限 / 30 分钟硬间隔，真正开始时才 consume；`_live_inner` 抛异常或被取消时用新增的 `wake.restore_alarm()` 写回 pending；`consume_alarm` 现在把 `madeAt` 一并返回 | `test_live_restores_alarm_when_inner_fails`、`test_restore_alarm_puts_consumed_item_back` |
+| 5 | `_is_repeat` 按单字集合重叠 ≥2，两个不同任务共享「今天/的」就被判重复，白白消耗一次深醒 | 改为关键词二元组集合，至少 3 个重叠（≈4 个连续字）；完全相同前缀仍判重复 | `test_common_two_chars_are_not_repeat`、原有 RepeatTopicTest 全过 |
+
+说明：闹钟仍受 `_pick_wake_trigger` 本身的每日 / 30 分钟硬边界约束；本次修的是「已经通过触发选择、但因并发/异常没跑成却被消费」的丢失窗口。live 的 `/alive` 未真跑（会消耗一次深醒额度），以单测为准。
+
+## 2. whale_diary（C-57，4 条，3 条已修、1 条待做）
+
+| # | 问题 | 状态 / 修法 | 测试 |
+|---|---|---|---|
+| 1 | 日记只在 21:30–23:30 生成，错过窗口永不回填；12-19 有素材但无日记 | **待做**：需要 `_write_diary(day)` 支持历史日期（跳过 mood 落盘、愿望解析等副作用）并启动时补最近缺失日；风险较大，未在本轮硬做 | — |
+| 2 | C-52 过滤口径不统一：`LIKE '%wxid%'` 把 care/ask/probe/测试会话当主人；`record_turn` 只挡 sender、`build_timeline` 的「有人来找你」完全不过滤 | **已修**：新增 `_is_owner_session()` 与 `OWNER_SESSION_COND`（只认精确 `wechat:private:<主人wxid>` 与 `migrated:<主人wxid>`）。`record_turn` 只记主人的私聊会话；`inject_diary` 的高分记忆、`build_timeline` 的 came、`_companion_gap`、`_latest_source_ms`、`_recent_words`、`/diary list` 全部改用同一精确判定。12-22 的 3 条 care 内部提示现在不再进「你心里记着的事」 | `test_owner_session_predicate_is_precise`、`test_record_turn_ignores_care_and_group_sessions`、`test_diary_injection_filters_internal_sessions`、`test_care_session_is_not_someone_came`、`test_care_session_is_not_owner_came`、`test_care_row_does_not_trigger_diary_rewrite` |
+| 3 | 日记重写只看 `memory_units` + 草稿 mtime，忽略 B 站、心愿、共享、情绪；无对话/无草稿日不会写 | **大半已修**：`_latest_source_ms` 纳入 `BILI_STATE` / `WANTS_FILE` / `SHARE_STATE` / `EMOTION_FILE` 的 mtime，因此仅 B 站或晚到情绪也能触发重写；`TIMELINE_DIR` 故意未计入（每 30 分钟都会变，会反复触发日记重写） | `test_bili_state_mtime_counts_on_no_chat_day`、`test_care_row_does_not_trigger_diary_rewrite` |
+| 4 | 主人门禁只验 sender 不验私聊；主人在群里发言仍会注入整块私人日记 / 群消息写入 memory | **已修**：`_is_group_event()` 检查 `unified_msg_origin` 的 `GroupMessage`；`inject_diary` 与 `/diary` 在群聊直接返回/不注入；`record_turn` 的精确 owner-session 检查也同时挡掉群聊记录 | `test_inject_diary_skips_group_chat`、`test_diary_command_rejected_in_group`、`test_record_turn_ignores_care_and_group_sessions` |
+
+边界（诚实记录）：
+- 历史 `memory_units` 里的 care/ask/测试行 **没有删除**；本次只保证它们不再被当作主人会话读取/注入。旧日记（如 12-13）已经写下的探针内容也没有回改。是否清理历史数据需主人另行拍板。
+- 9 条旧 `weixin_personal_kpem` 平台的 owner 对话不在「精确主人私聊」判定内（12-10 的旧平台消息）；当前主通道是 webchat，旧平台消息不会被新规则计入。这是有意从严。
+- 无对话/无草稿、只有 timeline 更新的日子仍不会触发重写（见 #3 注释）。
+- 12-19 及更早的缺失日记仍未回填（#1）。
+
+## 3. 测试与变更
+
+- 新增/修改测试 15 例（`test_audit3.py`、`test_whale_alive.py`、`test_timeline_wake.py`、`test_relay.py`、`test_whale_diary_h1.py`）。
+- 全量 `.\venv\Scripts\python.exe -m pytest -q`：**789 passed**（原 774，新增 15；35.41s）。
+- 计划表 `plan_audit.py --check`：0 ERROR，1 WARN（主表已闭环 61 > 未闭环 32）；PLAN 207 行（正文 164）/ 100 条 / 冷却 7。
+- 改动的运行文件：
+  - `plugins\astrbot_plugin_whale_alive\main.py`
+  - `plugins\astrbot_plugin_whale_alive\wake.py`
+  - `whale-relay.py`
+  - `plugins\astrbot_plugin_whale_diary\main.py`
+- 插件同步：`sync_plugins.py` 三次（`state\sync-backups\20261223-003233`、`20261223-003708`、`20261223-004325`）；前两次含功能代码并已重启加载，第三次只修正 diary 文件里的 C-57 注释标号、不改逻辑，无需再重启。
+- 服务重启：relay + AstrBot（00:32:54）；因最后补了 `_latest_source_ms` 源文件 mtime，AstrBot 于 00:37:08 再重启一次；relay 未再动。当前监听：6185 AstrBot（子进程 28100）、8787 relay（27792）。
+
+## 4. 活体验证
+
+- **relay rest 分支**：把 `wake.json` 的 `rest` 临时改为 `true`，`GET http://127.0.0.1:8787/api/care/due?last=0&sentToday=0` 返回
+  `{"due": false, "reason": "rest"}`；随后按原始字节还原，`rest` 回到 `false`。测试用的临时改动已完成还原。
+- **AstrBot 加载**：`astrbot.log` 00:37:14 显示 `Loading plugin astrbot_plugin_whale_alive ...` 与 `Loading plugin astrbot_plugin_whale_diary ...`，两者都完成加载；00:32–00:39 段无 ERROR/Traceback。
+- **diary 过滤**：对运行中 `memory.db` 只读查询（12-22）：owner 精确条件命中的 top5 只有 3 条真实主人对话，3 条 care 内部提示不再命中；care 行仍存在但被过滤。
+- 仍未 live 验证：陌生人调用 set_wake/set_rhythm（需非主人真机对话，单测覆盖）、闹钟异常写回（单测覆盖）、群聊注入（当前无群会话）、缺失日记回填（未实现）。
+
+## 5. 回滚 / 维护
+
+- 回滚代码：从 git 取回改动前的四个文件；用 `sync_plugins.py` 同步回运行目录并重启 AstrBot，重启 relay。
+- 同步备份：`state\sync-backups\20261223-003233\`（alive 2 文件 + diary 1 文件）与 `20261223-003708\`（diary 1 文件）。这些备份保留运行时 `data/` 不覆盖。
+- 历史 diary/memory 数据未清理；如需清理，另开一项，先备份 `memory.db` 与已生成日记。

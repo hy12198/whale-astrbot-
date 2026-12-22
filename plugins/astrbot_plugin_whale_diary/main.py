@@ -29,13 +29,39 @@ DB_FILE = DATA_DIR / "memory.db"
 PROMISES_FILE = Path(r"D:\whale-astrbot\pending-promises.json")
 
 MASTER_WXID = "wxid_c5jpthmgpy6222"
-OWNER_SESSION_LIKE = "%wxid_c5jpthmgpy6222%"
+OWNER_PRIVATE_TAIL = f"wechat:private:{MASTER_WXID}"
+OWNER_SESSION_LIKE = f"%!{OWNER_PRIVATE_TAIL}"
+OWNER_MIGRATED_SESSION = f"migrated:{MASTER_WXID}"
+OWNER_SESSION_COND = "(session LIKE ? OR session = ? OR session = ?)"
+OWNER_SESSION_ARGS = (OWNER_SESSION_LIKE, OWNER_PRIVATE_TAIL, OWNER_MIGRATED_SESSION)
 
 
 def _is_master(event) -> bool:
     """C-52：日记/承诺/稳定事实只给主人看，陌生人不许偷看，也不许写进她的日记。"""
     try:
         return str(event.get_sender_id() or "") == MASTER_WXID
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_owner_session(session) -> bool:
+    """C-57：精确的主人私聊会话。
+
+    只认 `wechat:private:<主人wxid>`（带不带平台前缀都行）和迁移旧数据
+    `migrated:<主人wxid>`；care:/ask_/v_/probe_/测试后缀以及群聊全部排除。
+    """
+    s = str(session or "")
+    return (
+        s == OWNER_PRIVATE_TAIL
+        or s.endswith("!" + OWNER_PRIVATE_TAIL)
+        or s == OWNER_MIGRATED_SESSION
+    )
+
+
+def _is_group_event(event) -> bool:
+    """C-57：群聊事件不注入整块私人日记（AstrBot 统一用 GroupMessage 标记群会话）。"""
+    try:
+        return "GroupMessage" in str(getattr(event, "unified_msg_origin", "") or "")
     except Exception:  # noqa: BLE001
         return False
 
@@ -197,7 +223,10 @@ def _score(user_msg: str, reply: str, emotion_intensity: float, recent_words: se
 
 def _recent_words(con: sqlite3.Connection, limit: int = 5) -> set[str]:
     rows = con.execute(
-        "SELECT user_msg, reply FROM memory_units ORDER BY at DESC LIMIT ?", (limit,)
+        "SELECT user_msg, reply FROM memory_units WHERE "
+        + OWNER_SESSION_COND
+        + " ORDER BY at DESC LIMIT ?",
+        (*OWNER_SESSION_ARGS, limit),
     ).fetchall()
     words: set[str] = set()
     for user_msg, reply in rows:
@@ -334,7 +363,8 @@ def _latest_source_ms(day: str, con: sqlite3.Connection) -> int:
     latest = 0
     try:
         row = con.execute(
-            "SELECT MAX(at) FROM memory_units WHERE day=?", (day,)
+            "SELECT MAX(at) FROM memory_units WHERE day=? AND " + OWNER_SESSION_COND,
+            (day, *OWNER_SESSION_ARGS),
         ).fetchone()
         if row and row[0]:
             latest = int(row[0])
@@ -345,6 +375,14 @@ def _latest_source_ms(day: str, con: sqlite3.Connection) -> int:
         latest = max(latest, mtime)
     except OSError:
         pass
+    # C-57：B 站、心愿、共享、情绪这些源文件的更新时间也算“今天有新素材”。
+    # 以前只看 memory_units + 草稿，无对话/草稿但只有 B 站或晚到情绪的日子
+    # 永远不会触发日记重写。timeline 目录暂时不计（每 30 分钟都会变，防抖不足）。
+    for path in (BILI_STATE, WANTS_FILE, SHARE_STATE, EMOTION_FILE):
+        try:
+            latest = max(latest, int(path.stat().st_mtime * 1000))
+        except OSError:
+            pass
     return latest
 
 
@@ -491,7 +529,9 @@ def build_timeline(day: str, con: sqlite3.Connection, draft_text: str = "") -> t
     # 来人记录：只说「几点到几点、说了几句、最后说了什么」，不复述对话
     try:
         cnt, first, last = con.execute(
-            "SELECT COUNT(*), MIN(at), MAX(at) FROM memory_units WHERE day=?", (day,)
+            "SELECT COUNT(*), MIN(at), MAX(at) FROM memory_units WHERE day=? AND "
+            + OWNER_SESSION_COND,
+            (day, *OWNER_SESSION_ARGS),
         ).fetchone()
     except Exception:  # noqa: BLE001
         cnt, first, last = 0, 0, 0
@@ -500,8 +540,10 @@ def build_timeline(day: str, con: sqlite3.Connection, draft_text: str = "") -> t
         tail = [
             str(u or "")[:40]
             for u, in con.execute(
-                "SELECT user_msg FROM memory_units WHERE day=? ORDER BY at DESC LIMIT 3",
-                (day,),
+                "SELECT user_msg FROM memory_units WHERE day=? AND "
+                + OWNER_SESSION_COND
+                + " ORDER BY at DESC LIMIT 3",
+                (day, *OWNER_SESSION_ARGS),
             ).fetchall()
         ]
         tail = [t for t in tail if not _is_probe_line(t)]
@@ -745,8 +787,8 @@ class Main(star.Star):
         try:
             cnt, first, last = self.con.execute(
                 "SELECT COUNT(*), MIN(at), MAX(at) FROM memory_units "
-                "WHERE day=? AND session LIKE ?",
-                (today, OWNER_SESSION_LIKE),
+                "WHERE day=? AND " + OWNER_SESSION_COND,
+                (today, *OWNER_SESSION_ARGS),
             ).fetchone()
         except Exception:  # noqa: BLE001
             return ""
@@ -756,8 +798,9 @@ class Main(star.Star):
             lines.append(f"今天主人来过（{_hhmm(first)}–{_hhmm(last)}，{cnt} 句）。")
         try:
             row = self.con.execute(
-                "SELECT MAX(day) FROM memory_units WHERE day<? AND session LIKE ?",
-                (today, OWNER_SESSION_LIKE),
+                "SELECT MAX(day) FROM memory_units WHERE day<? AND "
+                + OWNER_SESSION_COND,
+                (today, *OWNER_SESSION_ARGS),
             ).fetchone()
         except Exception:  # noqa: BLE001
             row = None
@@ -783,9 +826,10 @@ class Main(star.Star):
                 lines.append(f"你已经有 {gap_days} 天没跟主人说话了（上一次是 {prev_day}）。")
             try:
                 tail = self.con.execute(
-                    "SELECT user_msg FROM memory_units WHERE day=? AND session LIKE ? "
-                    "ORDER BY total DESC LIMIT 2",
-                    (prev_day, OWNER_SESSION_LIKE),
+                    "SELECT user_msg FROM memory_units WHERE day=? AND "
+                    + OWNER_SESSION_COND
+                    + " ORDER BY total DESC LIMIT 2",
+                    (prev_day, *OWNER_SESSION_ARGS),
                 ).fetchall()
             except Exception:  # noqa: BLE001
                 tail = []
@@ -857,6 +901,14 @@ class Main(star.Star):
         # C-52：只记主人和她的对话。陌生人的消息不进 memory_units，否则会被
         # 当成「主人来过」写进日记/时间感，也等于让外人污染她的记忆。
         if not _is_master(event):
+            return
+        # C-57：只记主人的私聊会话。care:/ask_/probe_/测试会话是内部提示，不是
+        # 主人说话；群聊也不记（否则内部提示会混进「你心里记着的事」，群消息还会污染记忆）。
+        try:
+            session = str(getattr(event, "unified_msg_origin", "") or "")
+        except Exception:  # noqa: BLE001
+            session = ""
+        if not _is_owner_session(session):
             return
         try:
             user_msg = (event.get_message_str() or "").strip()
@@ -1065,7 +1117,8 @@ class Main(star.Star):
         没有就什么都不加——不硬凑。
         """
         # C-52：整块注入只给主人（日记/承诺/稳定事实/情绪余波都是私密内容）。
-        if not _is_master(event):
+        # C-57：群聊里主人发言也不注入整块私人日记。
+        if not _is_master(event) or _is_group_event(event):
             return
         today = time.strftime("%Y-%m-%d")
         blocks: list[str] = []
@@ -1121,8 +1174,8 @@ class Main(star.Star):
 
         rows = self.con.execute(
             "SELECT total, user_msg FROM memory_units WHERE day=? AND total>=6 "
-            "AND session LIKE ? ORDER BY total DESC LIMIT 5",
-            (today, OWNER_SESSION_LIKE),
+            "AND " + OWNER_SESSION_COND + " ORDER BY total DESC LIMIT 5",
+            (today, *OWNER_SESSION_ARGS),
         ).fetchall()
         if rows:
             lines = [f"- [{t}] {m[:60]}" for t, m in rows]
@@ -1163,16 +1216,18 @@ class Main(star.Star):
 
     @filter.command("diary")
     async def diary(self, event: AstrMessageEvent, args: str = ""):
-        # C-52：日记是私密内容，只给主人看
-        if not _is_master(event):
+        # C-52：日记是私密内容，只给主人看；C-57：群聊里也不吐私人日记
+        if not _is_master(event) or _is_group_event(event):
             yield event.plain_result("这个只对主人开放。")
             return
         arg = (args or "").strip()
         today = time.strftime("%Y-%m-%d")
         if arg == "list":
             rows = self.con.execute(
-                "SELECT at, total, user_msg FROM memory_units WHERE day=? ORDER BY total DESC LIMIT 12",
-                (today,),
+                "SELECT at, total, user_msg FROM memory_units WHERE day=? AND "
+                + OWNER_SESSION_COND
+                + " ORDER BY total DESC LIMIT 12",
+                (today, *OWNER_SESSION_ARGS),
             ).fetchall()
             if not rows:
                 yield event.plain_result("今天还没有记忆单元。")

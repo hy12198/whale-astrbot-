@@ -98,6 +98,33 @@ class TestCareDue(unittest.TestCase):
             relay.CARE_STATE.clear()
             relay.CARE_STATE.update(saved)
 
+    def test_rest_silences_care(self):
+        """C-56：主人说「不想醒」后，主动搭话（care）也要静默。"""
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            relay, "WAKE_FILE", Path(td) / "wake.json"
+        ), mock.patch.object(
+            relay,
+            "_care_cfg",
+            return_value={
+                "enabled": True,
+                "windows": ["00:00-23:59"],
+                "everyMinutes": 1,
+                "maxPerDay": 1,
+                "onlyMaster": True,
+            },
+        ):
+            saved = dict(relay.CARE_STATE)
+            try:
+                relay.CARE_STATE["blockedUntil"] = 0
+                self.assertTrue(relay._care_due(0, 0).get("due"))
+                relay.WAKE_FILE.write_text('{"rest": true}', encoding="utf-8")
+                due = relay._care_due(0, 0)
+                self.assertFalse(due["due"])
+                self.assertEqual(due["reason"], "rest")
+            finally:
+                relay.CARE_STATE.clear()
+                relay.CARE_STATE.update(saved)
+
 
 class TestStickerJobTTL(unittest.TestCase):
     """C-19：没被领的表情包任务不能一直堆在 gate 里。"""
