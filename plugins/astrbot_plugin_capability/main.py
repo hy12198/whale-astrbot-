@@ -15,12 +15,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import urllib.parse
 import re
 import subprocess
 import time
 from pathlib import Path
+
+from PIL import Image, ImageOps
 
 from astrbot.api import logger, star
 from astrbot.api.event import AstrMessageEvent, filter
@@ -75,6 +79,11 @@ class _RemindersLock:
 MEDIA_ROOT = Path(r"D:\whale-astrbot\data\media")
 PENDING_TTL = 600  # 10 分钟
 
+VISION_URL = "http://127.0.0.1:8787/api/vision"
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+DEFAULT_VISION_PROMPT = "请用中文简短描述这张图片的内容、情绪和适合聊天的场景。"
+
 # 只留无歧义的确认词；“好的/可以/ok”这类日常用语太容易误触发
 CONFIRM_WORDS = re.compile(r"^(确认|确定|执行|确认执行|干吧)$", re.I)
 
@@ -96,6 +105,8 @@ def _is_group_event(event) -> bool:
 
 
 # C-52：cap_file_read 的只读白名单。根目录之内也有密钥/配置，不能只看前缀。
+# C-68（2026-12-23）：主人授权她使用项目内工具读取自己的插件数据；
+# 只放开 AstrBot/data/plugins 子树，其他 AstrBot 路径（配置/DB/日志/运行态）继续拦截。
 _READ_ROOTS = (
     Path(r"D:\whale-astrbot"),
     Path(r"D:\DeepSeekHarness\memory"),
@@ -108,6 +119,8 @@ _SECRET_NAMES = {
     ".env.local",
     "cmd_config.json",
     "memory.db",
+    "data_v4.db",
+    "plugins.json",
     "credentials",
 }
 _SECRET_SUFFIXES = (".key", ".pem", ".pfx")
@@ -143,9 +156,79 @@ def _read_allowed(target: Path, roots=None) -> bool:
     rel = target.relative_to(matched)
     if matched == roots[0]:
         dirs = {p.lower() for p in rel.parts[:-1]}
-        if dirs & _BLOCKED_DIRS:
-            return False
+        blocked = dirs & _BLOCKED_DIRS
+        if blocked:
+            parts = [p.lower() for p in rel.parts]
+            plugin_data = (
+                len(parts) >= 4
+                and parts[0] == "astrbot"
+                and parts[1] == "data"
+                and parts[2] == "plugins"
+            )
+            # 只豁免项目自己的插件数据树里的 astrbot 目录名；
+            # 其它禁区（logs/state/.git/runtime/venv 等）仍然拦截。
+            if not (plugin_data and blocked == {"astrbot"}):
+                return False
     return True
+
+
+def _encode_local_image(target: Path) -> str:
+    """把本地图片转成给 /api/vision 的 base64 JPEG（动图取第一帧，透明底垫白）。"""
+    if target.stat().st_size > MAX_IMAGE_BYTES:
+        raise ValueError("image_too_large")
+    with Image.open(target) as im:
+        if getattr(im, "n_frames", 1) > 1:
+            im.seek(0)
+        try:
+            im = ImageOps.exif_transpose(im)
+        except Exception:  # noqa: BLE001
+            pass
+        if im.mode in ("RGBA", "LA") or (
+            im.mode == "P" and "transparency" in im.info
+        ):
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            bg.alpha_composite(rgba)
+            rgb = bg.convert("RGB")
+        else:
+            rgb = im.convert("RGB")
+        rgb.thumbnail((1024, 1024))
+        out = io.BytesIO()
+        rgb.save(out, format="JPEG", quality=88, optimize=True)
+    return base64.b64encode(out.getvalue()).decode("ascii")
+
+
+def _describe_local_image(target: Path, prompt: str = "") -> str:
+    """调本地 relay 的 /api/vision，把图片交给已配置的多模态 provider 描述。"""
+    try:
+        image_b64 = _encode_local_image(target)
+    except ValueError as exc:
+        if str(exc) == "image_too_large":
+            return f"图片太大（>{MAX_IMAGE_BYTES // (1024 * 1024)}MB），先压缩再看。"
+        return f"读不了这张图片：{exc}"
+    except Exception as exc:  # noqa: BLE001
+        return f"读不了这张图片：{type(exc).__name__}"
+    try:
+        import requests
+
+        resp = requests.post(
+            VISION_URL,
+            json={
+                "image": image_b64,
+                "mime": "image/jpeg",
+                "prompt": (prompt or "").strip() or DEFAULT_VISION_PROMPT,
+            },
+            timeout=100,
+        )
+        if resp.status_code != 200:
+            return f"识图服务返回 HTTP {resp.status_code}（细节见 relay.log）。"
+        data = resp.json()
+        if data.get("reason") == "no_vision_provider":
+            return "现在没有可用的视觉模型（relay 配置里没有支持 image 的 provider）。"
+        text = str(data.get("text") or "").strip()
+        return text[:2000] if text else "识图没有返回可用的描述。"
+    except Exception as exc:  # noqa: BLE001
+        return f"识图服务调用失败：{type(exc).__name__}。"
 
 
 def _run(cmd: list[str], timeout: int = 120) -> dict:
@@ -234,6 +317,36 @@ class Main(star.Star):
         except Exception as exc:  # noqa: BLE001
             return f"读不了：{exc}"
         return text[:4000]
+
+    @filter.llm_tool(name="cap_image_view")
+    async def cap_image_view(
+        self, event: AstrMessageEvent, path: str, prompt: str = ""
+    ):
+        """看一张本地图片（本地识图，一次一张，只读）。
+
+        把图片交给本机配置的视觉模型转成文字描述；常用于看自己的表情包、
+        截图或项目里的图片。只读且仅主人私聊可用；不支持/超大的图会明确拒绝。
+
+        Args:
+            path(string): 图片绝对路径（png/jpg/jpeg/gif/webp/bmp）
+            prompt(string): 可选；具体想问什么，不填则描述内容与情绪
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        try:
+            target = Path(path).resolve()
+        except OSError:
+            return "路径不合法。"
+        if not _read_allowed(target):
+            return "这个路径不在允许范围内（只读项目/档案中的图片，且不含密钥/配置/运行态）。"
+        if target.suffix.lower() not in IMAGE_SUFFIXES:
+            return f"这不是支持的图片格式（支持 {'、'.join(sorted(IMAGE_SUFFIXES))}）。"
+        if not target.is_file():
+            return "图片文件不存在。"
+        if target.stat().st_size > MAX_IMAGE_BYTES:
+            return f"图片太大（>{MAX_IMAGE_BYTES // (1024 * 1024)}MB）。"
+        text = await asyncio.to_thread(_describe_local_image, target, prompt or "")
+        return f"[{target.name}] {text}"
 
     @filter.llm_tool(name="cap_memory_search")
     async def cap_memory_search(self, event: AstrMessageEvent, query: str):

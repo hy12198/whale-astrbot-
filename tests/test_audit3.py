@@ -1,6 +1,7 @@
 """C-52 剩余插件审计：主人门禁、隐私隔离、版本链、去重、年度重写、UTC 统计。"""
 
 import asyncio
+import base64
 import importlib.util
 import json
 import sqlite3
@@ -11,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 ROOT = Path(r"D:\whale-astrbot")
 
@@ -129,13 +131,29 @@ def test_cap_file_read_blocks_secrets_and_runtime_dirs(tmp_path):
     (root / "docs").mkdir(parents=True)
     (root / "AstrBot" / "data").mkdir(parents=True)
     (root / "state").mkdir(parents=True)
+    plugin_index = (
+        root
+        / "AstrBot"
+        / "data"
+        / "plugins"
+        / "astrbot_plugin_whale_sticker"
+        / "data"
+        / "stickers"
+        / ".auto-index.json"
+    )
+    plugin_index.parent.mkdir(parents=True)
     mem.mkdir(parents=True)
     roots = (root, mem)
     assert capability._read_allowed(root / "docs" / "a.md", roots)
+    assert capability._read_allowed(plugin_index, roots)
     assert not capability._read_allowed(root / ".api-key", roots)
     assert not capability._read_allowed(root / ".glm-key", roots)
     assert not capability._read_allowed(root / ".token", roots)
     assert not capability._read_allowed(root / "AstrBot" / "data" / "cmd_config.json", roots)
+    assert not capability._read_allowed(root / "AstrBot" / "data" / "data_v4.db", roots)
+    assert not capability._read_allowed(root / "AstrBot" / "data" / "plugins.json", roots)
+    assert not capability._read_allowed(root / "AstrBot" / "data" / "plugins" / "p" / "data" / "logs" / "x.log", roots)
+    assert not capability._read_allowed(root / "AstrBot" / "data" / "plugins" / "p" / "data" / ".api-key", roots)
     assert not capability._read_allowed(root / "state" / "x.json", roots)
     assert not capability._read_allowed(tmp_path / "outside.md", roots)
     assert capability._read_allowed(mem / "记忆卡.md", roots)
@@ -145,6 +163,41 @@ def test_cap_file_read_repo_secret_paths_rejected():
     assert not capability._read_allowed(Path(r"D:\whale-astrbot\.api-key"))
     assert not capability._read_allowed(Path(r"D:\whale-astrbot\AstrBot\data\cmd_config.json"))
     assert capability._read_allowed(Path(r"D:\whale-astrbot\docs\工作计划.md"))
+    assert capability._read_allowed(
+        Path(
+            r"D:\whale-astrbot\AstrBot\data\plugins"
+            r"\astrbot_plugin_whale_sticker\data\stickers\.auto-index.json"
+        )
+    )
+
+
+def test_cap_image_view_owner_encodes_and_describes(tmp_path, monkeypatch):
+    img = tmp_path / "pixel.png"
+    Image.new("RGBA", (16, 16), (255, 0, 0, 128)).save(img)
+    monkeypatch.setattr(capability, "_READ_ROOTS", (tmp_path,))
+    monkeypatch.setattr(capability, "_describe_local_image", lambda target, prompt: "测试描述")
+    inst = capability.Main.__new__(capability.Main)
+    out = asyncio.run(
+        inst.cap_image_view(_ev(capability.MASTER_WXID), str(img), "测试")
+    )
+    assert "测试描述" in out
+    assert img.name in out
+    # helper 的编码路径也走一遍：透明图应能转成 JPEG
+    encoded = capability._encode_local_image(img)
+    assert base64.b64decode(encoded).startswith(b"\xff\xd8")
+
+
+def test_cap_image_view_requires_owner_and_image_path(tmp_path, monkeypatch):
+    img = tmp_path / "pixel.png"
+    Image.new("RGB", (16, 16), (0, 0, 255)).save(img)
+    monkeypatch.setattr(capability, "_READ_ROOTS", (tmp_path,))
+    inst = capability.Main.__new__(capability.Main)
+    out = asyncio.run(inst.cap_image_view(_ev("stranger"), str(img), ""))
+    assert "只对主人开放" in out
+    txt = tmp_path / "a.txt"
+    txt.write_text("x", encoding="utf-8")
+    out = asyncio.run(inst.cap_image_view(_ev(capability.MASTER_WXID), str(txt), ""))
+    assert "不是支持的图片格式" in out
 
 
 # ---------- 2. whale_diary 发送者隔离 ----------
