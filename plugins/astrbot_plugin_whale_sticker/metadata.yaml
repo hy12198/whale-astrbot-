@@ -2,11 +2,13 @@ name: astrbot_plugin_whale_sticker
 author: local
 version: "0.1.0"
 desc: |
-  鲸鲸表情包插件（Phase 1）。
-  把旧家 162 张表情包、31 个分类的使用方式交给模型：
-  模型在回复末尾写 [[sticker:分类名]]，程序剥标记并另发一张图。
+  鲸鲸表情包插件（C-70/C-71）。
+  当前 159 张图、33 个情绪文件夹（20 个有图）。
+  模型先用 sticker_catalog 看情绪文件夹里的文件名，再写
+  [[sticker:情绪/文件名]]；程序只发指定的那张，不再随机抽。
+  改文件名用内置 sticker_rename（同步索引/缓存/预设）。
 display_name: 鲸鲸表情包
-short_desc: 162 张表情包，模型自己挑分类
+short_desc: 按情绪文件夹精确选表情，不再随机
 support_platforms:
   - webchat
   - weixin_oc

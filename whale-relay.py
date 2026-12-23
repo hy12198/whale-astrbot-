@@ -55,6 +55,7 @@ STICKER_DIR = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_whale_sticker\data\stickers"
 )
 STICKER_GENERATION = "relay-gen-001"
+STICKER_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp")
 STICKER_MARK = re.compile(r"\[\[sticker:\s*([^\]]+?)\s*\]\]")
 STICKER_STRIP = re.compile(r"\[\[sticker:[^\]]*\]\]")
 STICKER_JOB_TTL_SECONDS = 600  # C-19：10 分钟没人来领的任务直接过期（防旧任务一直堆在 gate）
@@ -936,15 +937,19 @@ def sticker_jobs(now: float | None = None) -> list[dict]:
 
 
 def plan_sticker(category: str, chat: str, chat_username: str) -> dict | None:
-    """按模型给的分类挑一张图，登记成待发任务（桥接会来 claim）。
+    """按模型给的 `情绪/文件名` 精确登记一张图（桥接会来 claim）。
 
-    C-42：category 来自模型输出（`[[sticker:分类]]`），**不能**直接拼路径：
-    以前 `STICKER_DIR / category` 只判 is_dir，绝对路径 / `..\\` 能逃出贴纸库，
-    把本机任意目录里的图片随机发到微信（目录穿越 + 图片外泄）；`iterdir()`
-    的 OSError 还会冒出来打死 webhook 线程。现在只接受贴纸库下的单级分类名，
-    resolve 后必须仍在 STICKER_DIR 内，读目录失败按「没有」处理。
+    C-42：输入来自模型（原 `[[sticker:分类]]`，C-71 起 `[[sticker:情绪/文件名]]`），
+    **不能**直接拼路径：拒绝绝对路径、`..`、多级路径；resolve 后必须仍在
+    STICKER_DIR 内。C-71（2026-12-23）：不再随机抽。多层文件夹里必须点明
+    具体文件名；只有文件夹恰好一张图时才允许只写分类名。
     """
-    category = (category or "").strip()
+    spec = (category or "").strip()
+    if not spec:
+        return None
+    category, _, target = spec.partition("/")
+    category = category.strip()
+    target = target.strip()
     if not category:
         return None
     if (
@@ -953,7 +958,15 @@ def plan_sticker(category: str, chat: str, chat_username: str) -> dict | None:
         or ":" in category
         or Path(category).name != category
     ):
-        log(f"表情包分类非法（拒绝目录穿越）：{category!r}")
+        log(f"表情包分类非法（拒绝目录穿越）：{spec!r}")
+        return None
+    if target and (
+        target in (".", "..")
+        or any(sep in target for sep in ("/", "\\"))
+        or ":" in target
+        or Path(target).name != target
+    ):
+        log(f"表情包文件名非法（拒绝目录穿越）：{spec!r}")
         return None
     try:
         root = STICKER_DIR.resolve()
@@ -961,20 +974,34 @@ def plan_sticker(category: str, chat: str, chat_username: str) -> dict | None:
         if d.parent != root or not d.is_dir():
             log(f"表情包分类不存在：{category!r}")
             return None
-        files = [
-            p
-            for p in d.iterdir()
-            if p.is_file()
-            and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".gif", ".webp")
-            and p.resolve().is_relative_to(root)
-        ]
+        if target:
+            exact = (d / target).resolve()
+            if (
+                exact.parent != d
+                or not exact.is_file()
+                or exact.suffix.lower() not in STICKER_EXTS
+            ):
+                log(f"表情包文件不存在或非法：{spec!r}")
+                return None
+            path = str(exact)
+        else:
+            files = [
+                p
+                for p in d.iterdir()
+                if p.is_file()
+                and p.suffix.lower() in STICKER_EXTS
+                and p.resolve().is_relative_to(root)
+            ]
+            if not files:
+                log(f"表情包分类没有图：{category!r}")
+                return None
+            if len(files) != 1:
+                log(f"表情包需要指定文件名：{category}（{len(files)} 张），拒绝随机抽")
+                return None
+            path = str(files[0])
     except OSError as exc:
-        log(f"表情包分类读取失败：{category!r} {exc}")
+        log(f"表情包分类读取失败：{spec!r} {exc}")
         return None
-    if not files:
-        log(f"表情包分类没有图：{category!r}")
-        return None
-    path = str(random.choice(files))
     job_id = str(uuid.uuid4())
     with PENDING_LOCK:
         _purge_expired_stickers()
@@ -987,7 +1014,7 @@ def plan_sticker(category: str, chat: str, chat_username: str) -> dict | None:
             "status": "sending",
             "createdAt": time.time(),
         }
-    log(f"表情包排程：{category} → {Path(path).name}")
+    log(f"表情包排程：{spec} → {Path(path).name}")
     return {
         "id": job_id,
         "generation": STICKER_GENERATION,
@@ -1016,7 +1043,7 @@ def _wechat_reply_payload(
                 "error": str(exc)[:200],
             }
 
-    # 解析模型写的 [[sticker:分类]]，从正文里剥干净
+    # 解析模型写的 [[sticker:情绪/文件名]]（C-71），从正文里剥干净
     match = STICKER_MARK.search(reply or "")
     category = match.group(1).strip() if match else ""
     reply = STICKER_STRIP.sub("", reply or "").strip()

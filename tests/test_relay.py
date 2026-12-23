@@ -65,6 +65,11 @@ class TestStickerMark(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), "开心")
 
+    def test_match_exact_target(self):
+        m = relay.STICKER_MARK.search("[[sticker:开心/开心_绿领巾海豹坐滑板大笑.jpg]]")
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "开心/开心_绿领巾海豹坐滑板大笑.jpg")
+
     def test_no_mark(self):
         self.assertIsNone(relay.STICKER_MARK.search("没有标记"))
 

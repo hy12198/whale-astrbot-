@@ -65,6 +65,23 @@ def test_sticker_category_traversal_is_rejected(stickers):
     assert job["id"] in relay.PENDING
 
 
+def test_sticker_requires_explicit_filename_when_multiple(stickers):
+    root, _outside = stickers
+    (root / "开心" / "b.png").write_bytes(b"png")
+    assert relay.plan_sticker("开心", "c1", "u1") is None
+    assert relay.PENDING == {}
+    job = relay.plan_sticker("开心/a.png", "c1", "u1")
+    assert job is not None
+    assert Path(relay.PENDING[job["id"]]["path"]).name == "a.png"
+
+
+def test_sticker_exact_target_rejects_traversal_and_missing(stickers):
+    _root, _outside = stickers
+    assert relay.plan_sticker("开心/../outside/secret.png", "c1", "u1") is None
+    assert relay.plan_sticker("开心/missing.png", "c1", "u1") is None
+    assert relay.PENDING == {}
+
+
 def test_sticker_iterdir_oserror_is_swallowed(stickers, monkeypatch):
     rel_path = Path
     real_iterdir = rel_path.iterdir
