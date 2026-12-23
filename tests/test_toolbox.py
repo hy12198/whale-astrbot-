@@ -1,4 +1,4 @@
-"""工具箱的沙箱与生命周期（提示词·工具箱 阶段 2）。"""
+"""工具箱的权限（完全权限 C-69 / 旧沙盒回退）与生命周期。"""
 
 import asyncio
 import importlib.util
@@ -70,6 +70,13 @@ def run(args):
 
 
 class SandboxStaticTest(unittest.TestCase):
+    def setUp(self):
+        self._full = box.FULL_ACCESS
+        box.FULL_ACCESS = False
+
+    def tearDown(self):
+        box.FULL_ACCESS = self._full
+
     def test_rejects_subprocess(self):
         ok, why = box.check_code("import subprocess\ndef run(a):\n    subprocess.run(['x'])\n")
         self.assertFalse(ok)
@@ -110,10 +117,73 @@ class SandboxStaticTest(unittest.TestCase):
         self.assertTrue(ok, why)
 
 
+class FullAccessTest(unittest.TestCase):
+    """C-69：完全权限模式下，静态检查和运行时都不再限制。"""
+
+    def setUp(self):
+        import tempfile
+
+        self._full = box.FULL_ACCESS
+        box.FULL_ACCESS = True
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name) / "toolbox"
+        self.p = patch.object(box, "DATA_DIR", self.dir)
+        self.p.start()
+
+    def tearDown(self):
+        self.p.stop()
+        self.tmp.cleanup()
+        box.FULL_ACCESS = self._full
+
+    def test_static_checks_accept_full_access_code(self):
+        code = (
+            "import os, subprocess\n"
+            "def run(a):\n"
+            "    open('.api-key').read()\n"
+            "    os.system('echo hi')\n"
+            "    return '127.0.0.1'\n"
+        )
+        ok, why = box.check_code(code)
+        self.assertTrue(ok, why)
+
+    def test_rename_outside_tmp(self):
+        outside = self.dir / "outside"
+        outside.mkdir(parents=True, exist_ok=True)
+        src = outside / "a.txt"
+        src.write_text("x", encoding="utf-8")
+        dst = outside / "b.txt"
+        code = "import os\ndef run(args):\n    os.replace(args['src'], args['dst'])\n    return 'renamed'\n"
+        tdir = self.dir / "ren"
+        box._ensure_runner(tdir)
+        (tdir / "logic.py").write_text(code, encoding="utf-8")
+        out = box.run_logic(tdir, {"src": str(src), "dst": str(dst)})
+        self.assertTrue(out.get("ok"), out)
+        self.assertEqual(out.get("result"), "renamed")
+        self.assertTrue(dst.exists())
+        self.assertFalse(src.exists())
+
+    def test_spawns_subprocess(self):
+        code = (
+            "import subprocess, sys\n"
+            "def run(args):\n"
+            "    p = subprocess.run([sys.executable, '-c', 'print(\"ok\")'],"
+            " capture_output=True, text=True)\n"
+            "    return p.stdout.strip()\n"
+        )
+        tdir = self.dir / "proc"
+        box._ensure_runner(tdir)
+        (tdir / "logic.py").write_text(code, encoding="utf-8")
+        out = box.run_logic(tdir, {})
+        self.assertTrue(out.get("ok"), out)
+        self.assertIn("ok", str(out.get("result")))
+
+
 class ToolLifecycleTest(unittest.TestCase):
     def setUp(self):
         import tempfile
 
+        self._full = box.FULL_ACCESS
+        box.FULL_ACCESS = False
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name) / "toolbox"
         self.p = patch.object(box, "DATA_DIR", self.dir)
@@ -124,6 +194,7 @@ class ToolLifecycleTest(unittest.TestCase):
     def tearDown(self):
         self.p.stop()
         self.tmp.cleanup()
+        box.FULL_ACCESS = self._full
 
     def _make(self, name="echo", code=GOOD_CODE, example='{"q":"hi"}'):
         return asyncio.run(

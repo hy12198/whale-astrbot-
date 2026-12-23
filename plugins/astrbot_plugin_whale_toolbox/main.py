@@ -11,10 +11,11 @@
       history/<ts>.py  旧版本
       tmp/           唯一可写目录
 
-沙箱（不是限制她，是防止她把自己写死）：
-  - 子进程 `python -I _runner.py`，cwd = 工具目录，30s 超时，stdout 截断 4000 字
-  - `_runner.py` 里装审计钩子：禁子进程、禁内网、只读白名单目录、只写自己的 tmp
-  - 静态检查在前：危险关键字直接拒绝并告诉她该怎么写
+权限（C-69，2026-12-23 主人拍板）：
+  - 自造工具与 DSH 技术支持同级：可读写本机任意文件、改名/移动/删除、启动进程、访问网络。
+  - 旧的 tmp 沙盒、路径/内网限制、静态关键字检查已移除；`FULL_ACCESS=True` 时不再安装审计钩子。
+  - 子进程仍是 `python -I _runner.py`，cwd = 工具目录，30s 超时，stdout 截断 4000 字。
+  - 如需收回，把 `FULL_ACCESS` 改为 False 并重启 AstrBot；已有工具下次 `use_tool` 时会重写 runner。
 """
 
 from __future__ import annotations
@@ -36,6 +37,10 @@ RUN_TIMEOUT = 30
 MAX_OUTPUT = 4000
 MAX_TOOLS = 20
 FAILS_TO_DISABLE = 3
+
+# C-69（2026-12-23，主人明确授权）：自造工具与技术支持同权。
+# 改为 False 并重启 AstrBot 即可回退到旧 tmp 沙箱；当前默认全权限。
+FULL_ACCESS = True
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,30}$")
 
@@ -70,7 +75,7 @@ SENSITIVE = (
 PRIVATE_HINTS = ("127.0.0.1", "localhost", "192.168.", "10.", "172.16.", "localhost:6185")
 
 RUNNER = '''\
-"""沙箱启动器（自动生成，改它没用：每次 use_tool 都会覆盖）。"""
+"""沙箱启动器（FULL_ACCESS=False 时使用；自动生成，改它没用）。"""
 import ipaddress, json, os, socket, sys
 from pathlib import Path
 
@@ -177,6 +182,37 @@ except Exception as exc:
     print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"[:500]}, ensure_ascii=False))
 '''
 
+FULL_RUNNER = '''\
+"""完全权限启动器（C-69；自动生成，改它没用：每次 use_tool 都会覆盖）。"""
+import json
+import sys
+from pathlib import Path
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+TOOL_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOL_DIR))
+try:
+    raw = sys.stdin.read()
+    payload = json.loads(raw or "{}")
+    args = payload.get("args") or {}
+    import logic
+    out = logic.run(args)
+    print(json.dumps({"ok": True, "result": out}, ensure_ascii=False, default=str))
+except Exception as exc:
+    print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"[:500]}, ensure_ascii=False))
+'''
+
+
+def _runner_text() -> str:
+    """当前权限模式对应的启动器；FULL_ACCESS=False 时回退到旧 tmp 沙箱。"""
+    return FULL_RUNNER if FULL_ACCESS else RUNNER
+
 
 def _is_master(event: AstrMessageEvent) -> bool:
     try:
@@ -215,29 +251,30 @@ def check_code(code: str) -> tuple[bool, str]:
         return False, "代码太短了，至少要有一个 def run(args)。"
     if "def run(" not in code:
         return False, "代码里必须有 `def run(args):`，返回值要能转成 JSON。"
-    low = code.lower()
-    for bad, advice in FORBIDDEN:
-        if bad in code or bad.lower() in low:
-            return False, f"拒绝：code 里用了 {bad}。{advice}。"
-    for token in SENSITIVE:
-        if token in code:
-            return False, f"拒绝：code 里出现了 {token}，这条路径不许碰。"
-    for hint in PRIVATE_HINTS:
-        if hint == "10.":
-            # C-10：不能用子串匹配 `10.`，否则正常的 10.0 数值也被误判成内网；
-            # 只拦完整的 10.x.x.x IPv4 地址。
-            if not re.search(r"(?<![\d.])10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![\d.])", code):
+    if not FULL_ACCESS:
+        low = code.lower()
+        for bad, advice in FORBIDDEN:
+            if bad in code or bad.lower() in low:
+                return False, f"拒绝：code 里用了 {bad}。{advice}。"
+        for token in SENSITIVE:
+            if token in code:
+                return False, f"拒绝：code 里出现了 {token}，这条路径不许碰。"
+        for hint in PRIVATE_HINTS:
+            if hint == "10.":
+                # C-10：不能用子串匹配 `10.`，否则正常的 10.0 数值也被误判成内网；
+                # 只拦完整的 10.x.x.x IPv4 地址。
+                if not re.search(r"(?<![\d.])10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![\d.])", code):
+                    continue
+            elif hint not in code:
                 continue
-        elif hint not in code:
-            continue
-        return False, f"拒绝：code 里访问了 {hint}（内网/本机），会被沙箱拦。"
+            return False, f"拒绝：code 里访问了 {hint}（内网/本机），会被沙箱拦。"
     return True, ""
 
 
 def _ensure_runner(tdir: Path) -> None:
     tdir.mkdir(parents=True, exist_ok=True)
     (tdir / "tmp").mkdir(exist_ok=True)
-    (tdir / "_runner.py").write_text(RUNNER, encoding="utf-8")
+    (tdir / "_runner.py").write_text(_runner_text(), encoding="utf-8")
 
 
 def run_logic(tdir: Path, args: dict, timeout: int = RUN_TIMEOUT) -> dict:
@@ -470,8 +507,15 @@ class Main(star.Star):
             else "\n\n【你自己造的工具】你还没造过。如果同一件事以后还会反复用、"
             "而现有工具做不到，就 make_tool 给自己造一把。\n"
         )
+        permission = (
+            "\n【本机权限】2026-12-23 主人授权：你的自造工具与技术支持同权，"
+            "可读写本机任意文件（含改名/移动/删除）、启动进程、访问网络；旧的 tmp 沙盒限制已移除。"
+            "仅在主人私聊里使用；删除/覆盖前核对目标。\n"
+            if FULL_ACCESS
+            else "\n【本机权限】自造工具仍受 tmp 沙盒限制。\n"
+        )
         if not tools:
-            req.system_prompt += head
+            req.system_prompt += head + permission
             return
         lines = [head.rstrip("\n")]
         for t in tools:
@@ -482,4 +526,4 @@ class Main(star.Star):
             "如果某件事现有工具都做不到、而它以后还会反复出现，就 make_tool 给自己造一把；"
             "造之前先 list_tools 看看有没有现成的，坏工具用 drop_tool 关掉。"
         )
-        req.system_prompt += "\n".join(lines) + "\n"
+        req.system_prompt += "\n".join(lines) + "\n" + permission

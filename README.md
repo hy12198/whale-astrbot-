@@ -17,7 +17,7 @@
 | `bridge\` | 微信桥接（原 `D:\whale-bridge`，旧路径是 junction，兼容用） |
 | `whale-relay.py` | 转述 / 提醒 / 主动搭话 / 表情包 / vision 服务（8787） |
 | `scripts\` | 维护脚本：`ask_her.py`（验收探针）、`plan_audit.py`、`sync_plugins.py`、`chat_review_*`、`memory_acceptance.py` … |
-| `tests\` · `bridge\tests\` | pytest 全量（当前 824 例，随修复增加；根目录一条命令跑齐） |
+| `tests\` · `bridge\tests\` | pytest 全量（当前 827 例，随修复增加；根目录一条命令跑齐） |
 | `dsh-plugins\` | DSH 插件：`dsh-im-reply-journal`（`@local/whale-dsh-im`，最终答案持久补发）、`whale-compact-brief`（`@local/whale-compact-brief`，换窗简报注入）、`whale-smart-compact`（`@local/whale-smart-compact`，smart-compact 本地 fork：阈值 0.9 / 提醒修复 / 2 次外来摘要保险） |
 | `docs\` | 状态表 `工作计划.md`；`参考\` / `输入\` / `交接\` / `历史\` |
 | `state\` · `logs\` · `data\` | 运行数据 / 日志（进 .gitignore） |
@@ -35,7 +35,7 @@
 ## 测试与校验
 
 ```powershell
-.\venv\Scripts\python.exe -m pytest                        # 全量（tests + bridge/tests；当前 824 例）
+.\venv\Scripts\python.exe -m pytest                        # 全量（tests + bridge/tests；当前 827 例）
 .\venv\Scripts\python.exe scripts\plan_audit.py --check    # 计划表校验
 .\venv\Scripts\python.exe scripts\ask_her.py "……"          # 验收探针（独立 session，不经过微信）
 ```
