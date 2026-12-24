@@ -102,6 +102,7 @@ def _main(items, context=None):
 
 
 def test_video_homepage_does_not_mark_done(files, monkeypatch):
+    """C-72：具体视频心愿不再打开匿名首页；没有主人会话上下文就等，不假完成。"""
     main = _main(
         [
             {
@@ -113,16 +114,30 @@ def test_video_homepage_does_not_mark_done(files, monkeypatch):
     )
 
     def fake_browser(args, timeout=150):
-        if args[0] == "open":
-            return {"ok": True}
-        return {"elements": [{"text": "这只是一个推荐视频标题，够长了"}]}
+        raise AssertionError("B站视频心愿不应该再回落去打开首页")
 
     monkeypatch.setattr(wants, "_run_browser", fake_browser)
     asyncio.run(main._do_one_inner())
     item = main.data["items"][0]
-    assert item["status"] == "blocked"
+    assert item["status"] == "want"
     assert "doneAt" not in item
-    assert "首页" in item["blockedReason"]
+    assert "主人会话" in item["lastError"]
+
+
+def test_video_wish_uses_bili_tool_loop_when_master_event(files, monkeypatch):
+    main = _main(
+        [{"id": "w_test", "text": "看完一个想看的视频", "status": "want"}]
+    )
+    main._last_master_event = object()
+    calls = []
+
+    async def fake_bili(item, event=None):
+        calls.append((item.get("id"), event))
+
+    monkeypatch.setattr(main, "_do_bili_wish", fake_bili)
+    asyncio.run(main._do_one_inner())
+    assert calls and calls[0][0] == "w_test"
+    assert main.data["items"][0]["status"] == "want"
 
 
 def test_search_failure_does_not_mark_done(files, monkeypatch):

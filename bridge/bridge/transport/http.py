@@ -159,6 +159,33 @@ class HttpRelay:
             },
         )
 
+    def bili_share_due(self) -> dict[str, Any] | None:
+        """领取一条待发的 B站主动分享；空队列返回 None。"""
+        data = self._get("/api/bili_share/due")
+        if not data:
+            return None
+        item = data.get("item")
+        if not isinstance(item, dict):
+            return None
+        target = data.get("target") if isinstance(data.get("target"), dict) else {}
+        chat_id = str(target.get("wxid") or "").strip()
+        text = str(item.get("text") or "").strip()
+        sid = str(item.get("id") or "").strip()
+        if not chat_id or not text or not sid:
+            return None
+        return {
+            "id": sid,
+            "text": text,
+            "chat_id": chat_id,
+            "name": str(target.get("name") or ""),
+        }
+
+    def bili_share_ack(self, share_id: str, ok: bool, error: str = "") -> None:
+        self._post(
+            "/api/bili_share/ack",
+            {"id": str(share_id), "ok": bool(ok), "error": str(error or "")[:200]},
+        )
+
     def reminders_due(self) -> dict[str, Any] | None:
         """领取到点的提醒（relay 侧把它标成 sending）。"""
         return self._get("/api/reminders/due")

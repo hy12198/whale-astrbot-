@@ -242,6 +242,43 @@ MASTER_WXID = "wxid_c5jpthmgpy6222"
 MASTER_NAME = "02"
 CARE_STATE = {"lastTs": 0, "day": "", "count": 0, "blockedUntil": 0.0}
 PENDING_SHARE: dict = {}
+BILI_SHARE_FILE = Path(r"D:\whale-astrbot\state\bili-share-queue.json")
+BILI_SHARE_LOCK = threading.RLock()
+BILI_SHARE_CAP = 8
+
+
+def _bili_share_load() -> dict:
+    """B站主动分享队列；和 care 的每天 3 次分开算。"""
+    day = time.strftime("%Y-%m-%d")
+    data = {}
+    try:
+        raw = json.loads(BILI_SHARE_FILE.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict):
+            data = raw
+    except Exception:
+        data = {}
+    if data.get("day") != day:
+        data["day"] = day
+        data["sent"] = []
+    if not isinstance(data.get("queue"), list):
+        data["queue"] = []
+    if not isinstance(data.get("sent"), list):
+        data["sent"] = []
+    return data
+
+
+def _bili_share_save(data: dict) -> None:
+    try:
+        BILI_SHARE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = BILI_SHARE_FILE.with_name(BILI_SHARE_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, BILI_SHARE_FILE)
+    except Exception as exc:  # noqa: BLE001
+        log(f"B站分享队列保存失败: {exc}")
+
+
+def _bili_share_remaining(data: dict) -> int:
+    return max(0, BILI_SHARE_CAP - len(data.get("sent") or []) - len(data.get("queue") or []))
 
 # 提醒存储：桥接的 reminder_watch 会轮询 /api/reminders/due，到点发微信
 REMINDERS_FILE = Path(r"D:\whale-astrbot\reminders.json")
@@ -1247,6 +1284,23 @@ class Handler(BaseHTTPRequestHandler):
                 restored = _requeue_sending_reminders(ids)
                 log(f"提醒 due 响应未送达，已还原 {restored} 条为 retrying")
             return
+        if path == "/api/bili_share/due":
+            with BILI_SHARE_LOCK:
+                st = _bili_share_load()
+                item = (st.get("queue") or [None])[0]
+            if not item:
+                return self._json({"ok": True, "item": None})
+            return self._json(
+                {
+                    "ok": True,
+                    "item": item,
+                    "target": {
+                        "wxid": MASTER_WXID,
+                        "name": MASTER_NAME,
+                        "kind": "private",
+                    },
+                }
+            )
         if path == "/api/care/due":
             qs = parse_qs(urlparse(self.path).query)
             try:
@@ -1322,6 +1376,54 @@ class Handler(BaseHTTPRequestHandler):
                 PENDING_SHARE["videos"] = [str(v)[:80] for v in videos[:5]]
                 log(f"收到分享素材 {len(PENDING_SHARE['videos'])} 条")
             return self._json({"ok": True})
+        if path == "/api/bili_share":
+            body = self._body()
+            text = str(body.get("text") or "").strip()[:1000]
+            bvid = str(body.get("bvid") or "").strip()
+            if not text or not bvid:
+                return self._json({"ok": False, "error": "text and bvid required"}, 400)
+            with BILI_SHARE_LOCK:
+                st = _bili_share_load()
+                if _bili_share_remaining(st) <= 0:
+                    return self._json({"ok": False, "error": "daily_cap", "remaining": 0})
+                item = {
+                    "id": str(uuid.uuid4()),
+                    "text": text,
+                    "bvid": bvid,
+                    "createdAt": int(time.time() * 1000),
+                }
+                st.setdefault("queue", []).append(item)
+                _bili_share_save(st)
+                remaining = _bili_share_remaining(st)
+            log(f"B站分享排程：{bvid} → 待发（今日剩余 {remaining}）")
+            return self._json({"ok": True, "id": item["id"], "remaining": remaining})
+        if path == "/api/bili_share/ack":
+            body = self._body()
+            share_id = str(body.get("id") or "")
+            ok = bool(body.get("ok"))
+            error = str(body.get("error") or "")[:200]
+            with BILI_SHARE_LOCK:
+                st = _bili_share_load()
+                queue = st.get("queue") or []
+                found = None
+                kept = []
+                for item in queue:
+                    if found is None and str((item or {}).get("id") or "") == share_id:
+                        found = item
+                    else:
+                        kept.append(item)
+                st["queue"] = kept
+                if found is not None and ok:
+                    st.setdefault("sent", []).append(
+                        {"id": share_id, "at": int(time.time() * 1000), "bvid": found.get("bvid", "")}
+                    )
+                _bili_share_save(st)
+                remaining = _bili_share_remaining(st)
+            if found is None:
+                log(f"B站分享回执找不到：{share_id[:12]}")
+                return self._json({"ok": True, "missing": True})
+            log(f"B站分享结果：{'sent' if ok else 'failed'} {found.get('bvid')} {error}")
+            return self._json({"ok": True, "remaining": remaining})
         if path == "/api/care/sent":
             body = self._body()
             now = time.time()

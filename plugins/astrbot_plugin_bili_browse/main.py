@@ -18,6 +18,8 @@ import sys
 import time
 from pathlib import Path
 
+import requests
+
 _PLUGIN_DIR = Path(__file__).resolve().parent
 if str(_PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_DIR))
@@ -44,6 +46,7 @@ SEARCH_SCRIPT = Path(__file__).parent / "search_video.py"
 RECOMMEND_SCRIPT = Path(__file__).parent / "recommend_feed.py"
 SOCIAL_SCRIPT = Path(__file__).parent / "social_action.py"
 VIDEO_TIMEOUT = 180
+RELAY = "http://127.0.0.1:8787"
 
 
 def _is_master(event: AstrMessageEvent) -> bool:
@@ -246,6 +249,21 @@ def _social_action(action: str, *args: str) -> dict:
         "ok": False,
         "error": f"B站动作没有返回 JSON（rc={proc.returncode}）：{(proc.stderr or '')[-300:]}",
     }
+
+
+def _post_bili_share(text: str, bvid: str) -> dict:
+    try:
+        r = requests.post(
+            f"{RELAY}/api/bili_share",
+            json={"text": str(text), "bvid": str(bvid)},
+            timeout=5,
+        )
+        if r.status_code != 200:
+            return {"ok": False, "error": f"relay 返回 {r.status_code}"}
+        data = r.json()
+        return data if isinstance(data, dict) else {"ok": False, "error": "relay 返回异常"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"relay 不可用：{exc}"}
 
 
 def _extract_bvid(value: str) -> str:
@@ -609,7 +627,7 @@ class Main(star.Star):
                 bits.append(f"   推荐理由：{str(v['reason'])[:100]}")
             lines.append("\n".join(bits))
         lines.append(bs.summary(exp))
-        lines.append("下一步：用 bili_peek 打开一条；真正想看的再用 bili_video 深读。")
+        lines.append("下一步：用 bili_peek 打开一条；真正想看的再用 bili_video 深读；想分享用 bili_share。")
         return "\n".join(lines)[:8000]
 
     @filter.llm_tool(name="bili_peek")
@@ -690,7 +708,8 @@ class Main(star.Star):
             bs.mark_watch_done(EXPLORE_FILE, target)
         elif note:
             bs.add_pending_watch(EXPLORE_FILE, target, title=title, reason="还没拿到正文/转写")
-        return _format_deep_page(data, off, lim) + "\n\n" + bs.summary(exp)
+        status = "【深读状态：已拿到正文】" if text else "【深读状态：还没拿到正文】"
+        return status + "\n" + _format_deep_page(data, off, lim) + "\n\n" + bs.summary(exp)
 
     @filter.llm_tool(name="bili_note")
     async def bili_note(
@@ -817,6 +836,54 @@ class Main(star.Star):
         bs.record_action(EXPLORE_FILE, "comment", target, target=target_id, result=body[:100])
         return data.get("message") or "已发评论。"
 
+    @filter.llm_tool(name="bili_share")
+    async def bili_share(
+        self,
+        event: AstrMessageEvent,
+        bvid: str = "",
+        text: str = "",
+    ):
+        """主动给主人发一条 B站分享（通过主人微信的桥接发送）。
+
+        每天最多 8 次，只分享最近三天内真正深读过的视频；正文要写出你看到的
+        具体内容或自己的看法，不要只报标题。发送由 bridge 排队，通常一分钟内到。
+        不要把没读过的东西写成看过；不要用它发测试消息。
+
+        Args:
+            bvid(string): 你最近深读过的视频 BV 号
+            text(string): 想对主人说的分享内容（自然、具体）
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        target = _extract_bvid(bvid)
+        body = str(text or "").strip()[:500]
+        if not target or not body:
+            return "需要 BV 号和分享内容。"
+        exp = bs.load(EXPLORE_FILE)
+        history = exp.get("history") or {}
+        rec = history.get(target)
+        try:
+            deep_at = int((rec or {}).get("deepAt") or 0)
+        except (TypeError, ValueError):
+            deep_at = 0
+        if not deep_at or int(time.time() * 1000) - deep_at > 3 * 86400 * 1000:
+            return "这条视频最近三天没有深读过；先 bili_video 读过正文/评论再分享，别只凭标题发。"
+        if bs.action_done_today(exp, "share", target):
+            return "这条视频今天已经主动分享过了。"
+        lim = bs.limits(exp)["shares"]
+        used = int((exp.get("used") or {}).get("shares", 0) or 0)
+        if used >= lim:
+            return f"今天主动分享额度已经用完（{used}/{lim}）。"
+        if target not in body and "bilibili.com" not in body:
+            body = body + f"\nhttps://www.bilibili.com/video/{target}"
+        data = await asyncio.to_thread(_post_bili_share, body, target)
+        if not data.get("ok"):
+            return f"分享没排上：{data.get('error') or '未知错误'}"
+        ok, msg, exp = bs.consume_share(EXPLORE_FILE, body, target)
+        if not ok:
+            return msg
+        return "已排入分享队列，桥接通常一分钟内发给主人。\n" + bs.summary(exp)
+
     @filter.llm_tool(name="bili_request_quota")
     async def bili_request_quota(
         self,
@@ -827,16 +894,19 @@ class Main(star.Star):
     ):
         """今天 B站额度不够时，向主人申请多加几条（不会自动通过）。
 
-        views=看视频，deep=深读，shares=主动分享。申请会留下待批记录；主人回
+        只能申请 views（看视频）或 deep（深读）。申请会留下待批记录；主人回
         「同意/批准」或用 /bili allow 批准后，今天的额度才增加。不要自己假设已批准。
+        主动分享固定每天 8 次，不支持申请加额。
 
         Args:
-            kind(string): views / deep / shares
+            kind(string): views / deep
             amount(string): 想加几条，1-20
             reason(string): 为什么还想多读/多看
         """
         if not _is_master(event):
             return "这个能力只对主人开放。"
+        if str(kind or "").strip().lower() in ("share", "shares", "分享"):
+            return "主动分享固定每天 8 次，不支持申请加额；只能申请看视频/深读的额度。"
         req, msg = bs.add_request(EXPLORE_FILE, kind, amount, reason)
         exp = bs.load(EXPLORE_FILE)
         if not req:
@@ -884,7 +954,7 @@ class Main(star.Star):
         lines = ["登录账号的推荐流已刷新；还没点开："]
         for v in videos[:6]:
             lines.append(f"- {str(v.get('title') or '')[:40]}（{v.get('bvid')}）")
-        lines.append("想看用 bili_feed 拿新候选，再用 bili_peek / bili_video。")
+        lines.append("想看用 bili_feed 拿新候选，再用 bili_peek / bili_video；想分享用 bili_share。")
         yield event.plain_result("\n".join(lines))
 
     @filter.on_llm_request()
@@ -927,7 +997,7 @@ class Main(star.Star):
         bits = [bs.summary(exp)]
         if latest_videos:
             bits.append(f"推荐流缓存里有 {unseen} 条还没看过的候选；想看就用 bili_feed 取新候选（登录账号的推荐流，不是旧首页标题）。")
-        bits.append("B站动作：bili_peek 打开、bili_video 深读（可 offset 续读）、bili_note 记问题和笔记；没读到的不能当看过。")
+        bits.append("B站动作：bili_peek 打开、bili_video 深读（可 offset 续读）、bili_note 记问题和笔记、bili_share 主动分享（最多 8 次/天）；没读到的不能当看过。")
         if open_items:
             bits.append("你还没完成的 B站线索：" + "；".join(open_items))
         if pending:

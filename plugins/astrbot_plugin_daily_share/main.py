@@ -1,11 +1,8 @@
-"""主动分享插件（daily-share 简化版）。
+"""主动分享插件（daily-share 简化版）——已被 B站真实深读分享取代。
 
-旧家版自己找热点、自己写分享；这里复用它已经刷到的素材：
-  - 读 astrbot_plugin_bili_browse 的 state.json
-  - 有素材且距上次投递 > 6 小时，就 POST 到 relay 的 /api/share/pending
-  - relay 的 care 通道取走 → 桥接发送
-
-注意：分享和主动搭话共用 care 的每日名额（旧家 care.maxPerDay=1）。
+2026-12-25 C-72：这里原先每 6 小时把最新一批首页标题投给 relay care，
+属于“只看标题的浅层分享”。现在由 astrbot_plugin_bili_browse 的 bili_share
+在真实深读后主动排队；保留此文件只为兼容旧加载，不再自动投标题。
 """
 
 from __future__ import annotations
@@ -22,6 +19,8 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 
 RELAY = "http://127.0.0.1:8787"
+# C-72：旧的“标题当分享”停用；真正的 B站分享走 bili_browse 的 bili_share → /api/bili_share
+ENABLED = False
 BILI_STATE = (
     Path(r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_bili_browse\data\state.json")
 )
@@ -67,6 +66,8 @@ class Main(star.Star):
     async def queue_share(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
+        if not ENABLED:
+            return
         now = time.time()
         # 退避：失败后不要每轮都重试（relay 挂了会拖慢每次回复）
         if now - self._last_post < MIN_INTERVAL:

@@ -193,6 +193,40 @@ def care_tick(
     return "queued"
 
 
+def bili_share_tick(transport, outbox) -> str:
+    """发送一条她主动排进来的 B站分享；和 care 的每日额度分开算。"""
+    due = getattr(transport, "bili_share_due", None)
+    ack = getattr(transport, "bili_share_ack", None)
+    if not callable(due) or not callable(ack):
+        return "unavailable"
+    item = due()
+    if not item:
+        return "none"
+    text = str(item.get("text") or "").strip()
+    chat_id = str(item.get("chat_id") or "").strip()
+    sid = str(item.get("id") or "").strip()
+    if not text or not chat_id or not sid:
+        return "invalid"
+
+    def _record(ok: bool, error: str) -> None:
+        try:
+            ack(sid, ok, error)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("bili share ack failed id=%s: %r", sid, exc)
+        log.info(
+            "B站分享%s → %s：%s",
+            "已发" if ok else "失败",
+            item.get("name") or chat_id,
+            text[:40],
+        )
+
+    outbox.enqueue(
+        OutboundReply(chat_id=chat_id, bubbles=(text,), on_result=_record)
+    )
+    log.info("B站分享入队 → %s：%s", item.get("name") or chat_id, text[:40])
+    return "queued"
+
+
 def reminder_tick(transport, outbox) -> int:
     """领取到点的微信提醒并交给 outbox 发送；发完由 on_result 回执给 relay。
 
@@ -242,6 +276,7 @@ def run(components: Components, stop: threading.Event | None = None) -> None:
     cfg = components.settings
     last_sup = 0.0
     last_care = 0.0
+    last_bili_share = 0.0
     last_reminder = 0.0
     _check_zstd()
     log.info("bridge started (mode=%s)", cfg.rollout.mode)
@@ -263,6 +298,12 @@ def run(components: Components, stop: threading.Event | None = None) -> None:
             except Exception as exc:  # noqa: BLE001
                 log.warning("care tick failed: %r", exc)
             last_care = time.time()
+        if time.time() - last_bili_share >= 60:
+            try:
+                bili_share_tick(components.transport, components.outbox)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("bili share tick failed: %r", exc)
+            last_bili_share = time.time()
         try:
             components.inbox.run_once_threadsafe() if hasattr(
                 components.inbox, "run_once_threadsafe"

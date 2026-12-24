@@ -92,6 +92,14 @@ def _result_looks_failed(text: str) -> bool:
     return any(w in str(text or "") for w in RESULT_FAIL_MARKERS)
 
 
+def _is_bili_video_wish(text: str) -> bool:
+    """具体 B站/视频心愿不再走“打开首页→标题”的老路。"""
+    s = str(text or "")
+    if "首页" in s:
+        return False
+    return any(w in s for w in ("视频", "B站", "b站", "看完", "番"))
+
+
 def _tool_snapshot() -> dict[str, int]:
     """Return tool name -> tool.json mtime for tools she has made."""
     out: dict[str, int] = {}
@@ -744,6 +752,167 @@ class Main(star.Star):
         _save(self.data)
         logger.info(f"[whale-wants] 工具缺口没做成，标 blocked：{text[:30]}")
 
+    def _defer_bili_item(self, item: dict, reason: str) -> None:
+        """把暂时没做完的 B站 心愿留成 want，放到队尾，别把其他心愿饿死。"""
+        item["status"] = "want"
+        item["lastError"] = str(reason or "B站这一步还没完成")[:300]
+        item["lastTriedAt"] = int(time.time() * 1000)
+        items = self.data.get("items") or []
+        if item in items:
+            items.remove(item)
+            items.append(item)
+        elif isinstance(item.get("id"), str):
+            for idx, it in enumerate(items):
+                if isinstance(it, dict) and it.get("id") == item.get("id"):
+                    items.append(items.pop(idx))
+                    break
+        _save(self.data)
+
+    async def _do_bili_wish(self, item: dict, event=None) -> None:
+        """用主 agent 的工具循环真的去看 B站 视频；没看完不标 done。"""
+        event = event or self._last_master_event
+        if event is None:
+            self._defer_bili_item(item, "还没有主人会话上下文；等主人说话后再用 B站工具")
+            return
+        if not _is_master(event):
+            item["status"] = "blocked"
+            item["blockedReason"] = "当前会话不是主人，不能自动用 B站工具"
+            _save(self.data)
+            return
+        if _is_group_event(event):
+            self._defer_bili_item(item, "当前不是主人私聊，不能自动用 B站工具")
+            return
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        platform = getattr(event, "platform_meta", None) or getattr(event, "platform", None)
+        if not umo or platform is None:
+            self._defer_bili_item(item, "缺少会话/平台信息，不能调用 B站工具")
+            return
+        try:
+            from astrbot.core.agent.tool import ToolSet
+            from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
+            from astrbot.core.platform.message_session import MessageSession
+        except Exception as exc:  # noqa: BLE001
+            self._defer_bili_item(item, f"工具循环接口不可用: {exc}")
+            return
+        text = str(item.get("text") or "")
+        try:
+            wake = AgentWakeupEvent(
+                context=self.context,
+                session=MessageSession.from_str(umo),
+                platform_meta=platform,
+                prompt=f"自己去 B站 看视频：{text}",
+                source="plugin",
+                source_id="astrbot_plugin_whale_wants",
+                source_event=event,
+                role="admin",
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._defer_bili_item(item, f"构造自主会话失败: {exc}")
+            return
+        allowed = {
+            "bili_search", "bili_feed", "bili_peek", "bili_video",
+            "bili_note", "bili_request_quota",
+        }
+        try:
+            toolset = ToolSet()
+            for tool in self.context.get_llm_tool_manager().get_registered_tools():
+                if getattr(tool, "name", "") in allowed:
+                    toolset.add_tool(tool)
+        except Exception as exc:  # noqa: BLE001
+            self._defer_bili_item(item, f"读取 B站工具失败: {exc}")
+            return
+        if toolset.empty():
+            self._defer_bili_item(item, "没有注册 B站工具（bili_browse 插件未加载？）")
+            return
+        try:
+            prov_id = await self.context.get_current_chat_provider_id(umo)
+        except Exception as exc:  # noqa: BLE001
+            self._defer_bili_item(item, f"拿不到当前模型: {exc}")
+            return
+
+        calls: list[dict] = []
+        try:
+            from astrbot.core.agent.hooks import BaseAgentRunHooks
+
+            class _ToolRecorder(BaseAgentRunHooks):
+                async def on_tool_end(self, run_context, tool, tool_args, tool_result) -> None:
+                    calls.append(
+                        {
+                            "name": str(getattr(tool, "name", "")),
+                            "result": str(tool_result or "")[:3000],
+                        }
+                    )
+
+            hooks = _ToolRecorder()
+        except Exception:  # noqa: BLE001
+            hooks = None
+
+        prompt = (
+            f"这是你自己记下想做的 B站 事：{text}\n"
+            "这是你自己的时间，不是主人派的任务。请真的去看：\n"
+            "1) 先用 bili_search 或 bili_feed 找到最贴近的视频，不要只打开首页就停。\n"
+            "2) 用 bili_peek 打开，再用 bili_video 读字幕/ASR/评论/关键帧；"
+            "需要时用 offset 分页读完。\n"
+            "3) 如果转写还没跑完，如实记下待续（bili_note），别假装看过；"
+            "如果今天额度满了，用 bili_request_quota 申请，不能自己突破。\n"
+            "4) 最后用一两句话说明：你找到哪条、实际读到了什么、有没有看完/为什么没看完。"
+        )
+        system_prompt = (
+            "你就是鲸鲸。现在是你自己的时间，你决定去做一件自己记下的 B站 事。\n"
+            "不要给主人发消息，也不要假装看了没看过的内容；工具没读到的就老实说没读到。\n"
+            "B站工具的红线、每日额度和主人门禁继续有效，不要绕过。"
+        )
+        try:
+            resp = await self.context.tool_loop_agent(
+                event=wake,
+                chat_provider_id=prov_id,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                tools=toolset,
+                max_steps=10,
+                tool_call_timeout=120,
+                agent_hooks=hooks,
+                stream=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._defer_bili_item(item, f"B站工具循环失败: {exc}")
+            return
+
+        final = (getattr(resp, "completion_text", "") or "").strip()
+        if calls:
+            item["toolCalls"] = [
+                {"name": c["name"], "result": c["result"][:200]} for c in calls[:20]
+            ]
+        deep_ok = any(
+            c.get("name") == "bili_video" and "深读状态：已拿到正文" in str(c.get("result") or "")
+            for c in calls
+        )
+        if deep_ok:
+            item["status"] = "done"
+            item["result"] = (final or "看完了一条 B站 视频并读了正文，做了笔记。")[:300]
+            item["material"] = (final or "")[:300]
+            item["doneAt"] = int(time.time() * 1000)
+            item.pop("blockedReason", None)
+            _save(self.data)
+            _append_self_action(f"B站心愿「{text[:30]}」: {final[:100]}")
+            logger.info(f"[whale-wants] B站心愿完成：{text[:30]} -> {item.get('result')[:40]}")
+            return
+        pending_transcript = any(
+            c.get("name") == "bili_video" and "深读状态：还没拿到正文" in str(c.get("result") or "")
+            for c in calls
+        )
+        if pending_transcript:
+            self._defer_bili_item(item, "视频正文/转写还没拿到；先记作待续")
+            return
+        item["attempts"] = int(item.get("attempts") or 0) + 1
+        if item["attempts"] >= 3:
+            item["status"] = "blocked"
+            item["blockedReason"] = (final or "试了几次还没找到能读的 B站视频")[:300]
+            item["lastTriedAt"] = int(time.time() * 1000)
+            _save(self.data)
+        else:
+            self._defer_bili_item(item, final or "还没找到能读的 B站视频")
+
     async def _do_one_inner(self) -> None:
         items = self.data.get("items") or []
         tool_todo = [i for i in items if i.get("status") == "tool_need"]
@@ -768,6 +937,10 @@ class Main(star.Star):
             return
         item = todo[0]
         text = str(item.get("text") or "")
+
+        if _is_bili_video_wish(text):
+            await self._do_bili_wish(item, self._last_master_event)
+            return
 
         kind, material, ok, why_not = await self._material_for(text)
         if kind == "tool_gap":

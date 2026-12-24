@@ -132,6 +132,85 @@ def test_bili_video_stops_at_daily_deep_cap(monkeypatch):
     assert exp["used"]["views"] == 1
 
 
+def test_bili_video_does_not_treat_tiny_asr_as_read(monkeypatch):
+    """C-72：长视频转写只有几个字（片头/水印）不能当正文，记入待续。"""
+    bvid = "BV1lowinfoAA"
+
+    monkeypatch.setattr(
+        bili,
+        "_read_video",
+        lambda target: {
+            "ok": True,
+            "bvid": target,
+            "info": {"title": "一个长视频", "author": "UP", "duration": 600},
+            "transcript": {"state": "done", "text": "字幕by索兰娅"},
+        },
+    )
+    out = asyncio.run(bili.Main(None).bili_video(_Event(), bvid=bvid))
+    assert "深读状态：还没拿到正文" in out
+    assert "本地转写只有 7 字" in out
+    exp = bili.bs.load(bili.EXPLORE_FILE)
+    assert bvid in exp["watch"]
+    assert exp["watch"][bvid]["next"] is True
+
+
+def test_bili_like_requires_view_and_records_action(monkeypatch):
+    calls = []
+
+    def fake_action(action, *args):
+        calls.append((action, args))
+        return {"ok": True, "message": "已点赞。"}
+
+    monkeypatch.setattr(bili, "_social_action", fake_action)
+    bvid = "BV1likeAAAAA"
+    denied = asyncio.run(bili.Main(None).bili_like(_Event(), bvid=bvid))
+    assert "还没打开" in denied
+    bili.bs.consume(bili.EXPLORE_FILE, bvid, deep=False)
+    out = asyncio.run(bili.Main(None).bili_like(_Event(), bvid=bvid))
+    assert "已点赞" in out
+    assert calls and calls[0][0] == "like"
+    assert bili.bs.action_done_today(bili.bs.load(bili.EXPLORE_FILE), "like", bvid)
+
+
+def test_bili_comment_requires_deep_read(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        bili,
+        "_social_action",
+        lambda action, *args: calls.append((action, args)) or {"ok": True, "message": "已发评论。"},
+    )
+    bvid = "BV1commentAA"
+    bili.bs.consume(bili.EXPLORE_FILE, bvid, deep=False)
+    denied = asyncio.run(bili.Main(None).bili_comment(_Event(), bvid=bvid, text="有点意思"))
+    assert "还没深读" in denied
+    bili.bs.consume(bili.EXPLORE_FILE, bvid, deep=True)
+    out = asyncio.run(bili.Main(None).bili_comment(_Event(), bvid=bvid, text="有点意思"))
+    assert "已发评论" in out
+    assert calls and calls[0][0] == "comment"
+
+
+def test_bili_share_requires_deep_read_and_queues(monkeypatch):
+    bvid = "BV1shareAAAA"
+    bili.bs.consume(bili.EXPLORE_FILE, bvid, deep=True)
+    posted = []
+    monkeypatch.setattr(bili, "_post_bili_share", lambda text, bv: posted.append((text, bv)) or {"ok": True})
+    out = asyncio.run(bili.Main(None).bili_share(_Event(), bvid=bvid, text="远程软件这段挺有意思"))
+    assert "排入分享队列" in out
+    assert posted and posted[0][1] == bvid
+    exp = bili.bs.load(bili.EXPLORE_FILE)
+    assert exp["used"]["shares"] == 1
+    assert bili.bs.action_done_today(exp, "share", bvid)
+    again = asyncio.run(bili.Main(None).bili_share(_Event(), bvid=bvid, text="再发一次"))
+    assert "已经主动分享过" in again
+
+
+def test_bili_request_quota_rejects_share_extra(monkeypatch):
+    out = asyncio.run(bili.Main(None).bili_request_quota(_Event(), kind="shares", amount="2", reason="想多发"))
+    assert "不支持申请加额" in out
+    exp = bili.bs.load(bili.EXPLORE_FILE)
+    assert not exp["requests"]
+
+
 def test_bili_note_saves_question_for_later(monkeypatch):
     main = bili.Main(None)
     asyncio.run(main.bili_note(_Event(), bvid="BV1jpC9zuEPZ", note="看到一段实验", question="这个方法可靠吗"))

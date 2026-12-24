@@ -34,6 +34,7 @@ def _empty(day: str | None = None) -> dict:
         "notes": [],
         "requests": [],
         "actions": [],
+        "history": {},
         "lastFeed": {},
     }
 
@@ -75,7 +76,7 @@ def _normalize(data: dict, now: float | None = None) -> dict:
     for key in ("extra", "used"):
         value = base.get(key) if isinstance(base.get(key), dict) else {}
         base[key] = {k: int(value.get(k, 0) or 0) for k in DEFAULT_CAPS}
-    for key in ("viewed", "deep", "seen", "watch", "lastFeed"):
+    for key in ("viewed", "deep", "seen", "watch", "history", "lastFeed"):
         if not isinstance(base.get(key), dict):
             base[key] = {}
     for key in ("interests", "notes", "requests", "actions"):
@@ -181,11 +182,49 @@ def consume(path: Path, bvid: str, deep: bool = False, now: float | None = None)
         if new_deep:
             deep_map[bvid] = {"at": stamp}
             used["deep"] = int(used.get("deep", 0) or 0) + 1
+        history = data["history"]
+        h = history.get(bvid)
+        if not isinstance(h, dict):
+            h = {}
+        h.setdefault("viewedAt", stamp)
+        h["lastAt"] = stamp
+        if new_deep:
+            h["deepAt"] = stamp
+        history[bvid] = h
+        if len(history) > 500:
+            keep = sorted(history.items(), key=lambda kv: int((kv[1] or {}).get("lastAt") or 0), reverse=True)[:300]
+            data["history"] = dict(keep)
+        _write(path, data)
+        return True, "", data
+
+
+def consume_share(
+    path: Path,
+    text: str = "",
+    bvid: str = "",
+    now: float | None = None,
+) -> tuple[bool, str, dict]:
+    """占一条“主动分享”额度；真正发送由 relay/bridge 完成。"""
+    stamp = int((now if now is not None else time.time()) * 1000)
+    with _LOCK:
+        data = _normalize(_read(path), now)
+        lim = limits(data)["shares"]
+        used = data["used"]
+        if int(used.get("shares", 0) or 0) >= lim:
+            return False, budget_message(data, "shares"), data
+        used["shares"] = int(used.get("shares", 0) or 0) + 1
+        data["actions"].append(
+            {"kind": "share", "bvid": str(bvid or ""), "target": "", "result": str(text or "")[:200], "at": stamp}
+        )
+        data["actions"] = data["actions"][-300:]
         _write(path, data)
         return True, "", data
 
 
 def budget_message(data: dict, kind: str) -> str:
+    if kind == "shares":
+        lim = limits(data)["shares"]
+        return f"今天的 B站主动分享额度已经用完（{lim} 次）；明天再分享，不能自己突破。"
     label = {"views": "看视频", "deep": "深读", "shares": "主动分享"}.get(kind, kind)
     extras = data.get("extra") or {}
     caps = data.get("caps") or {}

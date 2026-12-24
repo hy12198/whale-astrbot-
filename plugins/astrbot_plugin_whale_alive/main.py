@@ -453,10 +453,10 @@ def _bili_drive_context(max_items: int = 5) -> str:
     extra = exp.get("extra") or {}
     if caps or used:
         bits = []
-        for key, label in (("views", "看"), ("deep", "深读")):
-            base = int(caps.get(key, 20) or 0) + int(extra.get(key, 0) or 0)
+        for key, label in (("views", "看"), ("deep", "深读"), ("shares", "分享")):
+            base = int(caps.get(key, 20 if key != "shares" else 8) or 0) + int(extra.get(key, 0) or 0)
             bits.append(f"{label} {int(used.get(key, 0) or 0)}/{base}")
-        lines.append("- 今日 B站额度：" + "，".join(bits) + "。想多读可以先问主人。")
+        lines.append("- 今日 B站额度：" + "，".join(bits) + "。想多读可以先问主人；看完想分享用 bili_share（上限 8）。")
     if lines:
         parts.append("B站探索（你有这些线索，不要求你马上去做）：\n" + "\n".join(lines))
     return "\n\n".join(parts)
