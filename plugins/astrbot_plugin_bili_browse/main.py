@@ -41,10 +41,12 @@ MASTER_WXID = "wxid_c5jpthmgpy6222"
 # C-5：复用旧家仍在跑的 B 站 MCP 引擎（读信息/字幕/热评/故事板画面）。
 VIDEO_PYTHON = r"C:\Users\Administrator\.dsh\bili-duty\.venv\Scripts\python.exe"
 VIDEO_HOME = r"C:\Users\Administrator\.dsh\bili-duty"
+WATCH_DIR = Path(VIDEO_HOME) / "tmp"
 VIDEO_SCRIPT = Path(__file__).parent / "read_video.py"
 SEARCH_SCRIPT = Path(__file__).parent / "search_video.py"
 RECOMMEND_SCRIPT = Path(__file__).parent / "recommend_feed.py"
 SOCIAL_SCRIPT = Path(__file__).parent / "social_action.py"
+COVER_SCRIPT = Path(__file__).parent / "cover_view.py"
 VIDEO_TIMEOUT = 180
 RELAY = "http://127.0.0.1:8787"
 
@@ -266,6 +268,32 @@ def _post_bili_share(text: str, bvid: str) -> dict:
         return {"ok": False, "error": f"relay 不可用：{exc}"}
 
 
+def _cover_view(bvid: str) -> dict:
+    try:
+        proc = subprocess.run(
+            [VIDEO_PYTHON, str(COVER_SCRIPT), VIDEO_HOME, str(bvid)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "看封面超时"}
+    except OSError as exc:
+        return {"ok": False, "error": f"启动看封面失败：{exc}"}
+    for line in reversed([ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]):
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            if not data.get("ok") and not data.get("error"):
+                data["error"] = (proc.stderr or "").strip()[-300:]
+            return data
+    return {"ok": False, "error": f"看封面没有返回 JSON：{(proc.stderr or '')[-300:]}"}
+
+
 def _extract_bvid(value: str) -> str:
     m = re.search(r"BV[0-9A-Za-z]{10}", str(value or ""))
     return m.group(0) if m else ""
@@ -451,6 +479,53 @@ def _format_video(data: dict) -> str:
     return "\n".join(lines)[:4000] or "视频读到了，但没有可读字段。"
 
 
+def _watch_tick() -> int:
+    """检查待续视频的本地转写文件；只标 ready，不替她算“读过”。"""
+    exp = bs.load(EXPLORE_FILE)
+    changed = 0
+    for bvid, rec in list((exp.get("watch") or {}).items()):
+        if not isinstance(rec, dict) or not rec.get("next") or rec.get("ready"):
+            continue
+        try:
+            txt = WATCH_DIR / f"{bvid}.txt"
+            if not txt.exists():
+                continue
+            chars = len(txt.read_text(encoding="utf-8", errors="replace").strip())
+        except OSError:
+            continue
+        if chars <= 0:
+            continue
+        try:
+            duration = float(rec.get("duration") or 0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        # 长视频只有几个字通常是片头/水印，不算 ready；等她自己读过再判。
+        if chars >= 80 or (0 < duration <= 120):
+            bs.mark_watch_ready(EXPLORE_FILE, bvid, chars=chars)
+            changed += 1
+    return changed
+
+
+def _note_feed_error(message: str) -> None:
+    """把最近一次取流失败留给注入/深醒，别让登录失效无声无息。"""
+    state = _load_state()
+    state["lastError"] = str(message or "取推荐流失败")[:300]
+    state["lastErrorAt"] = int(time.time() * 1000)
+    _save_state(state)
+
+
+def _clear_feed_error(state: dict | None = None) -> dict:
+    state = state if isinstance(state, dict) else _load_state()
+    changed = False
+    for key in ("lastError", "lastErrorAt"):
+        if key in state:
+            state.pop(key, None)
+            changed = True
+    if changed:
+        _save_state(state)
+    return state
+
+
 def _load_state() -> dict:
     try:
         return json.loads(STATE_FILE.read_text(encoding="utf-8-sig"))
@@ -480,11 +555,14 @@ class Main(star.Star):
         try:
             data = await asyncio.to_thread(_recommend_feed, 30, 2)
             if not data.get("ok"):
-                logger.warning(f"[bili-browse] 取推荐流失败: {data.get('error')}")
+                error = str(data.get("error") or "取推荐流失败")
+                _note_feed_error(error)
+                logger.warning(f"[bili-browse] 取推荐流失败: {error}")
                 return []
             videos = data.get("videos") or []
             if videos:
                 state = _load_state()
+                _clear_feed_error(state)
                 state["lastAt"] = int(time.time() * 1000)
                 state["rounds"] = (state.get("rounds") or [])[-9:] + [
                     {"at": state["lastAt"], "videos": videos[:20], "source": "recommend"}
@@ -513,7 +591,13 @@ class Main(star.Star):
                     logger.info(f"[bili-browse] 自动刷新 {len(videos)} 条")
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[bili-browse] 自动刷新失败: {exc}")
-            await asyncio.sleep(600)
+            try:
+                ready = await asyncio.to_thread(_watch_tick)
+                if ready:
+                    logger.info(f"[bili-browse] {ready} 条待续转写已生成，等待她重读")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[bili-browse] 待续转写检查失败: {exc}")
+            await asyncio.sleep(300)
 
     @filter.llm_tool(name="bili_search")
     async def bili_search(
@@ -587,7 +671,10 @@ class Main(star.Star):
             pg = 2
         data = await asyncio.to_thread(_recommend_feed, max(30, n * 3), pg)
         if not data.get("ok"):
-            return f"取 B站推荐流失败：{data.get('error') or '未知错误'}。"
+            error = str(data.get("error") or "未知错误")
+            _note_feed_error(error)
+            return f"取 B站推荐流失败：{error}。"
+        _clear_feed_error()
         videos = data.get("videos") or []
         if not videos:
             return "推荐流没有返回视频。"
@@ -627,7 +714,7 @@ class Main(star.Star):
                 bits.append(f"   推荐理由：{str(v['reason'])[:100]}")
             lines.append("\n".join(bits))
         lines.append(bs.summary(exp))
-        lines.append("下一步：用 bili_peek 打开一条；真正想看的再用 bili_video 深读；想分享用 bili_share。")
+        lines.append("下一步：标题看不出内容就先 bili_cover 看封面；想打开用 bili_peek；真正想看再用 bili_video 深读；想分享用 bili_share。")
         return "\n".join(lines)[:8000]
 
     @filter.llm_tool(name="bili_peek")
@@ -656,6 +743,34 @@ class Main(star.Star):
         if not ok:
             return error
         return _format_quick(data) + "\n\n" + bs.summary(exp)
+
+    @filter.llm_tool(name="bili_cover")
+    async def bili_cover(self, event: AstrMessageEvent, bvid: str = ""):
+        """看一条 B站视频的封面（本机视觉模型描述画面，不占看/深读额度）。
+
+        封面只能帮你判断“想不想点进去”，不等于看过正文；看了封面之后如果决定
+        要看，再用 bili_peek / bili_video。推荐流里觉得标题看不出内容的，可以先看封面。
+
+        Args:
+            bvid(string): 视频 BV 号
+        """
+        if not _is_master(event):
+            return "这个能力只对主人开放。"
+        target = _extract_bvid(bvid)
+        if not target:
+            return "需要 BV 号。"
+        data = await asyncio.to_thread(_cover_view, target)
+        if not data.get("ok"):
+            return f"看封面失败：{data.get('error') or '未知错误'}"
+        title = str(data.get("title") or "").strip()
+        desc = str(data.get("description") or "").strip()
+        head = f"B站封面（{target}）"
+        if title:
+            head += f"《{title[:80]}》"
+        return (
+            f"{head}：{desc}\n"
+            "（封面只是封面，不代表看过视频内容；想看正文再用 bili_video。）"
+        )
 
     @filter.llm_tool(name="bili_video")
     async def bili_video(
@@ -703,11 +818,14 @@ class Main(star.Star):
         if not ok:
             return error
         title = str((data.get("info") or {}).get("title") or target)
+        duration = (data.get("info") or {}).get("duration")
         _source, text, note = _text_parts(data)
         if text:
             bs.mark_watch_done(EXPLORE_FILE, target)
         elif note:
-            bs.add_pending_watch(EXPLORE_FILE, target, title=title, reason="还没拿到正文/转写")
+            bs.add_pending_watch(
+                EXPLORE_FILE, target, title=title, reason="还没拿到正文/转写", duration=duration or 0
+            )
         status = "【深读状态：已拿到正文】" if text else "【深读状态：还没拿到正文】"
         return status + "\n" + _format_deep_page(data, off, lim) + "\n\n" + bs.summary(exp)
 
@@ -979,6 +1097,7 @@ class Main(star.Star):
             logger.warning(f"[bili-browse] 自动批准额度失败: {exc}")
 
         state = _load_state()
+        last_error = str(state.get("lastError") or "").strip()
         rounds = state.get("rounds") or []
         latest_videos = (rounds[-1].get("videos") or []) if rounds else []
         exp = bs.load(EXPLORE_FILE)
@@ -992,12 +1111,18 @@ class Main(star.Star):
             r for r in (exp.get("requests") or [])
             if isinstance(r, dict) and r.get("status") == "pending"
         ]
-        if not latest_videos and not open_items and not pending and not approved:
+        if not latest_videos and not open_items and not pending and not approved and not last_error:
             return
         bits = [bs.summary(exp)]
+        if last_error:
+            bits.append(
+                "⚠️ B站最近一次取流失败："
+                + last_error[:220]
+                + "（如果需要主人重新扫码登录，请直接提醒主人，不要假装推荐流还能刷新。）"
+            )
         if latest_videos:
             bits.append(f"推荐流缓存里有 {unseen} 条还没看过的候选；想看就用 bili_feed 取新候选（登录账号的推荐流，不是旧首页标题）。")
-        bits.append("B站动作：bili_peek 打开、bili_video 深读（可 offset 续读）、bili_note 记问题和笔记、bili_share 主动分享（最多 8 次/天）；没读到的不能当看过。")
+        bits.append("B站动作：bili_cover 看封面、bili_peek 打开、bili_video 深读（可 offset 续读）、bili_note 记问题和笔记、bili_share 主动分享（最多 8 次/天）；没读到的不能当看过。")
         if open_items:
             bits.append("你还没完成的 B站线索：" + "；".join(open_items))
         if pending:

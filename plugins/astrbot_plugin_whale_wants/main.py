@@ -810,7 +810,7 @@ class Main(star.Star):
             self._defer_bili_item(item, f"构造自主会话失败: {exc}")
             return
         allowed = {
-            "bili_search", "bili_feed", "bili_peek", "bili_video",
+            "bili_search", "bili_feed", "bili_cover", "bili_peek", "bili_video",
             "bili_note", "bili_request_quota",
         }
         try:

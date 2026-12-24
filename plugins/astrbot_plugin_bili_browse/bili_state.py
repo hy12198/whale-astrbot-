@@ -343,7 +343,10 @@ def open_items(data: dict, limit: int = 5) -> list[str]:
         if isinstance(rec, dict) and rec.get("next")
     ]
     for bvid, rec in watch[-limit:]:
-        out.append((str(rec.get("title") or bvid))[:80])
+        label = str(rec.get("title") or bvid)[:80]
+        if rec.get("ready"):
+            label += f"（转写已生成 {int(rec.get('chars') or 0)} 字，可用 bili_video 续读）"
+        out.append(label)
     return out[:limit]
 
 
@@ -352,21 +355,45 @@ def add_pending_watch(
     bvid: str,
     title: str = "",
     reason: str = "等待字幕/本地转写",
+    duration: float = 0,
     now: float | None = None,
 ) -> dict:
     bvid = str(bvid or "").strip()
     if not bvid:
         return {}
+    try:
+        duration_f = float(duration or 0)
+    except (TypeError, ValueError):
+        duration_f = 0.0
     with _LOCK:
         data = _normalize(_read(path), now)
         data["watch"][bvid] = {
             "title": str(title or "")[:200],
             "reason": str(reason or "")[:200],
+            "duration": duration_f,
             "next": True,
+            "ready": False,
+            "chars": 0,
             "addedAt": int((now if now is not None else time.time()) * 1000),
         }
         _write(path, data)
         return data["watch"][bvid]
+
+
+def mark_watch_ready(path: Path, bvid: str, chars: int = 0, now: float | None = None) -> None:
+    """ASR 文件已经生成，但还没有真正读进模型；保持 next=True。"""
+    bvid = str(bvid or "").strip()
+    if not bvid:
+        return
+    with _LOCK:
+        data = _normalize(_read(path), now)
+        rec = data["watch"].get(bvid)
+        if not isinstance(rec, dict):
+            return
+        rec["ready"] = True
+        rec["chars"] = int(chars or 0)
+        rec["readyAt"] = int((now if now is not None else time.time()) * 1000)
+        _write(path, data)
 
 
 def action_done_today(

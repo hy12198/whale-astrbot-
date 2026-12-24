@@ -60,8 +60,13 @@ def _isolate_explore(tmp_path, monkeypatch):
 
 
 class _Event:
+    unified_msg_origin = "webchat:FriendMessage:owner"
+
     def get_sender_id(self):
         return bili.MASTER_WXID
+
+    def plain_result(self, text):
+        return text
 
 
 def test_inject_recent_does_not_pass_raw_titles_as_watched(monkeypatch):
@@ -105,6 +110,26 @@ def test_bili_feed_uses_loggedin_feed_and_dedupes_seen(monkeypatch):
     assert "没有新候选" in out2
 
 
+def test_bili_cover_uses_visual_description_without_spending_view_quota(monkeypatch):
+    bvid = "BV1coverAAAA"
+    monkeypatch.setattr(
+        bili,
+        "_cover_view",
+        lambda target: {
+            "ok": True,
+            "bvid": target,
+            "title": "一个封面很花的视频",
+            "description": "封面是黑底大字，右边站着一个穿西装的人。",
+        },
+    )
+    out = asyncio.run(bili.Main(None).bili_cover(_Event(), bvid=bvid))
+    assert "B站封面" in out
+    assert "黑底大字" in out
+    assert "不代表看过" in out
+    exp = bili.bs.load(bili.EXPLORE_FILE)
+    assert exp["used"]["views"] == 0
+
+
 def test_bili_video_stops_at_daily_deep_cap(monkeypatch):
     exp = bili.bs.load(bili.EXPLORE_FILE)
     exp["caps"]["views"] = 5
@@ -130,6 +155,24 @@ def test_bili_video_stops_at_daily_deep_cap(monkeypatch):
     exp = bili.bs.load(bili.EXPLORE_FILE)
     assert exp["used"]["deep"] == 1
     assert exp["used"]["views"] == 1
+
+
+def test_watch_tick_marks_ready_transcript_but_not_tiny_asr(tmp_path, monkeypatch):
+    watch_dir = tmp_path / "tmp"
+    watch_dir.mkdir()
+    monkeypatch.setattr(bili, "WATCH_DIR", watch_dir)
+    good = "BV1watchAAAA"
+    tiny = "BV1tinyAAAAA"
+    bili.bs.add_pending_watch(bili.EXPLORE_FILE, good, title="长视频", duration=600)
+    bili.bs.add_pending_watch(bili.EXPLORE_FILE, tiny, title="只有片头", duration=600)
+    (watch_dir / f"{good}.txt").write_text("这是一段已经转写出来的正文。" * 10, encoding="utf-8")
+    (watch_dir / f"{tiny}.txt").write_text("字幕by索兰娅", encoding="utf-8")
+    assert bili._watch_tick() == 1
+    exp = bili.bs.load(bili.EXPLORE_FILE)
+    assert exp["watch"][good]["ready"] is True
+    assert exp["watch"][good]["next"] is True
+    assert exp["watch"][tiny]["ready"] is False
+    assert "转写已生成" in "\n".join(bili.bs.open_items(exp))
 
 
 def test_bili_video_does_not_treat_tiny_asr_as_read(monkeypatch):
@@ -204,6 +247,41 @@ def test_bili_share_requires_deep_read_and_queues(monkeypatch):
     assert "已经主动分享过" in again
 
 
+def test_bili_follow_requires_view_and_records(monkeypatch):
+    bvid = "BV1followAAA"
+    calls = []
+    monkeypatch.setattr(
+        bili,
+        "_social_action",
+        lambda action, *args: calls.append((action, args)) or {"ok": True, "message": "已关注 UP：UP"},
+    )
+    denied = asyncio.run(bili.Main(None).bili_follow(_Event(), bvid=bvid))
+    assert "还没打开" in denied
+    bili.bs.consume(bili.EXPLORE_FILE, bvid, deep=False)
+    out = asyncio.run(bili.Main(None).bili_follow(_Event(), bvid=bvid))
+    assert "已关注" in out
+    assert calls and calls[0][0] == "follow"
+    assert bili.bs.action_done_today(bili.bs.load(bili.EXPLORE_FILE), "follow", bvid)
+
+
+def test_bili_request_quota_creates_pending_and_allow_command_approves():
+    out = asyncio.run(
+        bili.Main(None).bili_request_quota(_Event(), kind="views", amount="2", reason="想多看两条")
+    )
+    assert "已记下申请" in out
+    exp = bili.bs.load(bili.EXPLORE_FILE)
+    assert exp["requests"][-1]["status"] == "pending"
+
+    async def run_allow():
+        return [r async for r in bili.Main(None).bili(_Event(), args="allow")]
+
+    replies = asyncio.run(run_allow())
+    assert replies and "已批准" in replies[0]
+    exp = bili.bs.load(bili.EXPLORE_FILE)
+    assert exp["extra"]["views"] == 2
+    assert exp["requests"][-1]["status"] == "approved"
+
+
 def test_bili_request_quota_rejects_share_extra(monkeypatch):
     out = asyncio.run(bili.Main(None).bili_request_quota(_Event(), kind="shares", amount="2", reason="想多发"))
     assert "不支持申请加额" in out
@@ -217,6 +295,18 @@ def test_bili_note_saves_question_for_later(monkeypatch):
     exp = bili.bs.load(bili.EXPLORE_FILE)
     assert exp["notes"][-1]["question"] == "这个方法可靠吗"
     assert exp["interests"][-1]["text"] == "这个方法可靠吗"
+
+
+def test_inject_warns_when_feed_login_fails(monkeypatch):
+    monkeypatch.setattr(
+        bili,
+        "_load_state",
+        lambda: {"rounds": [], "lastError": "B站登录已失效（-101 账号未登录）"},
+    )
+    req = types.SimpleNamespace(system_prompt="", prompt="")
+    asyncio.run(bili.Main(None).inject_recent(_Event(), req))
+    assert "B站最近一次取流失败" in req.system_prompt
+    assert "重新扫码" in req.system_prompt
 
 
 def test_quota_approval_by_owner_message(tmp_path):

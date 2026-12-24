@@ -428,10 +428,16 @@ def _bili_drive_context(max_items: int = 5) -> str:
             open_items.append(str(it.get("text"))[:80])
     for bvid, rec in (exp.get("watch") or {}).items():
         if isinstance(rec, dict) and rec.get("next"):
-            open_items.append(str(rec.get("title") or bvid)[:80])
+            label = str(rec.get("title") or bvid)[:80]
+            if rec.get("ready"):
+                label += f"（转写已生成 {int(rec.get('chars') or 0)} 字，待续重读）"
+            open_items.append(label)
     for text in list(dict.fromkeys(open_items))[-max_items:]:
         lines.append(f"- 未完成/待续：{text}")
     data = _read_json(BILI_STATE)
+    last_error = str(data.get("lastError") or "").strip()
+    if last_error:
+        lines.append(f"- B站最近取流失败：{last_error[:200]}（若需要主人重新扫码，就提醒主人）")
     rounds = data.get("rounds") or []
     unseen = 0
     if rounds and isinstance(rounds[-1], dict):
