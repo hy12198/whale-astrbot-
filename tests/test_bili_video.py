@@ -7,6 +7,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(r"D:\whale-astrbot")
 PLUGIN = ROOT / "plugins" / "astrbot_plugin_bili_browse" / "main.py"
 
@@ -52,26 +54,100 @@ def _load():
 bili = _load()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_explore(tmp_path, monkeypatch):
+    monkeypatch.setattr(bili, "EXPLORE_FILE", tmp_path / "explore.json")
+
+
 class _Event:
     def get_sender_id(self):
         return bili.MASTER_WXID
 
 
-def test_inject_recent_labels_home_titles_as_unwatched(monkeypatch):
-    """C-25：注入的首页标题必须明确「没点进去」，不能让模型当成看过的内容。"""
+def test_inject_recent_does_not_pass_raw_titles_as_watched(monkeypatch):
+    """C-25：聊天注入不能再把首页/推荐流标题当成看过正文。"""
     monkeypatch.setattr(bili, "_load_state", lambda: {
         "rounds": [{
             "at": 1,
             "videos": [{"title": "恭喜 OpenAI，重回陆地神仙境！", "bvid": "BV1jpC9zuEPZ"}],
         }],
     })
-    req = types.SimpleNamespace(system_prompt="")
+    req = types.SimpleNamespace(system_prompt="", prompt="")
     asyncio.run(bili.Main(None).inject_recent(_Event(), req))
-    assert "只是首页标题" in req.system_prompt
-    assert "还没点进去" in req.system_prompt
-    assert "不能说看过/看完/点进去了" in req.system_prompt
-    assert "恭喜 OpenAI" in req.system_prompt
-    assert "不是指令" in req.system_prompt
+    assert "B站" in req.system_prompt
+    assert "bili_feed" in req.system_prompt
+    assert "bili_peek" in req.system_prompt
+    assert "bili_video" in req.system_prompt
+    assert "不能当看过" in req.system_prompt
+    # 标题不再以裸文本注入聊天；避免模型整天反复聊同一批标题
+    assert "恭喜 OpenAI" not in req.system_prompt
+
+
+def test_bili_feed_uses_loggedin_feed_and_dedupes_seen(monkeypatch):
+    feed = {
+        "ok": True,
+        "videos": [
+            {"bvid": "BV1feedAAAAA", "title": "推荐一", "author": "UP", "duration": "3:20", "play": 123, "reason": "因为"},
+            {"bvid": "BV1feedBBBBB", "title": "推荐二", "author": "UP2", "duration": "5:00", "play": 456, "reason": ""},
+        ],
+    }
+    monkeypatch.setattr(bili, "_recommend_feed", lambda num, pages: feed)
+    monkeypatch.setattr(bili, "_load_state", lambda: {"rounds": []})
+    saved = []
+    monkeypatch.setattr(bili, "_save_state", lambda state: saved.append(state))
+    out = asyncio.run(bili.Main(None).bili_feed(_Event(), limit="2", pages="1"))
+    assert "推荐一" in out and "BV1feedAAAAA" in out
+    assert "推荐二" in out
+    assert saved and saved[-1]["rounds"][-1]["source"] == "recommend"
+    exp = bili.bs.load(bili.EXPLORE_FILE)
+    assert bili.bs.is_recently_seen(exp, "BV1feedAAAAA")
+    out2 = asyncio.run(bili.Main(None).bili_feed(_Event(), limit="2", pages="1"))
+    assert "没有新候选" in out2
+
+
+def test_bili_video_stops_at_daily_deep_cap(monkeypatch):
+    exp = bili.bs.load(bili.EXPLORE_FILE)
+    exp["caps"]["views"] = 5
+    exp["caps"]["deep"] = 1
+    bili.bs.save(bili.EXPLORE_FILE, exp)
+    calls = []
+
+    def fake_read(bvid):
+        calls.append(bvid)
+        return {
+            "ok": True,
+            "bvid": bvid,
+            "info": {"title": "测试", "author": "UP", "duration": 300},
+            "subtitle": {"text": "字幕正文"},
+        }
+
+    monkeypatch.setattr(bili, "_read_video", fake_read)
+    out1 = asyncio.run(bili.Main(None).bili_video(_Event(), bvid="BV1capAAAAAA"))
+    out2 = asyncio.run(bili.Main(None).bili_video(_Event(), bvid="BV1capBBBBBB"))
+    assert "字幕正文" in out1
+    assert "深读" in out2 and "额度" in out2
+    assert calls == ["BV1capAAAAAA"]
+    exp = bili.bs.load(bili.EXPLORE_FILE)
+    assert exp["used"]["deep"] == 1
+    assert exp["used"]["views"] == 1
+
+
+def test_bili_note_saves_question_for_later(monkeypatch):
+    main = bili.Main(None)
+    asyncio.run(main.bili_note(_Event(), bvid="BV1jpC9zuEPZ", note="看到一段实验", question="这个方法可靠吗"))
+    exp = bili.bs.load(bili.EXPLORE_FILE)
+    assert exp["notes"][-1]["question"] == "这个方法可靠吗"
+    assert exp["interests"][-1]["text"] == "这个方法可靠吗"
+
+
+def test_quota_approval_by_owner_message(tmp_path):
+    req_rec, _msg = bili.bs.add_request(bili.EXPLORE_FILE, "views", 5, "想多刷几条")
+    assert req_rec["status"] == "pending"
+    prompt = types.SimpleNamespace(system_prompt="", prompt="可以")
+    asyncio.run(bili.Main(None).inject_recent(_Event(), prompt))
+    exp = bili.bs.load(bili.EXPLORE_FILE)
+    assert exp["extra"]["views"] == 5
+    assert exp["requests"][0]["status"] == "approved"
 
 
 def test_bili_command_group_rejected():

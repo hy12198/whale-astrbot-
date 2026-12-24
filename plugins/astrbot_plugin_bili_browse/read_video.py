@@ -14,6 +14,8 @@ from pathlib import Path
 
 home = Path(sys.argv[1]).resolve()
 bvid = str(sys.argv[2]).strip()
+QUICK = "--quick" in [str(x).strip().lower() for x in sys.argv[3:]]
+TEXT_LIMIT = 60000
 sys.path.insert(0, str(home))
 # 输出固定 UTF-8：否则中文在 GBK 控制台下会写坏，插件那边 JSON 解析会失败
 try:
@@ -206,7 +208,7 @@ async def transcript_of(target):
         if out.exists():
             text = out.read_text(encoding="utf-8", errors="replace").strip()
             if text:
-                return {"ok": True, "state": "done", "source": "local_asr", "text": text[:12000]}
+                return {"ok": True, "state": "done", "source": "local_asr", "text": text[:TEXT_LIMIT], "chars": len(text)}
     except Exception as error:  # noqa: BLE001
         return {"ok": False, "error": str(error)[:200]}
     started = _start_asr(target)
@@ -219,7 +221,8 @@ async def transcript_of(target):
     except Exception as error:  # noqa: BLE001
         return {"ok": False, "error": str(error)[:200]}
     if isinstance(data, dict) and data.get("state") == "done" and data.get("text"):
-        return {"ok": True, "state": "done", "source": "local_asr", "text": str(data["text"])[:12000]}
+        text = str(data["text"])
+        return {"ok": True, "state": "done", "source": "local_asr", "text": text[:TEXT_LIMIT], "chars": len(text)}
     if isinstance(data, dict) and data.get("ok") is False:
         return {"ok": False, "error": str(data.get("error") or "启动转写失败")[:200]}
     # 等子进程把 pid 写进 .running 再退出：避免 asyncio.run 收尾把刚起的任务取消掉
@@ -237,16 +240,28 @@ async def transcript_of(target):
 
 async def main():
     info = await mcp_server.bili_video_info(bvid)
+    if QUICK:
+        print(json.dumps({
+            "ok": True,
+            "bvid": bvid,
+            "quick": True,
+            "info": parse(info, {"raw": info}),
+        }, ensure_ascii=False))
+        return
     subtitle = await mcp_server.bili_subtitle(bvid)
     sub = parse(subtitle, {"text": subtitle})
+    sub_text = str((sub or {}).get("text") or "")
+    if isinstance(sub, dict) and sub_text:
+        sub["chars"] = len(sub_text)
     transcript = {}
-    if not str((sub or {}).get("text") or "").strip():
+    if not sub_text.strip():
         transcript = await transcript_of(bvid)
     comments = await mcp_server.bili_comments(bvid, 8)
     frames = await frames_of(bvid)
     print(json.dumps({
         "ok": True,
         "bvid": bvid,
+        "quick": False,
         "info": parse(info, {"raw": info}),
         "subtitle": sub,
         "transcript": transcript,

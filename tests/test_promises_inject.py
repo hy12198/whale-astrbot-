@@ -83,6 +83,8 @@ def files(tmp_path, monkeypatch):
         "WANTS_FILE": tmp_path / "wants.json",
         "PROMISES_FILE": tmp_path / "promises.json",
         "CHOICES_FILE": tmp_path / "choices.json",
+        "BILI_STATE": tmp_path / "bili-state.json",
+        "BILI_EXPLORE": tmp_path / "bili-explore.json",
     }
     for name, p in paths.items():
         monkeypatch.setattr(alive, name, p)

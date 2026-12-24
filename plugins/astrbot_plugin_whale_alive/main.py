@@ -115,6 +115,9 @@ MSG_DB = Path(r"D:\whale-astrbot\AstrBot\data\data_v4.db")
 BILI_STATE = Path(
     r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_bili_browse\data\state.json"
 )
+BILI_EXPLORE = Path(
+    r"D:\whale-astrbot\AstrBot\data\plugins\astrbot_plugin_bili_browse\data\explore.json"
+)
 WAKE_WISH_INBOX = Path(r"D:\whale-astrbot\state\wake-wishes.jsonl")
 
 # 任务书 A1：自主路径以前是裸模型（不传 system_prompt），醒着写的都是
@@ -412,6 +415,53 @@ def _owner_spoke_within(minutes: int = 30) -> bool:
         return False
 
 
+def _bili_drive_context(max_items: int = 5) -> str:
+    """B站探索的内驱线索：未完成任务、待续转写、未看候选、今日额度。"""
+    parts: list[str] = []
+    exp = _read_json(BILI_EXPLORE)
+    if not isinstance(exp, dict):
+        exp = {}
+    lines: list[str] = []
+    open_items = []
+    for it in exp.get("interests") or []:
+        if isinstance(it, dict) and it.get("status") == "open" and it.get("text"):
+            open_items.append(str(it.get("text"))[:80])
+    for bvid, rec in (exp.get("watch") or {}).items():
+        if isinstance(rec, dict) and rec.get("next"):
+            open_items.append(str(rec.get("title") or bvid)[:80])
+    for text in list(dict.fromkeys(open_items))[-max_items:]:
+        lines.append(f"- 未完成/待续：{text}")
+    data = _read_json(BILI_STATE)
+    rounds = data.get("rounds") or []
+    unseen = 0
+    if rounds and isinstance(rounds[-1], dict):
+        seen = exp.get("seen") or {}
+        viewed = exp.get("viewed") or {}
+        cutoff = int(time.time() * 1000) - 3 * 86400 * 1000
+        for v in (rounds[-1].get("videos") or []):
+            bvid = str((v or {}).get("bvid") or "")
+            if not bvid or bvid in viewed:
+                continue
+            ts = seen.get(bvid)
+            if ts and int(ts or 0) >= cutoff:
+                continue
+            unseen += 1
+    if unseen:
+        lines.append(f"- B站推荐流缓存里还有 {unseen} 条没看过的候选（用 bili_feed 看登录账号的推荐；旧首页抓取已停止）。")
+    used = exp.get("used") or {}
+    caps = exp.get("caps") or {}
+    extra = exp.get("extra") or {}
+    if caps or used:
+        bits = []
+        for key, label in (("views", "看"), ("deep", "深读")):
+            base = int(caps.get(key, 20) or 0) + int(extra.get(key, 0) or 0)
+            bits.append(f"{label} {int(used.get(key, 0) or 0)}/{base}")
+        lines.append("- 今日 B站额度：" + "，".join(bits) + "。想多读可以先问主人。")
+    if lines:
+        parts.append("B站探索（你有这些线索，不要求你马上去做）：\n" + "\n".join(lines))
+    return "\n\n".join(parts)
+
+
 def _drive_context(max_items: int = 5) -> str:
     """A4：把「她为什么想做这件事」喂给决定 prompt。
 
@@ -455,6 +505,10 @@ def _drive_context(max_items: int = 5) -> str:
                 f"- {x.get('text')}（{x.get('saidAt') or '?'}）" for x in opened[:max_items]
             )
         )
+
+    bili = _bili_drive_context(max_items)
+    if bili:
+        parts.append(bili)
 
     return "\n\n".join(parts)
 
