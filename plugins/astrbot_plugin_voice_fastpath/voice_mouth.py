@@ -32,6 +32,7 @@ PROMPT_PATH = ROOT / "docs" / "参考" / "提示词-语音快速嘴-2026-12-25.m
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": False,
     "comment_rewrite": False,
+    "share_rewrite": False,
     "provider_source_id": "deepseek-responses",
     "api_base": "https://api.deepseek.com/beta",
     "model": "deepseek-flash",
@@ -772,6 +773,7 @@ def validate_reply(
     settings: dict[str, Any] | None = None,
     *,
     check_memory: bool = True,
+    check_structure: bool = True,
 ) -> tuple[bool, list[str]]:
     """Reject report-shaped or memory-shaped output before it reaches the user."""
     cfg = settings or DEFAULT_SETTINGS
@@ -804,9 +806,10 @@ def validate_reply(
     for phrase in _AI_PHRASES:
         if phrase in text:
             reasons.append("ai_phrase:" + phrase)
-    for phrase in _STRUCTURE_PHRASES:
-        if phrase in text:
-            reasons.append("structure:" + phrase)
+    if check_structure:
+        for phrase in _STRUCTURE_PHRASES:
+            if phrase in text:
+                reasons.append("structure:" + phrase)
     if check_memory:
         for phrase in _MEMORY_PHRASES:
             if phrase in text:

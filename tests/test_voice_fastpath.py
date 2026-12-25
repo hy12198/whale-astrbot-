@@ -389,8 +389,13 @@ def test_voicefast_command_toggles_config(tmp_path, monkeypatch):
     assert got == [{"plain": "评论鱼八股门禁：开"}]
     assert vm.load_settings(plugin._config_path)["comment_rewrite"] is True
 
+    got = asyncio.run(collect("share on"))
+    assert got == [{"plain": "分享鱼八股门禁：开"}]
+    assert vm.load_settings(plugin._config_path)["share_rewrite"] is True
+
     status = asyncio.run(collect(""))
     assert status and "评论门禁：开" in status[0]["plain"]
+    assert "分享门禁：开" in status[0]["plain"]
 
 
 def test_complete_uses_beta_prefix_payload(monkeypatch):

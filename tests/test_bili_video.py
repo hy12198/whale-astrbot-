@@ -57,6 +57,18 @@ bili = _load()
 @pytest.fixture(autouse=True)
 def _isolate_explore(tmp_path, monkeypatch):
     monkeypatch.setattr(bili, "EXPLORE_FILE", tmp_path / "explore.json")
+    if bili.vc is not None:
+        monkeypatch.setattr(
+            bili.vc,
+            "load_settings",
+            lambda: {**bili.vc.vm.DEFAULT_SETTINGS, "comment_rewrite": False},
+        )
+    if bili.vs is not None:
+        monkeypatch.setattr(
+            bili.vs,
+            "load_settings",
+            lambda: {**bili.vs.vm.DEFAULT_SETTINGS, "share_rewrite": False},
+        )
 
 
 class _Event:
@@ -556,4 +568,83 @@ def test_bili_comment_blocks_when_rewrite_still_fishbag(monkeypatch):
         )
     )
     assert "评论未发送" in out
+    assert called == []
+
+def _share_voice_settings(monkeypatch):
+    settings = {**bili.vs.vm.DEFAULT_SETTINGS, "share_rewrite": True}
+    monkeypatch.setattr(bili.vs, "load_settings", lambda: settings)
+    monkeypatch.setattr(bili.vs, "_append_log", lambda record: None)
+    return settings
+
+
+def test_bili_share_rewrites_fishbag_before_posting(monkeypatch):
+    assert bili.vs is not None
+    _share_voice_settings(monkeypatch)
+    calls = []
+
+    async def fake_chat(settings, messages, *, max_tokens=None, temperature=None, thinking=None):
+        calls.append({"thinking": thinking, "messages": messages})
+        return {
+            "content": (
+                "刚刷到个短片，讲穷人写有钱和没钱怎么写，写穷那段全是绿铁皮门、"
+                "三百米外的公厕、泡面剩的粉料包这种细节。"
+            ),
+            "latency_s": 0.5,
+            "usage": {},
+        }
+
+    monkeypatch.setattr(bili.vs.vm, "chat_completion", fake_chat)
+    target = "BV1MkmUzREtw"
+    bili.bs.consume(bili.EXPLORE_FILE, target, deep=True)
+    posted = {}
+
+    def fake_post(body, bvid):
+        posted.update(body=body, bvid=bvid)
+        return {"ok": True}
+
+    monkeypatch.setattr(bili, "_post_bili_share", fake_post)
+    out = asyncio.run(
+        bili.Main(None).bili_share(
+            _Event(),
+            bvid=target,
+            text="今天刷到一个很有意思的视频，讲沟通技巧，推荐大家看看，很有启发。",
+        )
+    )
+    assert posted["bvid"] == target
+    assert posted["body"].startswith("刚刷到个短片")
+    assert f"https://www.bilibili.com/video/{target}" in posted["body"]
+    assert calls and calls[0]["thinking"] == {"type": "disabled"}
+    assert "已过鱼八股门禁改写" in out
+    actions = [
+        a for a in (bili.bs.load(bili.EXPLORE_FILE).get("actions") or []) if a.get("kind") == "share"
+    ]
+    assert actions and actions[-1]["bvid"] == target
+
+
+def test_bili_share_blocks_when_rewrite_still_fishbag(monkeypatch):
+    assert bili.vs is not None
+    _share_voice_settings(monkeypatch)
+
+    async def fake_chat(settings, messages, *, max_tokens=None, temperature=None, thinking=None):
+        return {
+            "content": "今天刷到一个很有意思的视频，讲沟通技巧，推荐大家看看，很有启发。",
+            "latency_s": 0.5,
+            "usage": {},
+        }
+
+    monkeypatch.setattr(bili.vs.vm, "chat_completion", fake_chat)
+    target = "BV1MkmUzREtw"
+    bili.bs.consume(bili.EXPLORE_FILE, target, deep=True)
+    called = []
+    monkeypatch.setattr(
+        bili, "_post_bili_share", lambda *a, **k: called.append(a) or {"ok": True}
+    )
+    out = asyncio.run(
+        bili.Main(None).bili_share(
+            _Event(),
+            bvid=target,
+            text="今天刷到一个很有意思的视频，讲沟通技巧，推荐大家看看，很有启发。",
+        )
+    )
+    assert "分享没发" in out
     assert called == []

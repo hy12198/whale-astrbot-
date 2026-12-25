@@ -44,6 +44,13 @@ try:
 except Exception as exc:  # noqa: BLE001
     vc = None
     logger.warning(f"[bili] voice comment gate unavailable: {type(exc).__name__}: {exc}")
+try:
+    if str(_VOICE_PLUGIN_DIR) not in sys.path:
+        sys.path.insert(0, str(_VOICE_PLUGIN_DIR))
+    import voice_share as vs
+except Exception as exc:  # noqa: BLE001
+    vs = None
+    logger.warning(f"[bili] voice share gate unavailable: {type(exc).__name__}: {exc}")
 
 NODE = r"D:\whale-astrbot\runtime\node.exe"
 BROWSER_CLI = r"D:\whale-astrbot\runtime\cli-anything\browser-cli.js"
@@ -1008,7 +1015,8 @@ class Main(star.Star):
 
         每天最多 8 次，只分享最近三天内真正深读过的视频；正文要写出你看到的
         具体内容或自己的看法，不要只报标题。发送由 bridge 排队，通常一分钟内到。
-        不要把没读过的东西写成看过；不要用它发测试消息。
+        不要把没读过的东西写成看过；不要用它发测试消息。正文发送前会过鱼八股
+        门禁：草稿不合格会用第二路小嘴改写，改写仍不合格则不发。
 
         Args:
             bvid(string): 你最近深读过的视频 BV 号
@@ -1035,15 +1043,40 @@ class Main(star.Star):
         used = int((exp.get("used") or {}).get("shares", 0) or 0)
         if used >= lim:
             return f"今天主动分享额度已经用完（{used}/{lim}）。"
-        if target not in body and "bilibili.com" not in body:
-            body = body + f"\nhttps://www.bilibili.com/video/{target}"
-        data = await asyncio.to_thread(_post_bili_share, body, target)
+
+        final_body = body
+        rewritten = False
+        if vs is not None:
+            try:
+                gate = await vs.gate_or_rewrite(body, bvid=target)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"[bili] share voice gate failed for {target}: "
+                    f"{type(exc).__name__}: {str(exc)[:200]}"
+                )
+                return f"分享没发：语音门禁出错（{type(exc).__name__}）。请稍后再试。"
+            if not gate.get("ok"):
+                reasons = "、".join(str(x) for x in (gate.get("reasons") or []))
+                return (
+                    "分享没发：草稿没过鱼八股门禁，改写也没过"
+                    + (f"（{reasons}）" if reasons else "")
+                    + "。请换一个更具体的点再试。"
+                )
+            final_body = str(gate.get("text") or "").strip() or body
+            rewritten = bool(gate.get("rewritten"))
+
+        if target not in final_body and "bilibili.com" not in final_body:
+            final_body = final_body + f"\nhttps://www.bilibili.com/video/{target}"
+        data = await asyncio.to_thread(_post_bili_share, final_body, target)
         if not data.get("ok"):
             return f"分享没排上：{data.get('error') or '未知错误'}"
-        ok, msg, exp = bs.consume_share(EXPLORE_FILE, body, target)
+        ok, msg, exp = bs.consume_share(EXPLORE_FILE, final_body, target)
         if not ok:
             return msg
-        return "已排入分享队列，桥接通常一分钟内发给主人。\n" + bs.summary(exp)
+        message = "已排入分享队列，桥接通常一分钟内发给主人。\n" + bs.summary(exp)
+        if rewritten:
+            message += f"\n（分享正文已过鱼八股门禁改写：{final_body}）"
+        return message
 
     @filter.llm_tool(name="bili_request_quota")
     async def bili_request_quota(

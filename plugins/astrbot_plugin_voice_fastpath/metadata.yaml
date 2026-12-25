@@ -1,10 +1,10 @@
 name: astrbot_plugin_voice_fastpath
 author: local
-version: "0.2.0"
+version: "0.3.0"
 desc: |
   语音快速嘴（默认关闭）：主人私聊里够短的招呼/情绪/应答，走第二路
   Chat Completions 小嘴，不跑全量主脑；本地门禁不过就退回主脑。
-  同时提供 B站评论发送前的鱼八股门禁与第二路改写。
+  同时提供 B站评论/分享发送前的鱼八股门禁与第二路改写。
   复杂任务、工具调用、带图/语音、群聊全部保持原链路。
 display_name: 语音快速嘴
 short_desc: 短寒暄走小嘴；B站评论先过鱼八股门禁
