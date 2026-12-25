@@ -7,6 +7,7 @@ import importlib.util
 import json
 import sys
 import types
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -238,12 +239,13 @@ def test_classify_allows_short_social_turns_only():
 def test_prefix_and_prompt_hints():
     assert vm.choose_prefix("greet", "在吗", variant=0).startswith("在")
     assert vm.choose_prefix("greet", "晚安", variant=0).startswith("晚安")
+    today_text = date.today().isoformat()
     prompt = vm.build_system_prompt(
-        "【时间锚点】\n现在：08:30（Asia/Shanghai）\n今天：2026-12-25 周五\n\n"
+        f"【时间锚点】\n现在：08:30（Asia/Shanghai）\n今天：{today_text}\n\n"
         "【当前情绪：平静（有点 0.30，已持续 3.7 小时）】"
     )
     assert "现在：08:30（Asia/Shanghai）" in prompt
-    assert "2026-12-25" in prompt
+    assert today_text in prompt
     assert "当前情绪：平静" in prompt
 
 
@@ -393,9 +395,14 @@ def test_voicefast_command_toggles_config(tmp_path, monkeypatch):
     assert got == [{"plain": "分享鱼八股门禁：开"}]
     assert vm.load_settings(plugin._config_path)["share_rewrite"] is True
 
+    got = asyncio.run(collect("care on"))
+    assert got == [{"plain": "搭话鱼八股门禁：开"}]
+    assert vm.load_settings(plugin._config_path)["care_rewrite"] is True
+
     status = asyncio.run(collect(""))
     assert status and "评论门禁：开" in status[0]["plain"]
     assert "分享门禁：开" in status[0]["plain"]
+    assert "搭话门禁：开" in status[0]["plain"]
 
 
 def test_complete_uses_beta_prefix_payload(monkeypatch):

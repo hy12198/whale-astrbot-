@@ -33,6 +33,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": False,
     "comment_rewrite": False,
     "share_rewrite": False,
+    "care_rewrite": False,
     "provider_source_id": "deepseek-responses",
     "api_base": "https://api.deepseek.com/beta",
     "model": "deepseek-flash",

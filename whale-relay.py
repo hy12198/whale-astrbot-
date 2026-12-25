@@ -23,12 +23,26 @@ import sys
 import threading
 import time
 import uuid
+import asyncio
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
+
+# C-73 追加：主动搭话/主动分享正文过第二路小嘴门禁。语音插件不在时保持旧行为。
+_VOICE_PLUGIN_DIR = Path(__file__).resolve().parent / "plugins" / "astrbot_plugin_voice_fastpath"
+_VOICE_IMPORT_ERROR = ""
+try:
+    if str(_VOICE_PLUGIN_DIR) not in sys.path:
+        sys.path.insert(0, str(_VOICE_PLUGIN_DIR))
+    import voice_care as _voice_care
+    import voice_share as _voice_share
+except Exception as exc:  # noqa: BLE001
+    _voice_care = None
+    _voice_share = None
+    _VOICE_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 
 # C-16（2026-12-18）：stdout 在 DEVNULL/GBK 环境下无法 print emoji（🐟），
 # 以前 log() 里的 print 直接抛 UnicodeEncodeError，把 webhook 线程打死，
@@ -779,6 +793,29 @@ def log(msg: str) -> None:
         pass
 
 
+def _style_gate_proactive(text: str, *, share: bool) -> tuple[str, str]:
+    """把主动搭话/主动分享正文过第二路小嘴门禁；模块不可用时保持旧行为。
+
+    share=True 用 B站分享门禁；False 用主动搭话门禁。返回 (最终文本, 错误码)；
+    门禁明确拒绝时返回空文本，调用方不发。
+    """
+    module = _voice_share if share else _voice_care
+    if module is None:
+        return text, ""
+    try:
+        result = asyncio.run(module.gate_or_rewrite(text))
+    except Exception as exc:  # noqa: BLE001
+        log(f"主动文本门禁失败: {type(exc).__name__}: {str(exc)[:200]}")
+        return "", "style_gate_error"
+    if not result.get("ok"):
+        log(f"主动文本门禁拦下: {result.get('reasons')}")
+        return "", "style_gate_rejected"
+    out = str(result.get("text") or "").strip()
+    if not out:
+        return "", "style_gate_empty"
+    return out, ""
+
+
 TIMELINE_DIR = Path(r"D:\DeepSeekHarness\memory\timeline")
 
 
@@ -1329,6 +1366,12 @@ class Handler(BaseHTTPRequestHandler):
                 if error == "fabricated_action":
                     CARE_STATE["blockedUntil"] = time.time() + 30 * 60
                 return self._json({"ok": False, "error": error})
+            text, gate_error = _style_gate_proactive(text, share=bool(share))
+            if gate_error:
+                return self._json({"ok": False, "error": gate_error})
+            if _care_claims_watched(text):
+                CARE_STATE["blockedUntil"] = time.time() + 30 * 60
+                return self._json({"ok": False, "error": "fabricated_action"})
             if share:
                 PENDING_SHARE.pop("videos", None)
                 log(f"主动分享生成 {len(text)} 字（素材 {len(share)} 条）")
@@ -1562,6 +1605,10 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     log(f"whale-relay 启动，监听 127.0.0.1:{PORT} → {ASTROBOT}")
+    if _voice_care is not None and _voice_share is not None:
+        log("主动文本门禁已加载（care/share）")
+    else:
+        log(f"主动文本门禁不可用：{_VOICE_IMPORT_ERROR or 'module missing'}")
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     server.daemon_threads = True
     server.serve_forever()

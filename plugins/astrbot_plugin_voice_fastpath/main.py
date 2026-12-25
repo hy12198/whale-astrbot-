@@ -283,13 +283,21 @@ class Main(star.Star):
                 "分享鱼八股门禁：" + ("开" if settings["share_rewrite"] else "关")
             )
             return
+        if arg in {"care on", "care off", "cares on", "cares off"}:
+            settings["care_rewrite"] = arg.endswith("on")
+            vm.save_settings(settings, self._config_path)
+            yield event.plain_result(
+                "搭话鱼八股门禁：" + ("开" if settings["care_rewrite"] else "关")
+            )
+            return
         enabled = "开" if settings.get("enabled") else "关"
         prefix = "开" if settings.get("prefix") else "关"
         comment = "开" if settings.get("comment_rewrite") else "关"
         share = "开" if settings.get("share_rewrite") else "关"
+        care = "开" if settings.get("care_rewrite") else "关"
         yield event.plain_result(
             f"快速嘴：{enabled}｜前缀续写：{prefix}｜评论门禁：{comment}｜"
-            f"分享门禁：{share}｜模型：{settings.get('model')}｜"
+            f"分享门禁：{share}｜搭话门禁：{care}｜模型：{settings.get('model')}｜"
             f"入口：{settings.get('provider_source_id')}｜"
             f"长度≤{settings.get('max_input_chars')} 字"
         )

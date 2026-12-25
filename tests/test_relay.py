@@ -277,6 +277,54 @@ class TestCarePromptAndGuard(unittest.TestCase):
         self.assertEqual(len(prompts), 1)
 
 
+class TestProactiveStyleGate(unittest.TestCase):
+    """C-73 follow-up: proactive care/share text goes through the voice gate."""
+
+    def test_care_and_share_modules_are_selected(self):
+        class Fake:
+            def __init__(self, out):
+                self.out = out
+                self.calls = []
+
+            async def gate_or_rewrite(self, text):
+                self.calls.append(text)
+                return {"ok": True, "text": self.out}
+
+        care = Fake("改过的搭话")
+        share = Fake("改过的分享")
+        with (
+            mock.patch.object(relay, "_voice_care", care),
+            mock.patch.object(relay, "_voice_share", share),
+            mock.patch.object(relay, "log", lambda *_a, **_k: None),
+        ):
+            self.assertEqual(
+                relay._style_gate_proactive("原搭话", share=False), ("改过的搭话", "")
+            )
+            self.assertEqual(
+                relay._style_gate_proactive("原分享", share=True), ("改过的分享", "")
+            )
+        self.assertEqual(care.calls, ["原搭话"])
+        self.assertEqual(share.calls, ["原分享"])
+
+    def test_style_gate_rejects_without_text(self):
+        class Fake:
+            async def gate_or_rewrite(self, text):
+                return {"ok": False, "text": "", "reasons": ["care_fish:在吗"]}
+
+        with (
+            mock.patch.object(relay, "_voice_care", Fake()),
+            mock.patch.object(relay, "log", lambda *_a, **_k: None),
+        ):
+            self.assertEqual(
+                relay._style_gate_proactive("原", share=False),
+                ("", "style_gate_rejected"),
+            )
+
+    def test_style_gate_passthrough_when_module_missing(self):
+        with mock.patch.object(relay, "_voice_care", None):
+            self.assertEqual(relay._style_gate_proactive("原", share=False), ("原", ""))
+
+
 class TestIdempotentReplies(unittest.TestCase):
     """C-26：bridge→relay 超时重投，同一 message_id 只跑一轮、复用首答。"""
 
