@@ -271,8 +271,15 @@ def add_request(path: Path, kind: str, amount: int, reason: str = "", now: float
         for req in data["requests"]:
             if isinstance(req, dict) and req.get("status") == "pending" and req.get("kind") == label:
                 return req, f"今天已经有一条待批的{ {'views':'看视频','deep':'深读','shares':'主动分享'}[label] }申请了。"
+        used_ids = {str(req.get("id")) for req in data["requests"] if isinstance(req, dict)}
+        base_id = f"q_{int(time.time() * 1000)}"
+        req_id = base_id
+        suffix = 1
+        while req_id in used_ids:
+            req_id = f"{base_id}_{suffix}"
+            suffix += 1
         req = {
-            "id": f"q_{int(time.time() * 1000)}",
+            "id": req_id,
             "kind": label,
             "amount": amount,
             "reason": str(reason or "")[:200],

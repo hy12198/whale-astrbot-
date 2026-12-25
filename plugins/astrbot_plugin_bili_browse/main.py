@@ -1042,6 +1042,12 @@ class Main(star.Star):
             yield event.plain_result("这个只对主人开放。")
             return
         arg = str(args or "").strip()
+        # AstrBot 对带默认值的 GreedyStr 只解析第一个词（同 /self、/wants
+        # 的坑）；从原始消息再切一份，`/bili allow <id>` 才能拿到完整 id。
+        raw = str(getattr(event, "message_str", "") or "").strip()
+        words = raw.split()
+        if words and words[0].lstrip("/").startswith("bili"):
+            arg = " ".join(words[1:]).strip()
         low = arg.lower()
         if low == "allow" or low.startswith("allow ") or low.startswith("批准"):
             req_id = arg.split(None, 1)[1].strip() if " " in arg else ""

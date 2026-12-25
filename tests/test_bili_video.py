@@ -270,16 +270,34 @@ def test_bili_request_quota_creates_pending_and_allow_command_approves():
     )
     assert "已记下申请" in out
     exp = bili.bs.load(bili.EXPLORE_FILE)
+    views_id = exp["requests"][-1]["id"]
     assert exp["requests"][-1]["status"] == "pending"
 
+    out_deep = asyncio.run(
+        bili.Main(None).bili_request_quota(_Event(), kind="deep", amount="5", reason="想多深读几条")
+    )
+    assert "已记下申请" in out_deep
+    exp = bili.bs.load(bili.EXPLORE_FILE)
+    deep_id = exp["requests"][-1]["id"]
+    assert views_id != deep_id
+
+    # Simulate AstrBot's non-greedy first-word args: the raw message must still
+    # carry the full target id, otherwise allow-with-empty-id would approve the
+    # wrong (latest) pending request.
+    ev = _Event()
+    ev.message_str = f"/bili allow {views_id}"
+
     async def run_allow():
-        return [r async for r in bili.Main(None).bili(_Event(), args="allow")]
+        return [r async for r in bili.Main(None).bili(ev, args="allow")]
 
     replies = asyncio.run(run_allow())
     assert replies and "已批准" in replies[0]
     exp = bili.bs.load(bili.EXPLORE_FILE)
+    by_id = {r["id"]: r for r in exp["requests"]}
+    assert by_id[views_id]["status"] == "approved"
+    assert by_id[deep_id]["status"] == "pending"
     assert exp["extra"]["views"] == 2
-    assert exp["requests"][-1]["status"] == "approved"
+    assert exp["extra"]["deep"] == 0
 
 
 def test_bili_request_quota_rejects_share_extra(monkeypatch):
