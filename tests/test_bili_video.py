@@ -489,3 +489,71 @@ def test_transcript_of_starts_background_job_when_missing(tmp_path):
     out = asyncio.run(rv.transcript_of("BV1xxxxxxxxx"))
     assert out["state"] == "running"
     assert out["job_id"] == "tj-x"
+
+def _comment_voice_settings(monkeypatch):
+    settings = {**bili.vc.vm.DEFAULT_SETTINGS, "comment_rewrite": True}
+    monkeypatch.setattr(bili.vc, "load_settings", lambda: settings)
+    monkeypatch.setattr(bili.vc, "_append_log", lambda record: None)
+    return settings
+
+
+def test_bili_comment_rewrites_fishbag_before_posting(monkeypatch):
+    assert bili.vc is not None
+    _comment_voice_settings(monkeypatch)
+    calls = []
+
+    async def fake_chat(settings, messages, *, max_tokens=None, temperature=None, thinking=None):
+        calls.append({"thinking": thinking, "messages": messages})
+        return {
+            "content": "画完三个框到开口之间要不要留一拍停顿？停多久啊。",
+            "latency_s": 0.5,
+            "usage": {},
+        }
+
+    monkeypatch.setattr(bili.vc.vm, "chat_completion", fake_chat)
+    target = "BV1924y127Xw"
+    bili.bs.consume(bili.EXPLORE_FILE, target, deep=True)
+    posted = {}
+
+    def fake_action(kind, bvid, body, rpid, root):
+        posted.update(kind=kind, bvid=bvid, body=body, rpid=rpid, root=root)
+        return {"ok": True, "message": "已发评论。"}
+
+    monkeypatch.setattr(bili, "_social_action", fake_action)
+    out = asyncio.run(
+        bili.Main(None).bili_comment(
+            _Event(), bvid=target, text="三个框画下来挺清楚，求补一个练习法。"
+        )
+    )
+    assert posted["kind"] == "comment"
+    assert posted["bvid"] == target
+    assert posted["body"] == "画完三个框到开口之间要不要留一拍停顿？停多久啊。"
+    assert calls and calls[0]["thinking"] == {"type": "disabled"}
+    assert "已过鱼八股门禁改写" in out
+    actions = [
+        a for a in (bili.bs.load(bili.EXPLORE_FILE).get("actions") or []) if a.get("kind") == "comment"
+    ]
+    assert actions and actions[-1]["result"] == posted["body"][:100]
+
+
+def test_bili_comment_blocks_when_rewrite_still_fishbag(monkeypatch):
+    assert bili.vc is not None
+    _comment_voice_settings(monkeypatch)
+
+    async def fake_chat(settings, messages, *, max_tokens=None, temperature=None, thinking=None):
+        return {"content": "讲得挺清楚，求指教。", "latency_s": 0.5, "usage": {}}
+
+    monkeypatch.setattr(bili.vc.vm, "chat_completion", fake_chat)
+    target = "BV1924y127Xw"
+    bili.bs.consume(bili.EXPLORE_FILE, target, deep=True)
+    called = []
+    monkeypatch.setattr(
+        bili, "_social_action", lambda *a, **k: called.append(a) or {"ok": True, "message": "x"}
+    )
+    out = asyncio.run(
+        bili.Main(None).bili_comment(
+            _Event(), bvid=target, text="三个框画下来挺清楚，求补一个练习法。"
+        )
+    )
+    assert "评论未发送" in out
+    assert called == []

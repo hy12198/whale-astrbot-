@@ -31,6 +31,7 @@ PROMPT_PATH = ROOT / "docs" / "参考" / "提示词-语音快速嘴-2026-12-25.m
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": False,
+    "comment_rewrite": False,
     "provider_source_id": "deepseek-responses",
     "api_base": "https://api.deepseek.com/beta",
     "model": "deepseek-flash",
@@ -51,28 +52,33 @@ class MouthError(RuntimeError):
     """Raised when the compact mouth cannot produce a usable reply."""
 
 
-_PROMPT_CACHE: dict[str, Any] = {"mtime": None, "text": ""}
+_PROMPT_CACHE: dict[Path, tuple[int, str]] = {}
+
+
+def load_prompt(path: str | Path) -> str:
+    """Load a runtime prompt from docs, cached by mtime.
+
+    The project convention keeps prompts under ``docs\\参考\\提示词-*`` rather
+    than inside plugin directories.  If the doc is missing or empty, the caller
+    fails closed and the turn/channel goes back to the main brain.
+    """
+    p = Path(path)
+    try:
+        mtime = p.stat().st_mtime_ns
+        cached = _PROMPT_CACHE.get(p)
+        if cached and cached[0] == mtime and cached[1]:
+            return cached[1]
+        text = p.read_text(encoding="utf-8").strip()
+    except Exception as exc:
+        raise MouthError(f"voice prompt unreadable: {p}") from exc
+    if not text:
+        raise MouthError(f"voice prompt empty: {p}")
+    _PROMPT_CACHE[p] = (mtime, text)
+    return text
 
 
 def voice_prompt() -> str:
-    """Load the runtime prompt from docs, cached by mtime.
-
-    The project convention keeps prompts under ``docs\\参考\\提示词-*`` rather
-    than inside plugin directories.  If the doc is missing or empty, the fast
-    path fails closed and the turn goes back to the main brain.
-    """
-    try:
-        mtime = PROMPT_PATH.stat().st_mtime_ns
-        if _PROMPT_CACHE.get("mtime") == mtime and _PROMPT_CACHE.get("text"):
-            return str(_PROMPT_CACHE["text"])
-        text = PROMPT_PATH.read_text(encoding="utf-8").strip()
-    except Exception as exc:
-        raise MouthError(f"voice prompt unreadable: {PROMPT_PATH}") from exc
-    if not text:
-        raise MouthError(f"voice prompt empty: {PROMPT_PATH}")
-    _PROMPT_CACHE["mtime"] = mtime
-    _PROMPT_CACHE["text"] = text
-    return text
+    return load_prompt(PROMPT_PATH)
 
 
 def _as_bool(value: Any) -> bool:
@@ -594,6 +600,63 @@ def _usage_summary(usage: Any) -> dict[str, Any]:
     return out
 
 
+async def chat_completion(
+    settings: dict[str, Any],
+    messages: list[dict[str, Any]],
+    *,
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+    thinking: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Send a tool-free Chat Completions request and return raw text/evidence."""
+    key = _provider_key(settings)
+    model = str(settings.get("model") or DEFAULT_SETTINGS["model"])
+    api_base = str(settings.get("api_base") or DEFAULT_SETTINGS["api_base"])
+    timeout_s = float(settings.get("timeout_s") or DEFAULT_SETTINGS["timeout_s"])
+    if timeout_s <= 0:
+        timeout_s = float(DEFAULT_SETTINGS["timeout_s"])
+    if max_tokens is None:
+        max_tokens = int(settings.get("max_tokens") or DEFAULT_SETTINGS["max_tokens"])
+    if temperature is None:
+        temperature = float(
+            settings.get("temperature") or DEFAULT_SETTINGS["temperature"]
+        )
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": int(max_tokens),
+        "temperature": float(temperature),
+        "stream": False,
+    }
+    if thinking is not None:
+        payload["thinking"] = thinking
+    url = _endpoint(api_base)
+    started = time.perf_counter()
+    _status, data = await asyncio.to_thread(_post_chat, url, key, payload, timeout_s)
+    latency_s = time.perf_counter() - started
+
+    choices = data.get("choices") or []
+    if not isinstance(choices, list) or not choices:
+        raise MouthError("response has no choices")
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    message = first.get("message") if isinstance(first.get("message"), dict) else {}
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "".join(_part_text(part) for part in content)
+
+    return {
+        "ok": True,
+        "content": str(content or "").strip(),
+        "latency_s": round(latency_s, 3),
+        "usage": _usage_summary(data.get("usage")),
+        "model": model,
+        "provider_source_id": str(settings.get("provider_source_id") or ""),
+        "api_base": api_base,
+        "finish_reason": first.get("finish_reason"),
+    }
+
+
 async def complete(
     settings: dict[str, Any],
     text: str,
@@ -603,14 +666,7 @@ async def complete(
     system_prompt: str = "",
     variant: int | None = None,
 ) -> dict[str, Any]:
-    """Call the compact mouth and return text plus evidence."""
-    key = _provider_key(settings)
-    model = str(settings.get("model") or DEFAULT_SETTINGS["model"])
-    api_base = str(settings.get("api_base") or DEFAULT_SETTINGS["api_base"])
-    timeout_s = float(settings.get("timeout_s") or DEFAULT_SETTINGS["timeout_s"])
-    if timeout_s <= 0:
-        timeout_s = float(DEFAULT_SETTINGS["timeout_s"])
-
+    """Call the compact chat mouth and return text plus evidence."""
     category = category or ""
     core = _core(text)
     variant = int(time.time()) if variant is None else int(variant)
@@ -636,48 +692,24 @@ async def complete(
         if prefix:
             messages.append({"role": "assistant", "content": prefix, "prefix": True})
 
-    payload: dict[str, Any] = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": int(settings.get("max_tokens") or DEFAULT_SETTINGS["max_tokens"]),
-        "temperature": float(
-            settings.get("temperature") or DEFAULT_SETTINGS["temperature"]
-        ),
-        "stream": False,
-    }
-    url = _endpoint(api_base)
-    started = time.perf_counter()
-    _status, data = await asyncio.to_thread(_post_chat, url, key, payload, timeout_s)
-    latency_s = time.perf_counter() - started
-
-    choices = data.get("choices") or []
-    if not isinstance(choices, list) or not choices:
-        raise MouthError("response has no choices")
-    first = choices[0] if isinstance(choices[0], dict) else {}
-    message = first.get("message") if isinstance(first.get("message"), dict) else {}
-    content = message.get("content")
-    if isinstance(content, list):
-        content = "".join(_part_text(part) for part in content)
-    continuation = str(content or "").strip()
+    result = await chat_completion(settings, messages)
+    continuation = result["content"]
     if prefix and continuation.startswith(prefix):
         continuation = continuation[len(prefix) :].lstrip()
     full = (prefix + continuation).strip() if prefix else continuation
     if not full:
         raise MouthError("empty completion")
 
-    return {
-        "ok": True,
-        "text": full,
-        "continuation": continuation,
-        "category": category,
-        "prefix": prefix,
-        "latency_s": round(latency_s, 3),
-        "usage": _usage_summary(data.get("usage")),
-        "model": model,
-        "provider_source_id": str(settings.get("provider_source_id") or ""),
-        "api_base": api_base,
-        "finish_reason": first.get("finish_reason"),
-    }
+    result.update(
+        {
+            "ok": True,
+            "text": full,
+            "continuation": continuation,
+            "category": category,
+            "prefix": prefix,
+        }
+    )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -736,7 +768,10 @@ _MEMORY_PHRASES = (
 
 
 def validate_reply(
-    text: str, settings: dict[str, Any] | None = None
+    text: str,
+    settings: dict[str, Any] | None = None,
+    *,
+    check_memory: bool = True,
 ) -> tuple[bool, list[str]]:
     """Reject report-shaped or memory-shaped output before it reaches the user."""
     cfg = settings or DEFAULT_SETTINGS
@@ -772,9 +807,10 @@ def validate_reply(
     for phrase in _STRUCTURE_PHRASES:
         if phrase in text:
             reasons.append("structure:" + phrase)
-    for phrase in _MEMORY_PHRASES:
-        if phrase in text:
-            reasons.append("memory_claim:" + phrase)
+    if check_memory:
+        for phrase in _MEMORY_PHRASES:
+            if phrase in text:
+                reasons.append("memory_claim:" + phrase)
     for phrase, limit in (
         ("无语", 1),
         ("还是", 2),

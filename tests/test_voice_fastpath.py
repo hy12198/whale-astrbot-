@@ -378,12 +378,19 @@ def test_voicefast_command_toggles_config(tmp_path, monkeypatch):
     plugin, _manager, _ = _plugin(tmp_path, monkeypatch)
     event = FakeEvent(text="/voicefast off")
 
-    async def collect():
-        return [item async for item in plugin.voicefast(event, "off")]
+    async def collect(args):
+        return [item async for item in plugin.voicefast(event, args)]
 
-    got = asyncio.run(collect())
+    got = asyncio.run(collect("off"))
     assert got == [{"plain": "快速嘴：关（下一句起生效）"}]
     assert vm.load_settings(plugin._config_path)["enabled"] is False
+
+    got = asyncio.run(collect("comment on"))
+    assert got == [{"plain": "评论鱼八股门禁：开"}]
+    assert vm.load_settings(plugin._config_path)["comment_rewrite"] is True
+
+    status = asyncio.run(collect(""))
+    assert status and "评论门禁：开" in status[0]["plain"]
 
 
 def test_complete_uses_beta_prefix_payload(monkeypatch):
