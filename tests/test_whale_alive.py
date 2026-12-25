@@ -4,11 +4,13 @@
 一次消息触发多轮请求就记多遍——12-13 09:44 那句记了 8 遍。
 """
 
+import asyncio
 import importlib.util
 import sys
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(r"D:\whale-astrbot")
 PLUGIN = ROOT / "plugins" / "astrbot_plugin_whale_alive" / "main.py"
@@ -21,12 +23,14 @@ def _stub_astrbot():
 
     class _Filter:
         def __getattr__(self, _name):
-            return lambda *a, **k: (lambda fn: fn)
+            return lambda *a, **k: lambda fn: fn
 
     pkg = types.ModuleType("astrbot")
     pkg.__path__ = []
     api = types.ModuleType("astrbot.api")
-    api.logger = types.SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
+    api.logger = types.SimpleNamespace(
+        info=lambda *a, **k: None, warning=lambda *a, **k: None
+    )
     api.star = types.SimpleNamespace(Star=_Star, Context=object)
     event = types.ModuleType("astrbot.api.event")
     event.AstrMessageEvent = object
@@ -109,6 +113,33 @@ class ShareTest(unittest.TestCase):
 
     def test_owner_spoke_within_does_not_crash(self):
         self.assertIsInstance(alive._owner_spoke_within(30), bool)
+
+
+class ShareGateTest(unittest.TestCase):
+    """C-73：深醒主动发的那一句也过第二路风格门禁。"""
+
+    def test_gate_uses_rewritten_line(self):
+        class Fake:
+            async def gate_or_rewrite(self, text):
+                return {"ok": True, "text": "改过的近况"}
+
+        with mock.patch.object(alive, "_voice_care", Fake()):
+            out, err = asyncio.run(alive._gate_proactive_line("原句"))
+        self.assertEqual((out, err), ("改过的近况", ""))
+
+    def test_gate_blocks_rejected_line(self):
+        class Fake:
+            async def gate_or_rewrite(self, text):
+                return {"ok": False, "text": "", "reasons": ["care_fish:在吗"]}
+
+        with mock.patch.object(alive, "_voice_care", Fake()):
+            out, err = asyncio.run(alive._gate_proactive_line("原句"))
+        self.assertEqual((out, err), ("", "gate_rejected"))
+
+    def test_gate_passthrough_without_module(self):
+        with mock.patch.object(alive, "_voice_care", None):
+            out, err = asyncio.run(alive._gate_proactive_line("原句"))
+        self.assertEqual((out, err), ("原句", ""))
 
 
 class DriveContextTest(unittest.TestCase):

@@ -37,6 +37,23 @@ _CARE_BANNED = (
 _GENERIC_OPEN_RE = re.compile(
     r"(?:今天|刚刚|刚才|最近)?(?:看到|刷到|发现)了?一个.{0,6}(?:视频|短片)"
 )
+_LOW_INFO = {
+    "在吗",
+    "在不在",
+    "在不在呀",
+    "在吗在吗",
+    "在么",
+    "在嘛",
+    "喂",
+    "嗨",
+    "哈喽",
+    "你好",
+    "忙吗",
+}
+
+
+def _is_low_info(text: str) -> bool:
+    return re.sub(r"[\s\W_]+", "", str(text or "")) in _LOW_INFO
 
 
 def load_settings() -> dict[str, Any]:
@@ -175,6 +192,29 @@ async def gate_or_rewrite(
             "stage": "disabled",
             "reasons": draft_reasons,
             "draft_ok": draft_ok,
+        }
+    if _is_low_info(draft):
+        reasons = list(draft_reasons) + ["care_no_content"]
+        _append_log(
+            {
+                **base,
+                "stage": "rejected_no_content",
+                "ok": False,
+                "rewritten": False,
+                "text": "",
+                "final_ok": False,
+                "final_reasons": reasons,
+            }
+        )
+        return {
+            "ok": False,
+            "text": "",
+            "rewritten": False,
+            "stage": "rejected_no_content",
+            "reasons": reasons,
+            "draft_ok": draft_ok,
+            "latency_s": 0,
+            "usage": {},
         }
     if draft_ok:
         _append_log(

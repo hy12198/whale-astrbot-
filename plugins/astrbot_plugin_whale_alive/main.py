@@ -33,6 +33,18 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.core.star.filter.command import GreedyStr
 
+# C-73 追加：深醒主动发的那一句也过第二路小嘴风格门禁。
+_VOICE_PLUGIN_DIR = (
+    Path(__file__).resolve().parent.parent / "astrbot_plugin_voice_fastpath"
+)
+try:
+    if str(_VOICE_PLUGIN_DIR) not in sys.path:
+        sys.path.insert(0, str(_VOICE_PLUGIN_DIR))
+    import voice_care as _voice_care
+except Exception as exc:  # noqa: BLE001
+    _voice_care = None
+    logger.warning(f"[whale-alive] voice care gate unavailable: {type(exc).__name__}: {exc}")
+
 try:  # 运行时按包导入；单测用 spec_from_file_location 直接读 main.py 时走兜底
     from . import timeline, wake
 except ImportError:  # pragma: no cover - 单测路径
@@ -770,6 +782,24 @@ SHARE_WORDS = ("搞明白", "查到", "发现", "看到", "想通", "找到", "�
 
 def _is_worth_sharing(task: str) -> bool:
     return any(w in (task or "") for w in SHARE_WORDS)
+
+
+async def _gate_proactive_line(text: str) -> tuple[str, str]:
+    """深醒主动发的那一句过第二路风格门禁；模块不可用时保持旧行为。"""
+    if _voice_care is None:
+        return text, ""
+    try:
+        gate = await _voice_care.gate_or_rewrite(text)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[whale-alive] 主动分享门禁失败: {type(exc).__name__}: {str(exc)[:200]}")
+        return "", "gate_error"
+    if not gate.get("ok"):
+        logger.info(f"[whale-alive] 主动分享门禁拦下: {gate.get('reasons')}")
+        return "", "gate_rejected"
+    out = str(gate.get("text") or "").strip()
+    if not out:
+        return "", "empty"
+    return out, ""
 
 
 def _is_repeat(task: str, recent: list[str]) -> bool:
@@ -1707,6 +1737,10 @@ class Main(star.Star):
                 first = line.strip()[:80]
                 break
         if not first:
+            return
+        first, gate_error = await _gate_proactive_line(first)
+        if gate_error:
+            logger.info(f"[whale-alive] 主动分享未发：{gate_error}")
             return
         try:
             from astrbot.core.message.message_event_result import MessageChain

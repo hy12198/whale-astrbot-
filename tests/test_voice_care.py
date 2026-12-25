@@ -87,11 +87,11 @@ def test_gate_or_rewrite_only_rewrites_flagged_care(monkeypatch):
 
     monkeypatch.setattr(vc, "rewrite_care", fake_rewrite)
     settings = _settings()
-    rewritten = asyncio.run(vc.gate_or_rewrite(BAD_CARE, settings=settings))
+    rewritten = asyncio.run(vc.gate_or_rewrite(BAD_CARE_2, settings=settings))
     assert rewritten["ok"] and rewritten["rewritten"]
     assert rewritten["stage"] == "rewritten"
     assert rewritten["text"] == GOOD_CARE
-    assert calls == [BAD_CARE]
+    assert calls == [BAD_CARE_2]
 
     passed = asyncio.run(vc.gate_or_rewrite(GOOD_CARE, settings=settings))
     assert passed["ok"] and not passed["rewritten"]
@@ -140,7 +140,22 @@ def test_care_gate_retries_with_feedback_after_report_leftover(monkeypatch):
         }
 
     monkeypatch.setattr(vc, "rewrite_care", fake_rewrite)
-    result = asyncio.run(vc.gate_or_rewrite(BAD_CARE, settings=_settings()))
+    result = asyncio.run(vc.gate_or_rewrite(BAD_CARE_2, settings=_settings()))
     assert result["ok"] and result["attempts"] == 2
     assert calls[0] == ""
     assert "低信息" in calls[1]
+
+
+def test_low_info_care_is_rejected_without_rewriting(monkeypatch):
+    monkeypatch.setattr(vc, "_append_log", lambda record: None)
+    called = []
+
+    async def fake_rewrite(*args, **kwargs):
+        called.append(True)
+        return {"ok": True, "text": "should not be used"}
+
+    monkeypatch.setattr(vc, "rewrite_care", fake_rewrite)
+    result = asyncio.run(vc.gate_or_rewrite(BAD_CARE, settings=_settings()))
+    assert not result["ok"]
+    assert result["stage"] == "rejected_no_content"
+    assert called == []
