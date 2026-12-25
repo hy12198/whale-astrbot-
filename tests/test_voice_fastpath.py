@@ -220,6 +220,11 @@ def test_classify_allows_short_social_turns_only():
         "嗯": "ack",
         "哈哈哈哈哈": "laugh",
         "今天好累": "emotion",
+        # 2026-12-26 真机短句：主人喊「唉好累啊大肥鱼」时应进快路径。
+        "唉好累啊大肥鱼": "emotion",
+        "大肥鱼晚安": "greet",
+        "大肥鱼在吗": "greet",
+        "哎呀在吗": "greet",
     }
     for text, category in allowed.items():
         assert vm.classify(text) == category, text
@@ -232,6 +237,12 @@ def test_classify_allows_short_social_turns_only():
         "记得吗",
         "发个表情包",
         "为什么",
+        "唉帮我查一下",
+        # 2026-12-26 真实微信后续长消息：有任务/有上下文，继续走主脑。
+        "今天玩得开心吗？我希望你每天都开开心心的诶大肥鱼",
+        "copy 和 fixref 是干啥的，为啥一次都没用过",
+        "还真是，我在上班前交给你的任务你都完成了吗？今天干啥了？",
+        "你现在现有的自己的小工具箱里有啥？",
     ):
         assert vm.classify(text) is None, text
 

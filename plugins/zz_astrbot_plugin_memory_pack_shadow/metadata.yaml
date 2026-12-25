@@ -1,0 +1,14 @@
+name: zz_astrbot_plugin_memory_pack_shadow
+author: local
+version: "0.1.0"
+desc: |
+  C-75 读侧 Memory Broker 线上影子日志（只读，不注入）：
+  每个主人私聊 LLM 请求记录一份 memory pack 到 state\memory-pack-live-*.jsonl；
+  群聊、陌生人、静默关闭或 quick 快路径不写；不替换现网记忆注入。
+  priority=-10，排在 context-bus 之后，只记录最终 system prompt 长度。
+display_name: 记忆包影子日志
+short_desc: C-75 线上 shadow memory pack（只记录，不注入）
+support_platforms:
+  - webchat
+  - weixin_oc
+astrbot_version: ">=4.22.0"

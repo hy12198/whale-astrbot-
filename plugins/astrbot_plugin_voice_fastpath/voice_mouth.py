@@ -218,8 +218,9 @@ def _normalize(text: str) -> str:
     return re.sub(r"[^\w\u4e00-\u9fff]+", "", s)
 
 
-_NICK_PREFIX = re.compile(r"^(?:小鲸鱼|小鲸|鲸鲸|鲸鱼|whaley|宝宝|宝)")
-_NICK_SUFFIX = re.compile(r"(?:小鲸鱼|小鲸|鲸鲸|鲸鱼|whaley|宝宝|宝)$")
+_NICK_PREFIX = re.compile(r"^(?:小鲸鱼|小鲸|鲸鲸|鲸鱼|大肥鱼|whaley|宝宝|宝)")
+_NICK_SUFFIX = re.compile(r"(?:小鲸鱼|小鲸|鲸鲸|鲸鱼|大肥鱼|whaley|宝宝|宝)$")
+_LEAD_INTERJECTION = re.compile(r"^(?:哎呀|哎哟|唉+|哎+|啊+|嗯+)")
 
 
 def _core(text: str) -> str:
@@ -306,9 +307,15 @@ def classify(text: str, settings: dict[str, Any] | None = None) -> str | None:
         return None
     if _NEGATIVE.search(core):
         return None
-    for category, rx in _ALLOWED:
-        if rx.fullmatch(core):
-            return category
+    candidates = [core]
+    # 真实微信里常带一声「唉/哎/啊/嗯」开头；只对非任务短句放宽这一声。
+    stripped = _LEAD_INTERJECTION.sub("", core)
+    if stripped and stripped != core:
+        candidates.append(stripped)
+    for candidate in candidates:
+        for category, rx in _ALLOWED:
+            if rx.fullmatch(candidate):
+                return category
     return None
 
 
